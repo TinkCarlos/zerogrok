@@ -1,6 +1,6 @@
 {
   "name": "zerogrok",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "description": "ZeroGrok: Multi-agent CLI orchestration & visual control plane for Antigravity, powered by an optional native Rust zerogrokd engine.",
   "type": "module",
@@ -15,7 +15,11 @@
   "engines": {
     "node": ">=24.0.0"
   },
+  "bin": {
+    "zerogrok": "bin/zerogrok.mjs"
+  },
   "files": [
+    "bin/zerogrok.mjs",
     "plugin.json",
     "mcp_config.json",
     "hooks.json",
@@ -40,14 +44,12 @@
     "validate": "npm run build && agy plugin validate . --strict --json",
     "install:plugin": "node scripts/install.mjs"
   },
-  "dependencies": {
+  "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^1.7.5",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "zod": "^4.6.7"
-  },
-  "devDependencies": {
     "@types/node": "^24.0.0",
     "esbuild": "^0.28.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "zod": "^4.6.7"
   }
 }

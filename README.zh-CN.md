@@ -105,7 +105,15 @@ flowchart LR
 - **至少一个外部 Agent CLI**（并已完成各自登录/鉴权）：`codex`、`pi`、`cursor-agent`、`opencode` 或 `agy`
 - **可选（推荐）**：**Rust 工具链 (`cargo`)**，用于编译原生 `zerogrokd` 引擎（`engine/`）。未安装 Rust 时插件会自动以纯 Node.js 模式运行。
 
-### 方式一：快速安装（纯 Node.js 模式，零编译门槛）
+### 方式零：从 npm 一键安装（纯 Node.js 模式）
+
+```bash
+npx zerogrok
+```
+
+`npx zerogrok` 会先用 `agy plugin validate --strict` 校验内置插件，再通过 `agy plugin install` 安装，并确认插件已启用。加 `--dry-run` 只校验不安装；若本机已有此前完整安装的原生 `zerogrokd` 二进制，会自动保留。安装后可在 ZeroGrok 设置抽屉中开启「自动更新」，后续新版本将自动从 npm 拉取。
+
+### 方式一：从源码快速安装（纯 Node.js 模式，零编译门槛）
 
 ```bash
 git clone https://github.com/TinkCarlos/zerogrok.git
@@ -132,6 +140,8 @@ npm run install:plugin
 npm run validate
 agy plugin list --json
 ```
+
+（使用 `npx zerogrok` 安装时，校验与 `agy plugin list` 检查已自动完成。）
 
 确认输出包含 `"name": "zerogrok"`、`"enabled": true` 且 `"findings": []`。安装后建议重启当前 Antigravity 会话（或执行 `RefreshMcpServers`）以加载新插件。
 

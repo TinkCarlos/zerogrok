@@ -103,7 +103,15 @@ The numbers below are **directly measured** on macOS arm64 (APFS) by running the
 - **At least one external agent CLI** you want to orchestrate: `codex`, `pi`, `cursor-agent` (Cursor CLI), `opencode`, or `agy`
 - **Optional (Recommended on macOS/Linux):** **Rust toolchain (`cargo`)** to compile the native `zerogrokd` engine (`engine/`). Without Rust, ZeroGrok runs cleanly in pure-Node fallback mode.
 
-### Option A: Quick Install (Pure Node.js Mode)
+### Option 0: One-Command Install from npm (Pure Node.js Mode)
+
+```bash
+npx zerogrok
+```
+
+`npx zerogrok` validates the bundled plugin with `agy plugin validate --strict`, installs it via `agy plugin install`, and verifies it is enabled. Add `--dry-run` to validate without installing. If a native `zerogrokd` binary from an earlier full install exists, it is preserved. Once installed, enable **Auto-update** in the ZeroGrok Settings drawer to pull future releases from npm automatically.
+
+### Option A: Quick Install from Source (Pure Node.js Mode)
 
 ```bash
 git clone https://github.com/TinkCarlos/zerogrok.git
@@ -130,6 +138,8 @@ npm run install:plugin
 npm run validate
 agy plugin list --json
 ```
+
+(After `npx zerogrok`, validation and the `agy plugin list` check already ran automatically.)
 
 You should see `"name": "zerogrok"` with `"enabled": true` and `"findings": []`. Restart your Antigravity session (or run `RefreshMcpServers`) so the host picks up the newly installed plugin.
 

@@ -43,7 +43,7 @@ const defaultManager = path.join(distDir, 'ui/manager.html');
 const defaultInlineCard = path.join(distDir, 'ui/inline-card.html');
 const importRevisions = new Map<string, number>();
 const HTML_FALLBACK = '<!doctype html><html lang="en"><title>ZeroGrok</title><p>UI bundle unavailable.</p></html>';
-const SERVER_INFO = { name: 'zerogrok', version: '0.1.0' };
+const SERVER_INFO = { name: 'zerogrok', version: '0.1.1' };
 
 const RELOAD_TOOL: Tool = {
   name: 'bots_reload',

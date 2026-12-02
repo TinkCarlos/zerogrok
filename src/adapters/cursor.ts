@@ -1091,7 +1091,7 @@ export const cursorAdapter: AgentAdapter = {
         mkdirSync(path.join(tmpPluginDir, '.cursor-plugin'), { recursive: true, mode: 0o700 });
         writeFileSync(
           path.join(tmpPluginDir, '.cursor-plugin', 'plugin.json'),
-          JSON.stringify({ name: 'zerogrok', version: '0.1.0', description: 'ZeroGrok peer bridge' }, null, 2),
+          JSON.stringify({ name: 'zerogrok', version: '0.1.1', description: 'ZeroGrok peer bridge' }, null, 2),
           { encoding: 'utf8', mode: 0o600 },
         );
         writeFileSync(

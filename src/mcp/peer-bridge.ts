@@ -601,7 +601,7 @@ export class LocalPeerMcpBridge {
     }
 
     const mcp = new Server(
-      { name: 'zerogrok', version: '0.1.0' },
+      { name: 'zerogrok', version: '0.1.1' },
       { capabilities: { tools: {} } },
     );
 
