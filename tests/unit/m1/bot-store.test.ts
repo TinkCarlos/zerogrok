@@ -601,5 +601,9 @@ describe('BotStore', () => {
     }
     const retained = await store.listRuns();
     assert.equal(retained.length, 20);
+
+    await store.updatePluginSettings({ maxRunsRetained: 5000 });
+    assert.equal(store.getPluginSettings().maxRunsRetained, 5000);
+    await assert.rejects(store.updatePluginSettings({ maxRunsRetained: 5001 }), /between 20 and 5000/);
   });
 });

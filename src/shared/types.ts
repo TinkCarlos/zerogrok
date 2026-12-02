@@ -21,7 +21,7 @@ export const MAX_CONCURRENT_PER_BOT_LIMIT = 5;
 export const MAX_CONCURRENT_GLOBAL_LIMIT = 50;
 export const MAX_CONCURRENT_ENGINE_LIMIT = 30;
 export const MIN_RUNS_RETAINED = 20;
-export const MAX_RUNS_RETAINED = 1000;
+export const MAX_RUNS_RETAINED = 5000;
 
 export const PERMISSION_MODES = ['chat', 'plan', 'ask', 'agent', 'full'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];

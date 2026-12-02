@@ -1133,7 +1133,7 @@ export function createBotRuntime(options: RuntimeOptions) {
         const settings = store.getPluginSettings();
         const [bots, runs, lock, gcReport, daemon] = await Promise.all([
           store.listBots(),
-          store.listRuns({ limit: 500 }),
+          store.listRuns(),
           store.getLockStatus(),
           store.gcAuxiliaryFiles({ dryRun: !runGc }),
           router.getDaemonDiagnostics(),
