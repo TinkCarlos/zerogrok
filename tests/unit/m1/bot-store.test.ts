@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, utimes,
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { resolveEffectivePluginSettings } from '../../../src/shared/plugin-data.ts';
 import type { AgentOptionsCatalog, BotRunRecord } from '../../../src/shared/types.ts';
 import { BotStore } from '../../../src/store/bot-store.ts';
 
@@ -515,6 +516,7 @@ describe('BotStore', () => {
 
   it('preserves locale and theme independently in ui-prefs.json and preserves new settings across setPluginEnabled', async () => {
     const store = new BotStore({ dataDir: tmpDir });
+    assert.equal(resolveEffectivePluginSettings(store.getPluginSettings()).maxRunsRetained, 500);
     await store.setLocale('zh');
     await store.setTheme('dark');
     assert.deepEqual(await store.getUiPrefs(), { locale: 'zh', theme: 'dark' });

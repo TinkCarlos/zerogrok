@@ -40,7 +40,7 @@
 
 - 根任务显式传 cwd 时，`projectId` 为 realpath 向上遇到的最近 Git 根（包括 worktree 文件），普通目录用该 realpath。未显式传 cwd 时保留执行目录并写入 `projectUnattributed: true`，`projectId` 省略。子运行在写入锁内继承同树根归属，自己的 cwd 保留。历史无标记时从同树根 cwd 推导，缺根和归属证据时视为未归属。无需重写历史。
 - `.store.lock` 发布完整的 `{pid, token, createdAt}`，默认采用 `10_000ms` 死锁过期与 `20_000ms` 等待超时梯度。持锁 PID 仍存活时等待或报忙，确认已退出且过期才回收。回收者串行校验同一旧锁并容忍并发 `ENOENT`，释放者核对自身令牌。旧版遗留的空锁无 PID，新版在超时后报告无法确认持有者，并保留文件。运行记录的终态一旦落盘即保持，`ownerPid` 允许其它进程区分仍在写入终态的路由进程。
-- 达到 200 条保留目标时，任何含 running 节点的整树保留，终态树按整树最近结束时间从旧到新整棵淘汰，并联动删除被淘汰记录对应的 `run-outputs/<runId>.txt` 与 `run-events/<runId>.jsonl`。活跃节点总数可超过 200。`BotStore.gcAuxiliaryFiles` 支持只读统计或清理非保留 `runId` 孤儿输出/事件文件、超过 10 分钟的 `.tmp` 临时文件以及超期（默认 7 天）的 `.hook-state` 缓存。
+- 达到默认 500 条保留目标（可配置 20–1000）时，任何含 running 节点的整树保留，终态树按整树最近结束时间从旧到新整棵淘汰，并联动删除被淘汰记录对应的 `run-outputs/<runId>.txt` 与 `run-events/<runId>.jsonl`。活跃节点总数可超过上限。`BotStore.gcAuxiliaryFiles` 支持只读统计或清理非保留 `runId` 孤儿输出/事件文件、超过 10 分钟的 `.tmp` 临时文件以及超期（默认 7 天）的 `.hook-state` 缓存。
 
 ## 运行准入与交接优化
 

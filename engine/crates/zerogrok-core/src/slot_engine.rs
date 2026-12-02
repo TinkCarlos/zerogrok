@@ -46,6 +46,8 @@ use zerogrok_store::slots_repo::{
 };
 use zerogrok_store::{current_time_ms, DbResult, Store};
 
+const DEFAULT_MAX_RUNS_RETAINED: usize = 500;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSlotRequest {
@@ -945,7 +947,11 @@ impl SlotOrchestrator {
                     else {
                         return Ok(None);
                     };
-                    let ret = enforce_tree_retention_with_slots_tx(tx, 200, Some(&slot.root_run_id))?;
+                    let ret = enforce_tree_retention_with_slots_tx(
+                        tx,
+                        DEFAULT_MAX_RUNS_RETAINED,
+                        Some(&slot.root_run_id),
+                    )?;
                     Ok(Some((slot, mbx, ret)))
                 },
             )
@@ -1019,7 +1025,11 @@ impl SlotOrchestrator {
                     .with_immediate_tx_blocking(move |tx| -> Result<_, StoreGuardError> {
                         let (did_cancel, slot_term) =
                             cancel_run_and_slot_tx(tx, &rid_tx, &rsn_tx, current_time_ms())?;
-                        let ret = enforce_tree_retention_with_slots_tx(tx, 200, Some(&root_tx))?;
+                        let ret = enforce_tree_retention_with_slots_tx(
+                            tx,
+                            DEFAULT_MAX_RUNS_RETAINED,
+                            Some(&root_tx),
+                        )?;
                         Ok((did_cancel, slot_term, ret))
                     })
                     .await;
@@ -1064,7 +1074,11 @@ impl SlotOrchestrator {
                     .with_immediate_tx_blocking(move |tx| -> Result<_, StoreGuardError> {
                         let (did_cancel, slot_term) =
                             cancel_run_and_slot_tx(tx, &rid_tx, &rsn_tx, current_time_ms())?;
-                        let ret = enforce_tree_retention_with_slots_tx(tx, 200, None)?;
+                        let ret = enforce_tree_retention_with_slots_tx(
+                            tx,
+                            DEFAULT_MAX_RUNS_RETAINED,
+                            None,
+                        )?;
                         Ok((did_cancel, slot_term, ret))
                     })
                     .await;
@@ -2174,7 +2188,11 @@ impl SlotOrchestrator {
                         &handoff_res,
                         now_ms,
                     )?;
-                    let ret = enforce_tree_retention_with_slots_tx(tx, 200, Some(&root_res))?;
+                    let ret = enforce_tree_retention_with_slots_tx(
+                        tx,
+                        DEFAULT_MAX_RUNS_RETAINED,
+                        Some(&root_res),
+                    )?;
                     Ok((mbx, ret))
                 },
             )
@@ -2507,7 +2525,11 @@ impl SlotOrchestrator {
                         }
                     }
                     let ret = if reached_terminal {
-                        enforce_tree_retention_with_slots_tx(tx, 200, Some(&root_tx))?
+                        enforce_tree_retention_with_slots_tx(
+                            tx,
+                            DEFAULT_MAX_RUNS_RETAINED,
+                            Some(&root_tx),
+                        )?
                     } else {
                         RetentionOutcome::default()
                     };

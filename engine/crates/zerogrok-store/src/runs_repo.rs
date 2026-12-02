@@ -367,7 +367,7 @@ pub fn recover_inflight_records_tx(
     Ok((updated_runs, updated_slots))
 }
 
-/// Evicts oldest completely-terminal root trees once total runs exceed `max_runs` (default 200),
+/// Evicts oldest completely-terminal root trees once total runs exceed `max_runs` (default 500),
 /// never deleting any tree that still contains active runs or non-terminal `task_slots`,
 /// nor deleting `exclude_root_run_id` when settling its completion transaction.
 pub fn enforce_tree_retention_with_slots_tx(

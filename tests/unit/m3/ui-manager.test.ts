@@ -6602,7 +6602,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       maxConcurrentPerBot: 5,
       maxConcurrentGlobal: 10,
       maxConcurrentPerEngine: 6,
-      maxRunsRetained: 200,
+      maxRunsRetained: 500,
       envOverrides: {
         maxConcurrentPerBot: false,
         maxConcurrentGlobal: false,

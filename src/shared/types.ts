@@ -15,7 +15,7 @@ export interface UiPrefs {
 export const DEFAULT_MAX_CONCURRENT_PER_BOT = 5;
 export const DEFAULT_MAX_CONCURRENT_GLOBAL = 10;
 export const DEFAULT_MAX_CONCURRENT_PER_ENGINE = 6;
-export const DEFAULT_MAX_RUNS_RETAINED = 200;
+export const DEFAULT_MAX_RUNS_RETAINED = 500;
 
 export const MAX_CONCURRENT_PER_BOT_LIMIT = 5;
 export const MAX_CONCURRENT_GLOBAL_LIMIT = 50;
