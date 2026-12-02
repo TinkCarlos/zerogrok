@@ -101,7 +101,7 @@ if (!input.includes('hold for integration')) {
   const capabilities = client.getServerCapabilities();
   assert.deepEqual(capabilities?.tools, { listChanged: true });
   assert.deepEqual(capabilities?.resources, { listChanged: true, subscribe: true });
-  assert.equal((await client.listTools()).tools.length, 23);
+  assert.equal((await client.listTools()).tools.length, 26);
   for (const id of ['parent', 'peer']) {
     assert.equal((await call('bots_create', {
       id, name: id, agent: 'codex', routingPrompt: 'Test', permissionMode: 'full',

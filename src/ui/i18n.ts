@@ -4,6 +4,7 @@ import type {
   MergeStatus,
   PermissionMode,
   UiLocale,
+  UpdatePhase,
 } from '../shared/types.ts';
 
 export type ExtraArgsErrorCode =
@@ -314,6 +315,54 @@ export interface UiMessages {
   hotSwapSuccessBanner: (slotId: string, epoch: number, botId: string) => string;
   hotSwapFailedBanner: (detail: string) => string;
   diagnoseDaemonLine: (enabled: boolean, running: boolean, pid?: number, version?: string) => string;
+  settings: {
+    openAriaLabel: string;
+    title: string;
+    closeAriaLabel: string;
+    appearanceTitle: string;
+    themeLabel: string;
+    themeHint: string;
+    themeSystem: string;
+    themeLight: string;
+    themeDark: string;
+    languageLabel: string;
+    languageHint: string;
+    updateTitle: string;
+    autoUpdateLabel: string;
+    autoUpdateHint: string;
+    packageLabel: string;
+    currentVersionLabel: string;
+    latestVersionLabel: string;
+    lastCheckedLabel: string;
+    neverChecked: string;
+    checkNowButton: string;
+    checkingButton: string;
+    installNowButton: string;
+    installingButton: string;
+    forceInstallButton: string;
+    phaseLabels: Record<UpdatePhase, string>;
+    activeBlockingHint: (count: number) => string;
+    restartRequiredHint: string;
+    concurrencyTitle: string;
+    maxPerBotLabel: string;
+    maxGlobalLabel: string;
+    maxPerEngineLabel: string;
+    envOverrideBadge: string;
+    historyTitle: string;
+    maxRunsLabel: string;
+    saveLimitsButton: string;
+    savingLimitsButton: string;
+    limitsSavedBanner: string;
+    limitsInvalidError: string;
+    cacheLabel: string;
+    cacheSummary: (orphanCount: number, reclaimableText: string, retainedText: string) => string;
+    cacheLoading: string;
+    cleanCacheButton: string;
+    cleaningCacheButton: string;
+    cacheCleanedBanner: (count: number, freedText: string) => string;
+    settingsSavedBanner: string;
+    settingsSaveFailedBanner: (detail: string) => string;
+  };
 }
 
 export function normalizeLocale(raw: unknown): UiLocale | undefined {
@@ -864,6 +913,66 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
         : running
           ? `zerogrokd: running (PID ${pid ?? '?'}${version ? ` · v${version}` : ''})`
           : 'zerogrokd: idle (starts on demand)',
+    settings: {
+      openAriaLabel: 'Open ZeroGrok settings',
+      title: 'ZeroGrok Settings',
+      closeAriaLabel: 'Close settings',
+      appearanceTitle: 'Appearance & Language',
+      themeLabel: 'Theme Mode',
+      themeHint: 'Explicit Light or Dark isolates the panel from host IDE colors.',
+      themeSystem: 'System',
+      themeLight: 'Light',
+      themeDark: 'Dark',
+      languageLabel: 'Interface Language',
+      languageHint: 'Synced with topbar language switch.',
+      updateTitle: 'npm Auto-Update',
+      autoUpdateLabel: 'Auto-update from npm',
+      autoUpdateHint: 'Check npm periodically and install new releases when idle.',
+      packageLabel: 'Package',
+      currentVersionLabel: 'Installed',
+      latestVersionLabel: 'Latest on npm',
+      lastCheckedLabel: 'Last checked',
+      neverChecked: 'Never',
+      checkNowButton: 'Check Now',
+      checkingButton: 'Checking...',
+      installNowButton: 'Download & Install',
+      installingButton: 'Installing...',
+      forceInstallButton: 'Install Now (Interrupt Active)',
+      phaseLabels: {
+        idle: 'Idle',
+        checking: 'Checking npm...',
+        up_to_date: 'Up to date',
+        available: 'Update available',
+        downloading: 'Downloading tarball...',
+        staged: 'Downloaded & verified (waiting for idle)',
+        applying: 'Applying update...',
+        applied: 'Updated',
+        restart_required: 'Updated (IDE restart needed for shell changes)',
+        error: 'Update error',
+      },
+      activeBlockingHint: (count) => `${count} active run(s) blocked auto-apply. Finish runs or click Install Now.`,
+      restartRequiredHint: 'Server shell or hooks changed; reload/restart Antigravity MCP server to activate all changes.',
+      concurrencyTitle: 'Concurrency Limits',
+      maxPerBotLabel: 'Per-Bot Limit (1-5)',
+      maxGlobalLabel: 'Global Limit (1-50)',
+      maxPerEngineLabel: 'Per-Engine Limit (1-30)',
+      envOverrideBadge: 'env override',
+      historyTitle: 'History & Cache',
+      maxRunsLabel: 'Retained Runs (20-1000)',
+      saveLimitsButton: 'Save Limits',
+      savingLimitsButton: 'Saving...',
+      limitsSavedBanner: 'Concurrency and history limits saved.',
+      limitsInvalidError: 'Enter valid integers within the allowed range for all limits.',
+      cacheLabel: 'Auxiliary Cache',
+      cacheSummary: (orphanCount, reclaimableText, retainedText) =>
+        `${orphanCount} orphan file(s) (${reclaimableText}) · Retained: ${retainedText}`,
+      cacheLoading: 'Inspecting cache...',
+      cleanCacheButton: 'Clean Cache',
+      cleaningCacheButton: 'Cleaning...',
+      cacheCleanedBanner: (count, freedText) => `Cleaned ${count} orphan file(s), freed ${freedText}.`,
+      settingsSavedBanner: 'Settings saved.',
+      settingsSaveFailedBanner: (detail) => `Failed to save settings: ${detail}`,
+    },
   },
   zh: {
     documentTitle: 'ZeroGrok 管理器',
@@ -1252,6 +1361,66 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
         : running
           ? `zerogrokd 引擎：运行中（PID ${pid ?? '?'}${version ? ` · v${version}` : ''}）`
           : 'zerogrokd 引擎：待命（按需拉起）',
+    settings: {
+      openAriaLabel: '打开 ZeroGrok 设置',
+      title: 'ZeroGrok 设置',
+      closeAriaLabel: '关闭设置',
+      appearanceTitle: '外观与语言',
+      themeLabel: '界面模式',
+      themeHint: '选白天或暗夜模式将屏蔽宿主配色变量，防止串色。',
+      themeSystem: '跟随系统',
+      themeLight: '白天模式',
+      themeDark: '暗夜模式',
+      languageLabel: '界面语言',
+      languageHint: '与顶栏语言切换同步保存。',
+      updateTitle: 'npm 自动更新',
+      autoUpdateLabel: '开启自动更新',
+      autoUpdateHint: '定期检查 npm 最新版本，空闲时自动下载并原子安装。',
+      packageLabel: 'npm 包名',
+      currentVersionLabel: '当前版本',
+      latestVersionLabel: 'npm 最新版本',
+      lastCheckedLabel: '上次检查',
+      neverChecked: '尚未检查',
+      checkNowButton: '立即检查',
+      checkingButton: '检查中…',
+      installNowButton: '下载并安装',
+      installingButton: '安装中…',
+      forceInstallButton: '立即应用（跳过等待）',
+      phaseLabels: {
+        idle: '未检查',
+        checking: '正在检查 npm…',
+        up_to_date: '已是最新',
+        available: '发现新版本',
+        downloading: '正在下载更新包…',
+        staged: '已下载校验，等待任务空闲',
+        applying: '正在覆盖安装…',
+        applied: '已更新',
+        restart_required: '已更新（需重启宿主生效）',
+        error: '更新失败',
+      },
+      activeBlockingHint: (count) => `当前有 ${count} 个任务运行中，已暂缓覆盖；可等待完成或手动立即应用。`,
+      restartRequiredHint: '本次更新包含服务端壳层或 Hook 变更，需刷新或重启 Antigravity MCP 服务。',
+      concurrencyTitle: '并发上限',
+      maxPerBotLabel: '单 Bot 并发 (1-5)',
+      maxGlobalLabel: '全局总并发 (1-50)',
+      maxPerEngineLabel: '单引擎并发 (1-30)',
+      envOverrideBadge: '环境变量覆盖中',
+      historyTitle: '历史记录与缓存',
+      maxRunsLabel: '保留运行条数 (20-1000)',
+      saveLimitsButton: '保存上限设置',
+      savingLimitsButton: '保存中…',
+      limitsSavedBanner: '并发与历史保留上限已保存。',
+      limitsInvalidError: '请为各项上限输入规定范围内的整数。',
+      cacheLabel: '冗余附属缓存',
+      cacheSummary: (orphanCount, reclaimableText, retainedText) =>
+        `可清理 ${orphanCount} 个冗余文件（${reclaimableText}）· 已保留 ${retainedText}`,
+      cacheLoading: '正在统计缓存…',
+      cleanCacheButton: '清理缓存',
+      cleaningCacheButton: '清理中…',
+      cacheCleanedBanner: (count, freedText) => `已清理 ${count} 个冗余文件，释放 ${freedText}。`,
+      settingsSavedBanner: '设置已保存。',
+      settingsSaveFailedBanner: (detail) => `保存设置失败：${detail}`,
+    },
   },
 };
 

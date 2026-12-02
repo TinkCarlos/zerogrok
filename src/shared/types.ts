@@ -4,6 +4,25 @@ export type AgentType = (typeof AGENT_TYPES)[number];
 export const UI_LOCALES = ['en', 'zh'] as const;
 export type UiLocale = (typeof UI_LOCALES)[number];
 
+export const UI_THEMES = ['system', 'light', 'dark'] as const;
+export type UiTheme = (typeof UI_THEMES)[number];
+
+export interface UiPrefs {
+  locale?: UiLocale;
+  theme?: UiTheme;
+}
+
+export const DEFAULT_MAX_CONCURRENT_PER_BOT = 5;
+export const DEFAULT_MAX_CONCURRENT_GLOBAL = 10;
+export const DEFAULT_MAX_CONCURRENT_PER_ENGINE = 6;
+export const DEFAULT_MAX_RUNS_RETAINED = 200;
+
+export const MAX_CONCURRENT_PER_BOT_LIMIT = 5;
+export const MAX_CONCURRENT_GLOBAL_LIMIT = 50;
+export const MAX_CONCURRENT_ENGINE_LIMIT = 30;
+export const MIN_RUNS_RETAINED = 20;
+export const MAX_RUNS_RETAINED = 1000;
+
 export const PERMISSION_MODES = ['chat', 'plan', 'ask', 'agent', 'full'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
@@ -124,7 +143,62 @@ export interface AdapterMcpBridgeSpec {
 export interface PluginSettings {
   version: 1;
   pluginEnabled: boolean;
+  autoUpdate?: boolean;
+  maxConcurrentPerBot?: number;
+  maxConcurrentGlobal?: number;
+  maxConcurrentPerEngine?: number;
+  maxRunsRetained?: number;
   settingsError?: string;
+}
+
+export interface PluginSettingsUpdateInput {
+  autoUpdate?: boolean;
+  maxConcurrentPerBot?: number;
+  maxConcurrentGlobal?: number;
+  maxConcurrentPerEngine?: number;
+  maxRunsRetained?: number;
+}
+
+export interface ResolvedPluginSettings {
+  pluginEnabled: boolean;
+  autoUpdate: boolean;
+  maxConcurrentPerBot: number;
+  maxConcurrentGlobal: number;
+  maxConcurrentPerEngine: number;
+  maxRunsRetained: number;
+  envOverrides: {
+    maxConcurrentPerBot: boolean;
+    maxConcurrentGlobal: boolean;
+    maxConcurrentPerEngine: boolean;
+  };
+  settingsError?: string;
+}
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'staged'
+  | 'applying'
+  | 'applied'
+  | 'restart_required'
+  | 'error';
+
+export interface PluginUpdateStatus {
+  packageName: string;
+  currentVersion: string;
+  latestVersion?: string;
+  updateAvailable: boolean;
+  autoUpdate: boolean;
+  phase: UpdatePhase;
+  checkedAt?: string;
+  activeRunsBlocking?: number;
+  restartRequired?: boolean;
+  reloadRequired?: boolean;
+  error?: string;
+  message?: string;
 }
 
 export interface BotConfig {

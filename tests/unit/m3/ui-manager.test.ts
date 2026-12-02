@@ -166,6 +166,7 @@ class FakeElement {
 class FakeDocument {
   activeElement: FakeElement | null = null;
   uiBuildId?: string;
+  documentElement = new FakeElement('html', this);
 
   querySelector(selector: string): FakeElement | null {
     if (selector !== 'meta[name="zerogrok-ui-build"]' || !this.uiBuildId) return null;
@@ -6589,5 +6590,184 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       bridge.onteardown?.({} as never, {} as never);
       assert.equal(watchSignals.at(-1)?.aborted, true, 'Teardown aborts active watcher');
     }
+  });
+
+  it('opens Settings drawer from gear button, isolates Light/Dark theme from host changes, persists auto-update/limits, and installs update with reload', async () => {
+    const doc = new FakeDocument();
+    const root = doc.createElement('div');
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let currentSettings = {
+      pluginEnabled: true,
+      autoUpdate: false,
+      maxConcurrentPerBot: 5,
+      maxConcurrentGlobal: 10,
+      maxConcurrentPerEngine: 6,
+      maxRunsRetained: 200,
+      envOverrides: {
+        maxConcurrentPerBot: false,
+        maxConcurrentGlobal: false,
+        maxConcurrentPerEngine: false,
+      },
+    };
+    let currentTheme = 'system';
+    let currentUpdateStatus: Record<string, unknown> = {
+      packageName: 'zerogrok',
+      currentVersion: '0.1.0',
+      updateAvailable: false,
+      autoUpdate: false,
+      phase: 'idle',
+    };
+
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostCapabilities: () => ({}),
+      getHostContext: () => ({ theme: 'dark', locale: 'zh' }),
+      callServerTool: async ({ name, arguments: args = {} }) => {
+        calls.push({ name, args });
+        if (name === 'bots_list') {
+          return {
+            content: [],
+            structuredContent: {
+              bots: [],
+              enabledCount: 0,
+              pluginEnabled: true,
+              effectiveEnabledCount: 0,
+              buildId: 'b1',
+              uiBuildId: 'u1',
+              locale: 'zh',
+              theme: currentTheme,
+              pluginVersion: '0.1.0',
+              pluginSettings: currentSettings,
+              updateStatus: currentUpdateStatus,
+            },
+          };
+        }
+        if (name === 'bots_diagnose') {
+          const runGc = Boolean(args.runGc);
+          return {
+            content: [],
+            structuredContent: {
+              runtime: { pid: 1, nodeVersion: 'v24', platform: 'darwin', uptimeSec: 1, loadedBuildId: 'b1', loadedUiBuildId: 'u1', loadedAt: '', needsReload: false, serverRestartNeeded: false },
+              store: { dataDir: '/tmp', pluginEnabled: true, lock: { exists: false, stale: false } },
+              summary: { botCount: 0, enabledBotCount: 0, totalRuns: 0, activeInProcessCount: 0, runningOnDiskCount: 0, deadRunningCount: 0 },
+              gc: { executed: runGc, removedOutputs: runGc ? 0 : 2, removedEvents: 0, removedHookStates: 0, freedBytes: 2048, remainingBytes: 4096 },
+              issues: [],
+            },
+          };
+        }
+        if (name === 'bots_update_settings') {
+          if (typeof args.theme === 'string') currentTheme = args.theme;
+          currentSettings = {
+            ...currentSettings,
+            ...(typeof args.autoUpdate === 'boolean' ? { autoUpdate: args.autoUpdate } : {}),
+            ...(typeof args.maxConcurrentPerBot === 'number' ? { maxConcurrentPerBot: args.maxConcurrentPerBot } : {}),
+            ...(typeof args.maxConcurrentGlobal === 'number' ? { maxConcurrentGlobal: args.maxConcurrentGlobal } : {}),
+            ...(typeof args.maxConcurrentPerEngine === 'number' ? { maxConcurrentPerEngine: args.maxConcurrentPerEngine } : {}),
+            ...(typeof args.maxRunsRetained === 'number' ? { maxRunsRetained: args.maxRunsRetained } : {}),
+          };
+          currentUpdateStatus = { ...currentUpdateStatus, autoUpdate: currentSettings.autoUpdate };
+          return {
+            content: [],
+            structuredContent: {
+              theme: currentTheme,
+              locale: 'zh',
+              pluginSettings: currentSettings,
+              updateStatus: currentUpdateStatus,
+            },
+          };
+        }
+        if (name === 'bots_check_update') {
+          currentUpdateStatus = {
+            packageName: 'zerogrok',
+            currentVersion: '0.1.0',
+            latestVersion: '0.2.0',
+            updateAvailable: true,
+            autoUpdate: currentSettings.autoUpdate,
+            phase: 'available',
+            checkedAt: '2026-12-02T15:00:00.000Z',
+          };
+          return { content: [], structuredContent: currentUpdateStatus };
+        }
+        if (name === 'bots_install_update') {
+          currentUpdateStatus = {
+            packageName: 'zerogrok',
+            currentVersion: '0.2.0',
+            latestVersion: '0.2.0',
+            updateAvailable: false,
+            autoUpdate: currentSettings.autoUpdate,
+            phase: 'applied',
+            reloadRequired: true,
+            restartRequired: false,
+          };
+          return { content: [], structuredContent: currentUpdateStatus };
+        }
+        if (name === 'bots_reload') {
+          return {
+            content: [],
+            structuredContent: { reloaded: true, buildId: 'b2', uiBuildId: 'u1', cancelledRunsCount: 0 },
+          };
+        }
+        if (name === 'bots_check_health') return { content: [], structuredContent: { statuses: [] } };
+        if (name === 'bots_run_history') return { content: [], structuredContent: { runs: [] } };
+        return { content: [], structuredContent: {} };
+      },
+    };
+
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Initial host theme is dark under system mode
+    assert.equal(doc.documentElement.getAttribute('data-theme-mode'), 'system');
+    assert.equal(doc.documentElement.getAttribute('data-theme'), 'dark');
+
+    // Open Settings drawer via gear button
+    const gear = root.findOne((el) => el.getAttribute('data-action') === 'open-settings');
+    assert.ok(gear, 'Topbar gear button exists');
+    gear.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const drawer = root.findOne((el) => el.getAttribute('data-role') === 'settings-drawer');
+    assert.ok(drawer, 'Settings drawer rendered');
+
+    // Switch to explicit Light mode -> host switching back to dark/light does NOT override explicit Light!
+    root.findOne((el) => el.getAttribute('data-action') === 'set-theme' && el.getAttribute('data-theme-value') === 'light')?.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(doc.documentElement.getAttribute('data-theme-mode'), 'light');
+    assert.equal(doc.documentElement.getAttribute('data-theme'), 'light');
+
+    bridge.onhostcontextchanged?.({ theme: 'dark' });
+    assert.equal(doc.documentElement.getAttribute('data-theme'), 'light', 'Explicit light resists host dark change');
+
+    // Toggle auto-update ON
+    root.findOne((el) => el.getAttribute('data-action') === 'toggle-auto-update')?.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(calls.some((c) => c.name === 'bots_update_settings' && c.args.autoUpdate === true));
+
+    // Save updated concurrency & run retention limits
+    const perBotInput = root.findOne((el) => el.getAttribute('name') === 'settings-maxConcurrentPerBot');
+    const retentionInput = root.findOne((el) => el.getAttribute('name') === 'settings-maxRunsRetained');
+    assert.ok(perBotInput && retentionInput);
+    perBotInput.value = '3';
+    perBotInput.dispatch('input');
+    retentionInput.value = '80';
+    retentionInput.dispatch('input');
+    root.findOne((el) => el.getAttribute('data-action') === 'save-settings-limits')?.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(calls.some((c) => c.name === 'bots_update_settings' && c.args.maxConcurrentPerBot === 3 && c.args.maxRunsRetained === 80));
+
+    // Clean cache in Settings
+    root.findOne((el) => el.getAttribute('data-action') === 'clean-cache')?.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(calls.some((c) => c.name === 'bots_diagnose' && c.args.runGc === true));
+
+    // Check update & install -> triggers bots_reload automatically when reloadRequired && !restartRequired
+    root.findOne((el) => el.getAttribute('data-action') === 'check-update')?.click();
+    await new Promise((r) => setTimeout(r, 10));
+    const installBtn = root.findOne((el) => el.getAttribute('data-action') === 'install-update');
+    assert.ok(installBtn, 'Install button appears when updateAvailable is true');
+    installBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(calls.some((c) => c.name === 'bots_install_update'));
+    assert.ok(calls.some((c) => c.name === 'bots_reload'));
   });
 });

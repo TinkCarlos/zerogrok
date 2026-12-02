@@ -5,10 +5,20 @@ import path from 'node:path';
 import { getDirectoryIdentity, resolveProjectPath } from '../shared/project-path.ts';
 import { deadRunPatch, isProcessAlive, STALE_NO_PID_MS } from '../shared/run-liveness.ts';
 import { compareRunTime, groupRunsByRoot, resolveTreeProject, UNATTRIBUTED_PROJECT } from '../shared/run-projects.ts';
-import { readPluginSettings } from '../shared/plugin-data.ts';
+import { readPluginSettings, resolveEffectivePluginSettings } from '../shared/plugin-data.ts';
 import {
   AGENT_TYPES,
+  DEFAULT_MAX_CONCURRENT_GLOBAL,
+  DEFAULT_MAX_CONCURRENT_PER_BOT,
+  DEFAULT_MAX_CONCURRENT_PER_ENGINE,
+  DEFAULT_MAX_RUNS_RETAINED,
+  MAX_CONCURRENT_ENGINE_LIMIT,
+  MAX_CONCURRENT_GLOBAL_LIMIT,
+  MAX_CONCURRENT_PER_BOT_LIMIT,
+  MAX_RUNS_RETAINED,
+  MIN_RUNS_RETAINED,
   UI_LOCALES,
+  UI_THEMES,
   type AgentOptionsCatalog,
   type AgentType,
   type BotConfig,
@@ -16,7 +26,10 @@ import {
   type BotRunRecord,
   type BotUpdateInput,
   type PluginSettings,
+  type PluginSettingsUpdateInput,
   type UiLocale,
+  type UiPrefs,
+  type UiTheme,
 } from '../shared/types.ts';
 import { sanitizeTelemetry } from '../mcp/telemetry.ts';
 import {
@@ -30,10 +43,10 @@ import {
   truncateUtf8,
 } from '../shared/validation.ts';
 
-const DEFAULT_MAX_RUNS = 200;
-export const MAX_CONCURRENT_RUNS_PER_BOT = 5;
-const DEFAULT_MAX_CONCURRENT_RUNS = 10;
-const DEFAULT_MAX_CONCURRENT_RUNS_PER_ENGINE = 6;
+const DEFAULT_MAX_RUNS = DEFAULT_MAX_RUNS_RETAINED;
+export const MAX_CONCURRENT_RUNS_PER_BOT = MAX_CONCURRENT_PER_BOT_LIMIT;
+const DEFAULT_MAX_CONCURRENT_RUNS = DEFAULT_MAX_CONCURRENT_GLOBAL;
+const DEFAULT_MAX_CONCURRENT_RUNS_PER_ENGINE = DEFAULT_MAX_CONCURRENT_PER_ENGINE;
 const MAX_STORED_TEXT_BYTES = 256 * 1024;
 const LOCK_FILENAME = '.store.lock';
 const LOCK_TIMEOUT_MS = 20_000;
@@ -87,7 +100,7 @@ function syncBlockingAncestors(record: BotRunRecord, active: BotRunRecord[]): Se
   return ancestors;
 }
 
-function busyReason(record: BotRunRecord, active: BotRunRecord[]): string | undefined {
+function busyReason(record: BotRunRecord, active: BotRunRecord[], settings?: PluginSettings): string | undefined {
   if (canWrite(record)) {
     const cwd = record.canonicalCwd;
     const exemptAncestors = syncBlockingAncestors(record, active);
@@ -102,20 +115,27 @@ function busyReason(record: BotRunRecord, active: BotRunRecord[]): string | unde
     });
     if (holder) return `cwd_write_conflict: ${describeRun(holder)} is writing in "${cwd}". Run serially or pass an independent cwd.`;
   }
+  const effective = settings ? resolveEffectivePluginSettings(settings) : undefined;
   const rawBotLimit = concurrencyLimit(
     process.env.ZEROGROK_MAX_CONCURRENT_RUNS_PER_BOT,
-    MAX_CONCURRENT_RUNS_PER_BOT,
+    effective?.maxConcurrentPerBot ?? MAX_CONCURRENT_RUNS_PER_BOT,
   );
   const botLimit = Math.min(MAX_CONCURRENT_RUNS_PER_BOT, rawBotLimit);
   const botRuns = active.filter((run) => run.botId === record.botId);
   if (botRuns.length >= botLimit) {
     return `bot_limit: ${record.botId} has ${botRuns.length}/${botLimit} active runs (max ${MAX_CONCURRENT_RUNS_PER_BOT} concurrent instances per agent). Occupied by ${describeOccupancy(botRuns)}.`;
   }
-  const globalLimit = concurrencyLimit(process.env.ZEROGROK_MAX_CONCURRENT_RUNS, DEFAULT_MAX_CONCURRENT_RUNS);
+  const globalLimit = concurrencyLimit(
+    process.env.ZEROGROK_MAX_CONCURRENT_RUNS,
+    effective?.maxConcurrentGlobal ?? DEFAULT_MAX_CONCURRENT_RUNS,
+  );
   if (active.length >= globalLimit) {
     return `global_limit: ${active.length}/${globalLimit} active runs. Occupied by ${describeOccupancy(active)}.`;
   }
-  const engineLimit = concurrencyLimit(process.env.ZEROGROK_MAX_CONCURRENT_RUNS_PER_ENGINE, DEFAULT_MAX_CONCURRENT_RUNS_PER_ENGINE);
+  const engineLimit = concurrencyLimit(
+    process.env.ZEROGROK_MAX_CONCURRENT_RUNS_PER_ENGINE,
+    effective?.maxConcurrentPerEngine ?? DEFAULT_MAX_CONCURRENT_RUNS_PER_ENGINE,
+  );
   const engineRuns = active.filter((run) => run.agent === record.agent);
   if (engineRuns.length >= engineLimit) {
     return `engine_limit: ${record.agent} has ${engineRuns.length}/${engineLimit} active runs. Occupied by ${describeOccupancy(engineRuns)}.`;
@@ -176,6 +196,7 @@ export class BotStore {
   private readonly prefsPath: string;
   private readonly optionsCachePath: string;
   private readonly maxRuns: number;
+  private readonly explicitMaxRuns?: number;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
   private queue: Promise<unknown> = Promise.resolve();
@@ -186,6 +207,7 @@ export class BotStore {
     this.runsPath = path.join(this.dataDir, 'runs.json');
     this.prefsPath = path.join(this.dataDir, 'ui-prefs.json');
     this.optionsCachePath = path.join(this.dataDir, 'agent-options-cache.json');
+    this.explicitMaxRuns = options.maxRuns;
     this.maxRuns = options.maxRuns ?? DEFAULT_MAX_RUNS;
     this.lockTimeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
     this.staleLockMs = options.staleLockMs ?? STALE_LOCK_MS;
@@ -338,9 +360,10 @@ export class BotStore {
   }
 
   private async saveRunsInternal(runs: BotRunRecord[]): Promise<void> {
+    const effectiveMaxRuns = this.explicitMaxRuns ?? this.getPluginSettings().maxRunsRetained ?? this.maxRuns;
     let retainedCount = runs.length;
     const evicted = new Set<BotRunRecord>();
-    if (retainedCount > this.maxRuns) {
+    if (retainedCount > effectiveMaxRuns) {
       const finishedTrees = [...groupRunsByRoot(runs).values()]
         .filter((tree) => tree.every((run) => run.status !== 'running'))
         .map((tree) => ({
@@ -351,7 +374,7 @@ export class BotStore {
         .sort((a, b) => compareRunTime(a.endedAt, b.endedAt) ||
           runs.indexOf(b.tree[0]) - runs.indexOf(a.tree[0]));
       for (const { tree } of finishedTrees) {
-        if (retainedCount <= this.maxRuns) break;
+        if (retainedCount <= effectiveMaxRuns) break;
         tree.forEach((run) => evicted.add(run));
         retainedCount -= tree.length;
       }
@@ -396,7 +419,7 @@ export class BotStore {
     };
   }
 
-  private async loadPrefsInternal(): Promise<{ locale?: UiLocale }> {
+  private async loadPrefsInternal(): Promise<UiPrefs> {
     let rawText: string;
     try {
       rawText = await readFile(this.prefsPath, 'utf8');
@@ -418,10 +441,20 @@ export class BotStore {
       return {};
     }
 
-    const candidate = (parsed as { locale?: unknown }).locale;
-    return typeof candidate === 'string' && (UI_LOCALES as readonly string[]).includes(candidate)
-      ? { locale: candidate as UiLocale }
-      : {};
+    const rawLocale = (parsed as { locale?: unknown }).locale;
+    const rawTheme = (parsed as { theme?: unknown }).theme;
+    const prefs: UiPrefs = {};
+    if (typeof rawLocale === 'string' && (UI_LOCALES as readonly string[]).includes(rawLocale)) {
+      prefs.locale = rawLocale as UiLocale;
+    }
+    if (typeof rawTheme === 'string' && (UI_THEMES as readonly string[]).includes(rawTheme)) {
+      prefs.theme = rawTheme as UiTheme;
+    }
+    return prefs;
+  }
+
+  async getUiPrefs(): Promise<UiPrefs> {
+    return this.enqueue(() => this.loadPrefsInternal());
   }
 
   async getLocale(): Promise<UiLocale | undefined> {
@@ -436,8 +469,35 @@ export class BotStore {
       throw new Error(`Unsupported UI locale: "${String(locale)}"`);
     }
     return this.enqueueWrite(async () => {
-      await this.atomicWriteJson(this.prefsPath, { version: 1, locale });
+      const current = await this.loadPrefsInternal();
+      await this.atomicWriteJson(this.prefsPath, {
+        version: 1,
+        locale,
+        ...(current.theme ? { theme: current.theme } : {}),
+      });
       return locale;
+    });
+  }
+
+  async getTheme(): Promise<UiTheme | undefined> {
+    return this.enqueue(async () => {
+      const prefs = await this.loadPrefsInternal();
+      return prefs.theme;
+    });
+  }
+
+  async setTheme(theme: UiTheme): Promise<UiTheme> {
+    if (!(UI_THEMES as readonly string[]).includes(theme)) {
+      throw new Error(`Unsupported UI theme: "${String(theme)}"`);
+    }
+    return this.enqueueWrite(async () => {
+      const current = await this.loadPrefsInternal();
+      await this.atomicWriteJson(this.prefsPath, {
+        version: 1,
+        ...(current.locale ? { locale: current.locale } : {}),
+        theme,
+      });
+      return theme;
     });
   }
 
@@ -510,9 +570,58 @@ export class BotStore {
       if (current.settingsError) {
         throw Object.assign(new Error(current.settingsError), { code: 'settings_unavailable' });
       }
-      const settings: PluginSettings = { version: 1, pluginEnabled: enabled };
+      const settings: PluginSettings = {
+        ...current,
+        version: 1,
+        pluginEnabled: enabled,
+      };
+      delete settings.settingsError;
       await this.atomicWriteJson(path.join(this.dataDir, 'settings.json'), settings);
       return settings;
+    });
+  }
+
+  async updatePluginSettings(patch: PluginSettingsUpdateInput): Promise<PluginSettings> {
+    const assertIntRange = (name: string, val: unknown, min: number, max: number): number => {
+      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < min || val > max) {
+        throw new Error(`${name} must be an integer between ${min} and ${max}.`);
+      }
+      return val;
+    };
+    if (patch.autoUpdate !== undefined && typeof patch.autoUpdate !== 'boolean') {
+      throw new Error('autoUpdate must be a boolean.');
+    }
+    if (patch.maxConcurrentPerBot !== undefined) {
+      assertIntRange('maxConcurrentPerBot', patch.maxConcurrentPerBot, 1, MAX_CONCURRENT_RUNS_PER_BOT);
+    }
+    if (patch.maxConcurrentGlobal !== undefined) {
+      assertIntRange('maxConcurrentGlobal', patch.maxConcurrentGlobal, 1, MAX_CONCURRENT_GLOBAL_LIMIT);
+    }
+    if (patch.maxConcurrentPerEngine !== undefined) {
+      assertIntRange('maxConcurrentPerEngine', patch.maxConcurrentPerEngine, 1, MAX_CONCURRENT_ENGINE_LIMIT);
+    }
+    if (patch.maxRunsRetained !== undefined) {
+      assertIntRange('maxRunsRetained', patch.maxRunsRetained, MIN_RUNS_RETAINED, MAX_RUNS_RETAINED);
+    }
+
+    return this.enqueueWrite(async () => {
+      const current = this.getPluginSettings();
+      if (current.settingsError) {
+        throw Object.assign(new Error(current.settingsError), { code: 'settings_unavailable' });
+      }
+      const next: PluginSettings = {
+        ...current,
+        version: 1,
+        pluginEnabled: current.pluginEnabled,
+        ...(patch.autoUpdate !== undefined ? { autoUpdate: patch.autoUpdate } : {}),
+        ...(patch.maxConcurrentPerBot !== undefined ? { maxConcurrentPerBot: patch.maxConcurrentPerBot } : {}),
+        ...(patch.maxConcurrentGlobal !== undefined ? { maxConcurrentGlobal: patch.maxConcurrentGlobal } : {}),
+        ...(patch.maxConcurrentPerEngine !== undefined ? { maxConcurrentPerEngine: patch.maxConcurrentPerEngine } : {}),
+        ...(patch.maxRunsRetained !== undefined ? { maxRunsRetained: patch.maxRunsRetained } : {}),
+      };
+      delete next.settingsError;
+      await this.atomicWriteJson(path.join(this.dataDir, 'settings.json'), next);
+      return next;
     });
   }
 
@@ -729,7 +838,8 @@ export class BotStore {
   ): Promise<BotRunRecord> {
     return this.enqueueWrite(async () => {
       const runs = await this.loadRunsInternal();
-      if (checkAdmission) checkAdmission(await this.loadBotsInternal(), this.getPluginSettings());
+      const settings = this.getPluginSettings();
+      if (checkAdmission) checkAdmission(await this.loadBotsInternal(), settings);
       const existing = runs.find((run) => run.runId === record.runId);
       if (existing && existing.status !== 'running') return existing;
       let attributed = record;
@@ -753,7 +863,7 @@ export class BotStore {
           runs[index] = { ...run, ...deadRunPatch(run, nowMs) };
           reconciled = true;
         }
-        const reason = busyReason(attributed, active);
+        const reason = busyReason(attributed, active, settings);
         if (reason) {
           if (reconciled) await this.saveRunsInternal(runs);
           throw new RunAdmissionError(reason);

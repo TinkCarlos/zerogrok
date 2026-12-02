@@ -20,12 +20,19 @@ import type { CommandRunner } from '../adapters/interface.ts';
 import {
   AGENT_TYPES,
   ISOLATION_MODES,
+  MAX_CONCURRENT_ENGINE_LIMIT,
+  MAX_CONCURRENT_GLOBAL_LIMIT,
+  MAX_CONCURRENT_PER_BOT_LIMIT,
+  MAX_RUNS_RETAINED,
+  MIN_RUNS_RETAINED,
   PERMISSION_MODES,
   UI_LOCALES,
+  UI_THEMES,
   type BotRunRecord,
   type DiagnosticsIssue,
   type DiagnosticsReport,
 } from '../shared/types.ts';
+import { resolveEffectivePluginSettings } from '../shared/plugin-data.ts';
 import { isProcessAlive, STALE_NO_PID_MS } from '../shared/run-liveness.ts';
 import {
   DEFAULT_SUMMARY_INLINE_BYTES,
@@ -56,6 +63,7 @@ import {
 } from './artifacts.ts';
 import { OverviewCdpBridge, type HostConversationSnapshot, type OverviewBridgeOptions } from '../overview/cdp-bridge.ts';
 import { capDispatchResultForMcp, capRunsForMcpResult, jsonToolResult } from './tool-results.ts';
+import { PluginUpdater, type PluginUpdaterOptions } from './updater.ts';
 
 export { RUNTIME_ABI_VERSION };
 
@@ -69,6 +77,9 @@ export interface BotMcpServerOptions {
   overviewBridge?: boolean | Partial<OverviewBridgeOptions>;
   antigravityAppDataDir?: string;
   conversationIndex?: ConversationRunIndex | false;
+  updater?: PluginUpdater;
+  updaterOptions?: Partial<PluginUpdaterOptions>;
+  enableAutoUpdateScheduler?: boolean;
   getHostConversation?: () => HostConversationSnapshot | undefined;
   waitForHostConversationChange?: (
     afterSeq: number,
@@ -142,6 +153,19 @@ export function createBotRuntime(options: RuntimeOptions) {
     return Promise.resolve(handlers.get(request.method)!(request as never, extra!)) as Promise<Result>;
   }
   const { buildId, uiBuildId, loadedAt } = options;
+  const runtimeModuleDir = path.dirname(fileURLToPath(import.meta.url));
+  const runtimeBundled = path.extname(fileURLToPath(import.meta.url)) === '.mjs';
+  const runtimeDistDir = path.resolve(runtimeModuleDir, runtimeBundled ? '..' : '../../dist');
+  const pluginRoot = path.resolve(runtimeDistDir, '..');
+  const updater = options.updater ?? new PluginUpdater({
+    pluginRoot,
+    getActiveRunCount: () => router.getActiveRunIds().length,
+    getAutoUpdateEnabled: () => Boolean(store.getPluginSettings().autoUpdate),
+    ...options.updaterOptions,
+  });
+  if (options.enableAutoUpdateScheduler ?? runtimeBundled) {
+    updater.startScheduler();
+  }
   const overviewBridge = shouldAutoEnableOverviewBridge(options, store.dataDir)
     ? new OverviewCdpBridge({
         dataDir: store.dataDir,
@@ -167,8 +191,11 @@ export function createBotRuntime(options: RuntimeOptions) {
     return Promise.resolve(readHostConversation());
   };
   const managerPayload = async () => {
-    const [bots, locale] = await Promise.all([store.listBots(), store.getLocale()]);
-    const { pluginEnabled, settingsError } = store.getPluginSettings();
+    const [bots, prefs] = await Promise.all([store.listBots(), store.getUiPrefs()]);
+    const rawSettings = store.getPluginSettings();
+    const { pluginEnabled, settingsError } = rawSettings;
+    const pluginSettings = resolveEffectivePluginSettings(rawSettings);
+    const updateStatus = updater.getStatus();
     const enabledCount = bots.filter((bot) => bot.enabled).length;
     return {
       bots,
@@ -179,7 +206,11 @@ export function createBotRuntime(options: RuntimeOptions) {
       buildId,
       uiBuildId,
       loadedAt,
-      ...(locale ? { locale } : {}),
+      ...(prefs.locale ? { locale: prefs.locale } : {}),
+      theme: prefs.theme ?? 'system',
+      pluginVersion: updateStatus.currentVersion,
+      pluginSettings,
+      updateStatus,
     };
   };
 
@@ -689,6 +720,100 @@ export function createBotRuntime(options: RuntimeOptions) {
   );
 
   server.registerTool(
+    'bots_update_settings',
+    {
+      title: 'Update ZeroGrok Settings',
+      description: 'Persist UI preferences (theme, locale) and plugin settings (autoUpdate, concurrency limits, run history retention).',
+      inputSchema: {
+        theme: z.enum(UI_THEMES).optional(),
+        locale: z.enum(UI_LOCALES).optional(),
+        autoUpdate: z.boolean().optional(),
+        maxConcurrentPerBot: z.number().int().min(1).max(MAX_CONCURRENT_PER_BOT_LIMIT).optional(),
+        maxConcurrentGlobal: z.number().int().min(1).max(MAX_CONCURRENT_GLOBAL_LIMIT).optional(),
+        maxConcurrentPerEngine: z.number().int().min(1).max(MAX_CONCURRENT_ENGINE_LIMIT).optional(),
+        maxRunsRetained: z.number().int().min(MIN_RUNS_RETAINED).max(MAX_RUNS_RETAINED).optional(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async (args) => {
+      try {
+        const prevSettings = store.getPluginSettings();
+        if (args.locale !== undefined) await store.setLocale(args.locale);
+        if (args.theme !== undefined) await store.setTheme(args.theme);
+
+        const settingsPatch = {
+          ...(args.autoUpdate !== undefined ? { autoUpdate: args.autoUpdate } : {}),
+          ...(args.maxConcurrentPerBot !== undefined ? { maxConcurrentPerBot: args.maxConcurrentPerBot } : {}),
+          ...(args.maxConcurrentGlobal !== undefined ? { maxConcurrentGlobal: args.maxConcurrentGlobal } : {}),
+          ...(args.maxConcurrentPerEngine !== undefined ? { maxConcurrentPerEngine: args.maxConcurrentPerEngine } : {}),
+          ...(args.maxRunsRetained !== undefined ? { maxRunsRetained: args.maxRunsRetained } : {}),
+        };
+        const rawSettings = Object.keys(settingsPatch).length > 0
+          ? await store.updatePluginSettings(settingsPatch)
+          : prevSettings;
+
+        if (args.autoUpdate === true && prevSettings.autoUpdate !== true) {
+          void updater.triggerAutoUpdateIfEnabled();
+        }
+
+        const prefs = await store.getUiPrefs();
+        return jsonToolResult({
+          theme: prefs.theme ?? 'system',
+          ...(prefs.locale ? { locale: prefs.locale } : {}),
+          pluginSettings: resolveEffectivePluginSettings(rawSettings),
+          updateStatus: updater.getStatus(),
+        });
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'bots_check_update',
+    {
+      title: 'Check ZeroGrok Update',
+      description: 'Check npm registry for a newer ZeroGrok release and optionally download/install it.',
+      inputSchema: {
+        installIfAvailable: z.boolean().optional(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async ({ installIfAvailable }) => {
+      try {
+        const checked = await updater.checkForUpdate();
+        if (installIfAvailable && checked.updateAvailable) {
+          const installed = await updater.downloadAndInstallUpdate({ forceWhileBusy: false });
+          return jsonToolResult(installed as unknown as Record<string, unknown>);
+        }
+        return jsonToolResult(checked as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'bots_install_update',
+    {
+      title: 'Install ZeroGrok Update',
+      description: 'Download, verify, and apply a pending ZeroGrok npm update.',
+      inputSchema: {
+        forceWhileBusy: z.boolean().optional(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async ({ forceWhileBusy }) => {
+      try {
+        const status = await updater.downloadAndInstallUpdate({ forceWhileBusy });
+        return jsonToolResult(status as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     'bots_create',
     {
       title: 'Create Bot',
@@ -992,10 +1117,6 @@ export function createBotRuntime(options: RuntimeOptions) {
     },
   );
 
-  const runtimeModuleDir = path.dirname(fileURLToPath(import.meta.url));
-  const runtimeBundled = path.extname(fileURLToPath(import.meta.url)) === '.mjs';
-  const runtimeDistDir = path.resolve(runtimeModuleDir, runtimeBundled ? '..' : '../../dist');
-
   registerAppTool(
     server,
     'bots_diagnose',
@@ -1212,6 +1333,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     listResources: (request: ListResourcesRequest = { method: 'resources/list' }) => handle<ListResourcesResult>(request),
     readResource: (request: ReadResourceRequest) => handle<ReadResourceResult>(request),
     async dispose({ cancelActiveRuns }: { cancelActiveRuns: boolean }) {
+      await updater.stopScheduler().catch(() => {});
       await overviewBridge?.dispose().catch(() => {});
       if (cancelActiveRuns) return router.cancelActiveRunsForReload();
       await router.shutdownAsync();

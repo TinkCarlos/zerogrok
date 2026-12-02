@@ -1,11 +1,19 @@
 import {
   App,
-  applyDocumentTheme,
   applyHostFonts,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import {
   AGENT_TYPES,
+  DEFAULT_MAX_CONCURRENT_GLOBAL,
+  DEFAULT_MAX_CONCURRENT_PER_BOT,
+  DEFAULT_MAX_CONCURRENT_PER_ENGINE,
+  DEFAULT_MAX_RUNS_RETAINED,
+  MAX_CONCURRENT_ENGINE_LIMIT,
+  MAX_CONCURRENT_GLOBAL_LIMIT,
+  MAX_CONCURRENT_PER_BOT_LIMIT,
+  MAX_RUNS_RETAINED,
+  MIN_RUNS_RETAINED,
   PERMISSION_MODES,
   collectPreflightWarnings,
   type AgentModelOption,
@@ -20,9 +28,12 @@ import {
   type HealthStatus,
   type HotSwapSlotResult,
   type PermissionMode,
+  type PluginUpdateStatus,
+  type ResolvedPluginSettings,
   type RunStreamEvent,
   type RunTelemetry,
   type UiLocale,
+  type UiTheme,
 } from '../shared/types.ts';
 import {
   getAgentSummaries,
@@ -33,6 +44,7 @@ import {
   type ExtraArgsErrorCode,
   type UiMessages,
 } from './i18n.ts';
+import { applyThemePreference, normalizeTheme } from './theme.ts';
 import { assignAvatarSlots, avatarSpec, createBotAvatar, slotForUnknown } from './avatar.ts';
 import {
   ALL_PROJECTS,
@@ -112,6 +124,7 @@ export interface McpAppBridge {
 export interface MountManagerOptions {
   initialView?: UiView;
   initialLocale?: UiLocale;
+  initialTheme?: UiTheme;
   standalone?: boolean;
   alreadyConnected?: boolean;
   initialBanner?: ManagerState['banner'];
@@ -121,6 +134,7 @@ interface HotSwapPayload {
   bridge: McpAppBridge;
   view: UiView;
   locale: UiLocale;
+  theme?: UiTheme;
   banner?: ManagerState['banner'];
 }
 
@@ -421,6 +435,10 @@ interface ManagerSnapshot {
   buildId?: string;
   bots?: BotConfig[];
   locale?: unknown;
+  theme?: unknown;
+  pluginVersion?: string;
+  pluginSettings?: ResolvedPluginSettings;
+  updateStatus?: PluginUpdateStatus;
   pluginEnabled?: boolean;
   settingsError?: string;
   uiBuildId?: string;
@@ -435,11 +453,20 @@ interface ReloadResult {
   cancellationWarnings?: string[];
 }
 
+interface SettingsLimitsDraft {
+  maxConcurrentPerBot: string;
+  maxConcurrentGlobal: string;
+  maxConcurrentPerEngine: string;
+  maxRunsRetained: string;
+}
+
 interface ManagerState {
   view: UiView;
   locale: UiLocale;
   localePinned: boolean;
   userLocaleSet: boolean;
+  theme: UiTheme;
+  userThemeSet: boolean;
   connected: boolean;
   standalone: boolean;
   loading: boolean;
@@ -449,6 +476,14 @@ interface ManagerState {
   pluginStatusLoaded: boolean;
   legacyMcpServer: boolean;
   settingsError?: string;
+  pluginVersion?: string;
+  pluginSettings?: ResolvedPluginSettings;
+  updateStatus?: PluginUpdateStatus;
+  settingsOpen: boolean;
+  updateBusy: boolean;
+  settingsSaving: boolean;
+  settingsFeedback?: { kind: 'info' | 'error'; text: LocalizableText };
+  settingsDraft: SettingsLimitsDraft;
   uiBuildId?: string;
   health: HealthStatus[];
   healthLoaded: boolean;
@@ -939,12 +974,15 @@ function getEffectiveModelCapabilities(
   };
 }
 
-function applyHostContextSafe(ctx: HostContext | undefined): void {
-  if (!ctx || typeof document === 'undefined') return;
+function applyHostContextSafe(
+  doc: Document | undefined,
+  themePref: UiTheme,
+  ctx: HostContext | undefined,
+): void {
+  if (typeof document === 'undefined' && !doc) return;
   try {
-    if (ctx.theme) applyDocumentTheme(ctx.theme);
-    if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-    if (ctx.styles?.css?.fonts) {
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    if (ctx?.styles?.css?.fonts) {
       try {
         applyHostFonts(ctx.styles.css.fonts);
       } catch {
@@ -954,6 +992,34 @@ function applyHostContextSafe(ctx: HostContext | undefined): void {
   } catch {
     // Ignore when running inside minimal headless test environments
   }
+  applyThemePreference(doc, themePref, ctx?.theme);
+}
+
+function createGearSvg(doc: Document): Element | null {
+  if (typeof doc.createElementNS !== 'function') return null;
+  const svg = createSvgElement(doc, 'svg', {
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.8',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  });
+  svg.appendChild(createSvgElement(doc, 'circle', { cx: '12', cy: '12', r: '3' }));
+  svg.appendChild(
+    createSvgElement(doc, 'path', {
+      d: 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
+    }),
+  );
+  return svg;
+}
+
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export async function mountManagerApp(
@@ -969,12 +1035,15 @@ export async function mountManagerApp(
   const doc = root.ownerDocument ?? globalThis.document;
   const standalone = Boolean(options.standalone);
   const initialLocale = options.initialLocale ?? detectBrowserLocale() ?? 'en';
+  const initialTheme: UiTheme = options.initialTheme ?? 'system';
 
   const state: ManagerState = {
     view: options.initialView ?? 'bots',
     locale: initialLocale,
     localePinned: Boolean(options.initialLocale),
     userLocaleSet: false,
+    theme: initialTheme,
+    userThemeSet: Boolean(options.initialTheme),
     connected: false,
     standalone,
     loading: !standalone,
@@ -985,6 +1054,15 @@ export async function mountManagerApp(
     pluginEnabled: true,
     pluginStatusLoaded: false,
     legacyMcpServer: false,
+    settingsOpen: false,
+    updateBusy: false,
+    settingsSaving: false,
+    settingsDraft: {
+      maxConcurrentPerBot: String(DEFAULT_MAX_CONCURRENT_PER_BOT),
+      maxConcurrentGlobal: String(DEFAULT_MAX_CONCURRENT_GLOBAL),
+      maxConcurrentPerEngine: String(DEFAULT_MAX_CONCURRENT_PER_ENGINE),
+      maxRunsRetained: String(DEFAULT_MAX_RUNS_RETAINED),
+    },
     health: [],
     healthLoaded: false,
     healthRefreshing: false,
@@ -1169,12 +1247,17 @@ export async function mountManagerApp(
   let bannerTimerTarget: ManagerState['banner'] = undefined;
   let bannerPaused = false;
   let dismissedUiUpdateBuildId: string | undefined;
+  let lastHostContext: HostContext | undefined;
   let botFormDialog: HTMLDialogElement | null = null;
+  let settingsDialog: HTMLDialogElement | null = null;
+  let lastSettingsOpen = false;
   let formReturnFocus: { action: string; botId?: string } | null = null;
+  let settingsReturnFocus = false;
   let lastFormError: LocalizableText | undefined = undefined;
   let animFlags = {
     enterView: false,
     formEnter: false,
+    settingsEnter: false,
     testEnter: false,
     popoverEnter: false,
     confirmDeleteId: null as string | null,
@@ -1356,6 +1439,15 @@ export async function mountManagerApp(
     return el('span', { className: `badge badge-${variant}` }, [text]);
   }
 
+  function syncDraftFromPluginSettings(settings: ResolvedPluginSettings): void {
+    state.settingsDraft = {
+      maxConcurrentPerBot: String(settings.maxConcurrentPerBot),
+      maxConcurrentGlobal: String(settings.maxConcurrentGlobal),
+      maxConcurrentPerEngine: String(settings.maxConcurrentPerEngine),
+      maxRunsRetained: String(settings.maxRunsRetained),
+    };
+  }
+
   function applyManagerSnapshot(data: ManagerSnapshot): void {
     if (Array.isArray(data.bots)) {
       state.bots = data.bots;
@@ -1383,6 +1475,19 @@ export async function mountManagerApp(
     }
     if (typeof data.uiBuildId === 'string') state.uiBuildId = data.uiBuildId;
     applyServerLocale(data.locale);
+    if (!state.userThemeSet) {
+      const persistedTheme = normalizeTheme(data.theme);
+      if (persistedTheme) {
+        state.theme = persistedTheme;
+        applyThemePreference(doc, state.theme, lastHostContext?.theme);
+      }
+    }
+    if (typeof data.pluginVersion === 'string') state.pluginVersion = data.pluginVersion;
+    if (data.pluginSettings) {
+      state.pluginSettings = data.pluginSettings;
+      if (!state.settingsOpen) syncDraftFromPluginSettings(data.pluginSettings);
+    }
+    if (data.updateStatus) state.updateStatus = data.updateStatus;
   }
 
   async function loadBots(): Promise<void> {
@@ -1989,6 +2094,7 @@ export async function mountManagerApp(
     if (cached) {
       syncFormVariantFromModel(cached, draft);
     }
+    state.settingsOpen = false;
     state.form = draft;
     if (state.connected && !state.agentCatalogLoading[draft.agent] && !hasSavedModels(state.agentCatalogs[draft.agent])) {
       ensureAgentCatalog(draft.agent);
@@ -2309,6 +2415,7 @@ export async function mountManagerApp(
         bridge,
         view: state.view,
         locale: state.locale,
+        theme: state.theme,
         banner: successBanner,
       };
 
@@ -2535,6 +2642,200 @@ export async function mountManagerApp(
       state.banner = { kind: 'error', text: (t) => t.diagnoseFailedBanner(msg) };
     } finally {
       state.diagnosing = false;
+      state.gcRunning = false;
+      render();
+    }
+  }
+
+  function openSettingsDrawer(): void {
+    if (state.form && !state.form.submitting) {
+      state.form = null;
+      state.agentCatalogRefreshErrors = {};
+    }
+    if (state.pluginSettings) {
+      syncDraftFromPluginSettings(state.pluginSettings);
+    }
+    state.settingsFeedback = undefined;
+    state.settingsOpen = true;
+    settingsReturnFocus = true;
+    render();
+    if (state.connected && !state.legacyMcpServer && !state.diagnosing && !state.gcRunning) {
+      void handleDiagnose(false);
+    }
+  }
+
+  function closeSettingsDrawer(): void {
+    if (!state.settingsOpen) return;
+    state.settingsOpen = false;
+    state.settingsFeedback = undefined;
+    render();
+  }
+
+  async function persistSettingsPatch(patch: {
+    theme?: UiTheme;
+    locale?: UiLocale;
+    autoUpdate?: boolean;
+    maxConcurrentPerBot?: number;
+    maxConcurrentGlobal?: number;
+    maxConcurrentPerEngine?: number;
+    maxRunsRetained?: number;
+  }): Promise<{
+    theme: UiTheme;
+    locale?: UiLocale;
+    pluginSettings: ResolvedPluginSettings;
+    updateStatus: PluginUpdateStatus;
+  }> {
+    const res = await callTool<{
+      theme: UiTheme;
+      locale?: UiLocale;
+      pluginSettings: ResolvedPluginSettings;
+      updateStatus: PluginUpdateStatus;
+    }>('bots_update_settings', patch);
+    if (res.pluginSettings) {
+      state.pluginSettings = res.pluginSettings;
+      syncDraftFromPluginSettings(res.pluginSettings);
+    }
+    if (res.updateStatus) state.updateStatus = res.updateStatus;
+    return res;
+  }
+
+  async function handleSetTheme(next: UiTheme): Promise<void> {
+    state.theme = next;
+    state.userThemeSet = true;
+    state.settingsFeedback = undefined;
+    applyThemePreference(doc, next, lastHostContext?.theme);
+    render();
+    if (!state.connected || state.legacyMcpServer) return;
+    try {
+      await persistSettingsPatch({ theme: next });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isMissingManagementToolError(msg)) {
+        state.legacyMcpServer = true;
+      } else {
+        state.settingsFeedback = { kind: 'error', text: (t) => t.settings.settingsSaveFailedBanner(msg) };
+      }
+    }
+    render();
+  }
+
+  async function handleToggleAutoUpdate(): Promise<void> {
+    if (!state.connected || state.legacyMcpServer || state.settingsSaving) return;
+    const next = !(state.pluginSettings?.autoUpdate ?? state.updateStatus?.autoUpdate ?? false);
+    state.settingsSaving = true;
+    state.settingsFeedback = undefined;
+    render();
+    try {
+      await persistSettingsPatch({ autoUpdate: next });
+      state.settingsFeedback = { kind: 'info', text: (t) => t.settings.settingsSavedBanner };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      state.settingsFeedback = { kind: 'error', text: (t) => t.settings.settingsSaveFailedBanner(msg) };
+    } finally {
+      state.settingsSaving = false;
+      render();
+    }
+  }
+
+  async function handleCheckUpdate(): Promise<void> {
+    if (!state.connected || state.legacyMcpServer || state.updateBusy) return;
+    state.updateBusy = true;
+    state.settingsFeedback = undefined;
+    render();
+    try {
+      const status = await callTool<PluginUpdateStatus>('bots_check_update', {});
+      state.updateStatus = status;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      state.settingsFeedback = { kind: 'error', text: (t) => t.settings.settingsSaveFailedBanner(msg) };
+    } finally {
+      state.updateBusy = false;
+      render();
+    }
+  }
+
+  async function handleInstallUpdate(forceWhileBusy: boolean): Promise<void> {
+    if (!state.connected || state.legacyMcpServer || state.updateBusy) return;
+    state.updateBusy = true;
+    state.settingsFeedback = undefined;
+    render();
+    try {
+      const status = await callTool<PluginUpdateStatus>('bots_install_update', { forceWhileBusy });
+      state.updateStatus = status;
+      state.pluginVersion = status.currentVersion;
+      if (status.reloadRequired && !status.restartRequired) {
+        state.settingsOpen = false;
+        state.updateBusy = false;
+        await handleReload();
+        return;
+      }
+      if (status.error) {
+        state.settingsFeedback = { kind: 'error', text: status.error };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      state.settingsFeedback = { kind: 'error', text: (t) => t.settings.settingsSaveFailedBanner(msg) };
+    } finally {
+      state.updateBusy = false;
+      render();
+    }
+  }
+
+  async function handleSaveLimits(): Promise<void> {
+    if (!state.connected || state.legacyMcpServer || state.settingsSaving) return;
+    const parseIntInput = (raw: string, min: number, max: number): number | null => {
+      const trimmed = raw.trim();
+      if (!/^\d+$/.test(trimmed)) return null;
+      const n = Number(trimmed);
+      return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
+    };
+    const perBot = parseIntInput(state.settingsDraft.maxConcurrentPerBot, 1, MAX_CONCURRENT_PER_BOT_LIMIT);
+    const global = parseIntInput(state.settingsDraft.maxConcurrentGlobal, 1, MAX_CONCURRENT_GLOBAL_LIMIT);
+    const perEngine = parseIntInput(state.settingsDraft.maxConcurrentPerEngine, 1, MAX_CONCURRENT_ENGINE_LIMIT);
+    const maxRuns = parseIntInput(state.settingsDraft.maxRunsRetained, MIN_RUNS_RETAINED, MAX_RUNS_RETAINED);
+    if (perBot === null || global === null || perEngine === null || maxRuns === null) {
+      state.settingsFeedback = { kind: 'error', text: (t) => t.settings.limitsInvalidError };
+      render();
+      return;
+    }
+    state.settingsSaving = true;
+    state.settingsFeedback = undefined;
+    render();
+    try {
+      await persistSettingsPatch({
+        maxConcurrentPerBot: perBot,
+        maxConcurrentGlobal: global,
+        maxConcurrentPerEngine: perEngine,
+        maxRunsRetained: maxRuns,
+      });
+      state.settingsFeedback = { kind: 'info', text: (t) => t.settings.limitsSavedBanner };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      state.settingsFeedback = { kind: 'error', text: (t) => t.settings.settingsSaveFailedBanner(msg) };
+    } finally {
+      state.settingsSaving = false;
+      render();
+    }
+  }
+
+  async function handleCleanCacheFromSettings(): Promise<void> {
+    if (!state.connected || state.legacyMcpServer || state.gcRunning || state.diagnosing) return;
+    state.gcRunning = true;
+    state.settingsFeedback = undefined;
+    render();
+    try {
+      const report = await callTool<DiagnosticsReport>('bots_diagnose', { runGc: true });
+      state.diagnostics = report;
+      const totalRemoved = report.gc.removedOutputs + report.gc.removedEvents + report.gc.removedHookStates;
+      const freedText = formatByteSize(report.gc.freedBytes);
+      state.settingsFeedback = {
+        kind: 'info',
+        text: (t) => t.settings.cacheCleanedBanner(totalRemoved, freedText),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      state.settingsFeedback = { kind: 'error', text: (t) => t.diagnoseFailedBanner(msg) };
+    } finally {
       state.gcRunning = false;
       render();
     }
@@ -8179,7 +8480,9 @@ export async function mountManagerApp(
       if (typeof dlg.close === 'function' && dlg.open) {
         dlg.close();
       }
-      modalHost.replaceChildren();
+      if (!state.settingsOpen) {
+        modalHost.replaceChildren();
+      }
       if (!retainControlFocus && !liveFocusKey && formReturnFocus) {
         const { action: retAction, botId: retBotId } = formReturnFocus;
         const botSel = retBotId && BOT_ID_PATTERN.test(retBotId) ? `[data-bot-id="${retBotId}"]` : '';
@@ -8187,6 +8490,344 @@ export async function mountManagerApp(
         invoker?.focus?.({ preventScroll: true });
       }
       formReturnFocus = null;
+    }
+  }
+
+  function createSettingsDialog(): HTMLDialogElement {
+    const dialog = el('dialog', {
+      className: 'settings-drawer',
+      'data-role': 'settings-drawer',
+      closedby: 'any',
+      'aria-labelledby': 'settings-drawer-title',
+    }) as HTMLDialogElement;
+
+    dialog.addEventListener('close', () => {
+      try {
+        dialog.returnValue = '';
+      } catch {
+        // Ignore under minimal test DOM shims
+      }
+      if (!tornDown && state.settingsOpen) {
+        state.settingsOpen = false;
+        state.settingsFeedback = undefined;
+        render();
+      }
+    });
+
+    const canNativeClosedBy = typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
+    if (!canNativeClosedBy && typeof dialog.getBoundingClientRect === 'function') {
+      const outside = (e: PointerEvent): boolean => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      dialog.addEventListener('pointerdown', (e) => {
+        pressedOutside = outside(e as PointerEvent);
+      });
+      dialog.addEventListener('pointerup', (e) => {
+        if (pressedOutside && outside(e as PointerEvent) && !tornDown && state.settingsOpen) {
+          closeSettingsDrawer();
+        }
+      });
+    }
+
+    return dialog;
+  }
+
+  function renderSettingsDrawerContent(t: UiMessages): HTMLElement {
+    const s = t.settings;
+    const resolvedSettings = state.pluginSettings;
+    const autoUpdateEnabled = resolvedSettings?.autoUpdate ?? state.updateStatus?.autoUpdate ?? false;
+    const updateStatus = state.updateStatus;
+    const phase = updateStatus?.phase ?? 'idle';
+
+    const header = el('div', { className: 'modal-header' }, [
+      el('h2', { id: 'settings-drawer-title', className: 'modal-title' }, [s.title]),
+      (() => {
+        const closeBtn = el('button', {
+          type: 'button',
+          className: 'btn btn-sm modal-close',
+          'data-action': 'close-settings',
+          'aria-label': s.closeAriaLabel,
+        }, ['✕']);
+        closeBtn.addEventListener('click', closeSettingsDrawer);
+        return closeBtn;
+      })(),
+    ]);
+
+    const body = el('div', { className: 'settings-drawer-body' });
+
+    if (state.settingsFeedback) {
+      body.appendChild(el('div', {
+        className: state.settingsFeedback.kind === 'error' ? 'banner banner-error' : 'banner banner-info',
+        'data-role': 'settings-feedback',
+        role: state.settingsFeedback.kind === 'error' ? 'alert' : 'status',
+      }, [resolveText(state.settingsFeedback.text, t)]));
+    }
+
+    // 1. Appearance & Language
+    const themeControl = el('div', { className: 'segmented-control', role: 'group', 'aria-label': s.themeLabel });
+    for (const [val, label] of [
+      ['system', s.themeSystem],
+      ['light', s.themeLight],
+      ['dark', s.themeDark],
+    ] as const) {
+      const btn = el('button', {
+        type: 'button',
+        className: state.theme === val ? 'segmented-btn active' : 'segmented-btn',
+        'data-action': 'set-theme',
+        'data-theme-value': val,
+        'aria-pressed': String(state.theme === val),
+      }, [label]);
+      btn.addEventListener('click', () => { void handleSetTheme(val); });
+      themeControl.appendChild(btn);
+    }
+
+    const localeControl = el('div', { className: 'segmented-control', role: 'group', 'aria-label': s.languageLabel });
+    for (const [val, label] of [
+      ['zh', t.langLabelZh],
+      ['en', t.langLabelEn],
+    ] as const) {
+      const btn = el('button', {
+        type: 'button',
+        className: state.locale === val ? 'segmented-btn active' : 'segmented-btn',
+        'data-action': 'settings-set-locale',
+        'data-locale': val,
+        'aria-pressed': String(state.locale === val),
+      }, [label]);
+      btn.addEventListener('click', () => { void setLocale(val); });
+      localeControl.appendChild(btn);
+    }
+
+    body.appendChild(el('section', { className: 'settings-section' }, [
+      el('h3', { className: 'settings-section-title' }, [s.appearanceTitle]),
+      el('div', { className: 'settings-row' }, [
+        el('div', { className: 'settings-row-label' }, [
+          el('span', { className: 'settings-label-main' }, [s.themeLabel]),
+          el('span', { className: 'settings-label-hint' }, [s.themeHint]),
+        ]),
+        themeControl,
+      ]),
+      el('div', { className: 'settings-row' }, [
+        el('div', { className: 'settings-row-label' }, [
+          el('span', { className: 'settings-label-main' }, [s.languageLabel]),
+          el('span', { className: 'settings-label-hint' }, [s.languageHint]),
+        ]),
+        localeControl,
+      ]),
+    ]));
+
+    // 2. npm Auto-Update
+    const autoUpdateBtn = el('button', {
+      type: 'button',
+      role: 'switch',
+      className: 'btn toggle-switch',
+      'data-action': 'toggle-auto-update',
+      'aria-label': s.autoUpdateLabel,
+      'aria-checked': String(autoUpdateEnabled),
+      disabled: !state.connected || state.legacyMcpServer || state.settingsSaving,
+    }, [el('span', { className: 'toggle-track', 'aria-hidden': 'true' })]);
+    autoUpdateBtn.addEventListener('click', () => { void handleToggleAutoUpdate(); });
+
+    const checkBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-sm',
+      'data-action': 'check-update',
+      disabled: !state.connected || state.legacyMcpServer || state.updateBusy,
+    }, [state.updateBusy && phase === 'checking' ? s.checkingButton : s.checkNowButton]);
+    checkBtn.addEventListener('click', () => { void handleCheckUpdate(); });
+
+    const updateActions: Array<HTMLElement> = [checkBtn];
+    if (updateStatus?.updateAvailable) {
+      const isStaged = phase === 'staged' && (updateStatus.activeRunsBlocking ?? 0) > 0;
+      const installBtn = el('button', {
+        type: 'button',
+        className: isStaged ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-primary',
+        'data-action': isStaged ? 'force-install-update' : 'install-update',
+        disabled: !state.connected || state.legacyMcpServer || state.updateBusy,
+      }, [
+        state.updateBusy && (phase === 'downloading' || phase === 'applying')
+          ? s.installingButton
+          : isStaged
+            ? s.forceInstallButton
+            : s.installNowButton,
+      ]);
+      installBtn.addEventListener('click', () => { void handleInstallUpdate(isStaged); });
+      updateActions.push(installBtn);
+    } else if (updateStatus?.reloadRequired && !updateStatus?.restartRequired) {
+      const reloadUpdateBtn = el('button', {
+        type: 'button',
+        className: 'btn btn-sm btn-primary',
+        'data-action': 'reload-after-update',
+        disabled: !state.connected || state.legacyMcpServer || controlsBusy(),
+      }, [controlsPending === 'reload' ? t.reloadingButton : t.reloadButton]);
+      reloadUpdateBtn.addEventListener('click', () => {
+        state.settingsOpen = false;
+        void handleReload();
+      });
+      updateActions.push(reloadUpdateBtn);
+    }
+
+    const statusCard = el('div', { className: 'update-status-card', 'data-role': 'update-status-card' }, [
+      el('div', { className: 'update-meta-line' }, [
+        el('span', {}, [s.packageLabel]),
+        el('strong', {}, [updateStatus?.packageName ?? 'zerogrok']),
+      ]),
+      el('div', { className: 'update-meta-line' }, [
+        el('span', {}, [s.currentVersionLabel]),
+        el('strong', {}, [`v${updateStatus?.currentVersion ?? state.pluginVersion ?? '0.1.0'}`]),
+      ]),
+      updateStatus?.latestVersion
+        ? el('div', { className: 'update-meta-line' }, [
+            el('span', {}, [s.latestVersionLabel]),
+            el('strong', {}, [`v${updateStatus.latestVersion}`]),
+          ])
+        : null,
+      el('div', { className: 'update-meta-line' }, [
+        el('span', {}, [s.lastCheckedLabel]),
+        el('strong', {}, [updateStatus?.checkedAt ? updateStatus.checkedAt.slice(0, 19).replace('T', ' ') : s.neverChecked]),
+      ]),
+      el('div', { className: 'update-meta-line' }, [
+        el('span', {}, [s.phaseLabels[phase] ?? phase]),
+        updateStatus?.message ? el('span', { className: 'settings-label-hint' }, [updateStatus.message]) : null,
+      ]),
+      updateStatus?.error
+        ? el('div', { className: 'settings-label-hint', style: 'color: var(--danger-color)' }, [updateStatus.error])
+        : null,
+      updateStatus?.activeRunsBlocking
+        ? el('div', { className: 'settings-label-hint' }, [s.activeBlockingHint(updateStatus.activeRunsBlocking)])
+        : null,
+      updateStatus?.restartRequired
+        ? el('div', { className: 'settings-label-hint' }, [s.restartRequiredHint])
+        : null,
+      el('div', { className: 'update-actions-row' }, updateActions),
+    ]);
+
+    body.appendChild(el('section', { className: 'settings-section' }, [
+      el('h3', { className: 'settings-section-title' }, [s.updateTitle]),
+      el('div', { className: 'settings-row' }, [
+        el('div', { className: 'settings-row-label' }, [
+          el('span', { className: 'settings-label-main' }, [s.autoUpdateLabel]),
+          el('span', { className: 'settings-label-hint' }, [s.autoUpdateHint]),
+        ]),
+        autoUpdateBtn,
+      ]),
+      statusCard,
+    ]));
+
+    // 3. Concurrency Limits & 4. History Retention + Cache
+    const makeLimitField = (
+      key: keyof SettingsLimitsDraft,
+      label: string,
+      min: number,
+      max: number,
+      envOverridden: boolean,
+    ) => {
+      const input = el('input', {
+        type: 'number',
+        className: 'settings-input',
+        name: `settings-${key}`,
+        min: String(min),
+        max: String(max),
+        value: state.settingsDraft[key],
+        disabled: envOverridden || !state.connected || state.legacyMcpServer || state.settingsSaving,
+      }) as HTMLInputElement;
+      input.addEventListener('input', () => {
+        state.settingsDraft[key] = input.value;
+      });
+      return el('label', { className: 'settings-field' }, [
+        el('span', { className: 'settings-field-label' }, [
+          el('span', {}, [label]),
+          envOverridden ? badge(s.envOverrideBadge, 'warn') : null,
+        ]),
+        input,
+      ]);
+    };
+
+    const saveLimitsBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-sm btn-primary',
+      'data-action': 'save-settings-limits',
+      disabled: !state.connected || state.legacyMcpServer || state.settingsSaving,
+    }, [state.settingsSaving ? s.savingLimitsButton : s.saveLimitsButton]);
+    saveLimitsBtn.addEventListener('click', () => { void handleSaveLimits(); });
+
+    const env = resolvedSettings?.envOverrides;
+    body.appendChild(el('section', { className: 'settings-section' }, [
+      el('h3', { className: 'settings-section-title' }, [s.concurrencyTitle]),
+      el('div', { className: 'settings-grid' }, [
+        makeLimitField('maxConcurrentPerBot', s.maxPerBotLabel, 1, MAX_CONCURRENT_PER_BOT_LIMIT, Boolean(env?.maxConcurrentPerBot)),
+        makeLimitField('maxConcurrentGlobal', s.maxGlobalLabel, 1, MAX_CONCURRENT_GLOBAL_LIMIT, Boolean(env?.maxConcurrentGlobal)),
+        makeLimitField('maxConcurrentPerEngine', s.maxPerEngineLabel, 1, MAX_CONCURRENT_ENGINE_LIMIT, Boolean(env?.maxConcurrentPerEngine)),
+        makeLimitField('maxRunsRetained', s.maxRunsLabel, MIN_RUNS_RETAINED, MAX_RUNS_RETAINED, false),
+      ]),
+      el('div', { className: 'update-actions-row' }, [saveLimitsBtn]),
+    ]));
+
+    const gc = state.diagnostics?.gc;
+    const orphanCount = gc ? gc.removedOutputs + gc.removedEvents + gc.removedHookStates : 0;
+    const cacheText = gc
+      ? s.cacheSummary(orphanCount, formatByteSize(gc.freedBytes), formatByteSize(gc.remainingBytes))
+      : s.cacheLoading;
+
+    const cleanBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-sm',
+      'data-action': 'clean-cache',
+      disabled: !state.connected || state.legacyMcpServer || state.gcRunning || state.diagnosing,
+    }, [state.gcRunning ? s.cleaningCacheButton : s.cleanCacheButton]);
+    cleanBtn.addEventListener('click', () => { void handleCleanCacheFromSettings(); });
+
+    body.appendChild(el('section', { className: 'settings-section' }, [
+      el('h3', { className: 'settings-section-title' }, [s.historyTitle]),
+      el('div', { className: 'cache-row' }, [
+        el('div', { className: 'settings-row-label' }, [
+          el('span', { className: 'settings-label-main' }, [s.cacheLabel]),
+          el('span', { className: 'settings-label-hint', 'data-role': 'settings-cache-summary' }, [cacheText]),
+        ]),
+        cleanBtn,
+      ]),
+    ]));
+
+    const wrap = el('div', { className: 'bot-modal-form' }, [header, body]);
+    return wrap;
+  }
+
+  function syncSettingsDialog(t: UiMessages, retainControlFocus: boolean, liveFocusKey: string | null | undefined): void {
+    if (state.settingsOpen) {
+      if (!settingsDialog) {
+        settingsDialog = createSettingsDialog();
+        settingsDialog.className = animFlags.settingsEnter ? 'settings-drawer anim-drawer-enter' : 'settings-drawer';
+        settingsDialog.replaceChildren(renderSettingsDrawerContent(t));
+        modalHost.replaceChildren(settingsDialog);
+        if (typeof settingsDialog.showModal === 'function' && !settingsDialog.open) {
+          settingsDialog.showModal();
+        }
+      } else {
+        const focusSel = findFocusSelectorInDialog(settingsDialog);
+        settingsDialog.className = 'settings-drawer';
+        settingsDialog.replaceChildren(renderSettingsDrawerContent(t));
+        if (focusSel) {
+          const target = settingsDialog.querySelector?.(focusSel) as HTMLElement | null | undefined;
+          target?.focus?.({ preventScroll: true });
+        }
+      }
+      return;
+    }
+
+    if (settingsDialog) {
+      const dlg = settingsDialog;
+      settingsDialog = null;
+      if (typeof dlg.close === 'function' && dlg.open) {
+        dlg.close();
+      }
+      if (!state.form) {
+        modalHost.replaceChildren();
+      }
+      if (!retainControlFocus && !liveFocusKey && settingsReturnFocus) {
+        shellHost.querySelector?.<HTMLElement>('[data-action="open-settings"]')?.focus?.({ preventScroll: true });
+      }
+      settingsReturnFocus = false;
     }
   }
 
@@ -8212,6 +8853,7 @@ export async function mountManagerApp(
     animFlags = {
       enterView: state.view !== lastView || (!lastViewDataReady && viewDataReady),
       formEnter: !lastFormOpen && Boolean(state.form),
+      settingsEnter: !lastSettingsOpen && state.settingsOpen,
       testEnter: !lastTestOpen && Boolean(state.test),
       popoverEnter: !lastModelPickerOpen && Boolean(state.form?.modelPickerOpen),
       confirmDeleteId:
@@ -8225,6 +8867,7 @@ export async function mountManagerApp(
     lastLocale = state.locale;
     lastViewDataReady = viewDataReady;
     lastFormOpen = Boolean(state.form);
+    lastSettingsOpen = state.settingsOpen;
     lastTestOpen = Boolean(state.test);
     lastModelPickerOpen = Boolean(state.form?.modelPickerOpen);
     lastConfirmDeleteId = state.confirmDeleteId;
@@ -8320,9 +8963,25 @@ export async function mountManagerApp(
     }, [controlsPending === 'reload' ? t.reloadingButton : t.reloadButton]);
     reloadBtn.addEventListener('click', () => { void handleReload(); });
 
+    const settingsBtnChildren: Array<Element | string> = [];
+    const gearIcon = createGearSvg(doc);
+    if (gearIcon) settingsBtnChildren.push(gearIcon);
+    else settingsBtnChildren.push('⚙');
+    if (state.updateStatus?.updateAvailable) {
+      settingsBtnChildren.push(el('span', { className: 'settings-update-dot', 'aria-hidden': 'true' }));
+    }
+    const settingsBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-sm settings-btn',
+      'data-action': 'open-settings',
+      'aria-label': t.settings.openAriaLabel,
+      title: t.settings.openAriaLabel,
+    }, settingsBtnChildren);
+    settingsBtn.addEventListener('click', openSettingsDrawer);
+
     header.appendChild(el('div', { className: 'topbar-controls' }, [
       nav,
-      el('div', { className: 'header-actions plugin-actions' }, [pluginSwitch, reloadBtn, refreshBtn]),
+      el('div', { className: 'header-actions plugin-actions' }, [pluginSwitch, reloadBtn, refreshBtn, settingsBtn]),
     ]));
     shell.appendChild(header);
 
@@ -8449,6 +9108,7 @@ export async function mountManagerApp(
 
     shellHost.replaceChildren(shell);
     syncBotFormDialog(t, agentSummaries, permDescriptions, Boolean(retainControlFocus), liveFocusKey);
+    syncSettingsDialog(t, Boolean(retainControlFocus), liveFocusKey);
     if (retainControlFocus) {
       const botSelector = activeBotId && BOT_ID_PATTERN.test(activeBotId) ? `[data-bot-id="${activeBotId}"]` : '';
       root.querySelector<HTMLElement>(`[data-action="${action}"]${botSelector}`)?.focus?.({ preventScroll: true });
@@ -8674,6 +9334,10 @@ export async function mountManagerApp(
         render();
         return;
       }
+      if (settingsDialog && typeof settingsDialog.showModal !== 'function' && state.settingsOpen) {
+        closeSettingsDrawer();
+        return;
+      }
       if (botFormDialog && typeof botFormDialog.showModal !== 'function' && state.view === 'bots' && state.form && !state.form.submitting) {
         closeBotForm();
         return;
@@ -8767,6 +9431,12 @@ export async function mountManagerApp(
       if (typeof dlg.close === 'function' && dlg.open) dlg.close();
       modalHost.replaceChildren();
     }
+    if (settingsDialog) {
+      const dlg = settingsDialog;
+      settingsDialog = null;
+      if (typeof dlg.close === 'function' && dlg.open) dlg.close();
+      modalHost.replaceChildren();
+    }
   }
 
   bridge.onteardown = () => {
@@ -8776,7 +9446,8 @@ export async function mountManagerApp(
   };
 
   bridge.onhostcontextchanged = (ctx) => {
-    applyHostContextSafe(ctx);
+    lastHostContext = ctx;
+    applyHostContextSafe(doc, state.theme, ctx);
     const nextDisplayMode = readHostDisplayMode(ctx);
     const displayModeChanged = nextDisplayMode !== undefined && nextDisplayMode !== hostDisplayMode;
     if (nextDisplayMode !== undefined) hostDisplayMode = nextDisplayMode;
@@ -8796,6 +9467,7 @@ export async function mountManagerApp(
 
   attachDocListeners();
 
+  applyThemePreference(doc, state.theme, undefined);
   render();
 
   if (!standalone) {
@@ -8805,6 +9477,7 @@ export async function mountManagerApp(
       }
       state.connected = true;
       const hostCtx = bridge.getHostContext();
+      lastHostContext = hostCtx;
       const nextDisplayMode = readHostDisplayMode(hostCtx);
       if (nextDisplayMode !== undefined) hostDisplayMode = nextDisplayMode;
       const nextInlineCapped = readInlineCapped(hostCtx);
@@ -8814,7 +9487,7 @@ export async function mountManagerApp(
         hostInlineCapped = false;
       }
       syncHostDisplayModeAttr();
-      applyHostContextSafe(hostCtx);
+      applyHostContextSafe(doc, state.theme, hostCtx);
       applyHostLocale(hostCtx);
       await refreshAll();
     } catch (err) {
@@ -8846,6 +9519,7 @@ function autoBoot(): void {
     void mountManagerApp(root, hotSwap.bridge, {
       initialView: hotSwap.view,
       initialLocale: hotSwap.locale,
+      initialTheme: hotSwap.theme,
       alreadyConnected: true,
       initialBanner: hotSwap.banner,
     });

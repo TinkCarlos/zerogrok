@@ -15,8 +15,24 @@
   "engines": {
     "node": ">=24.0.0"
   },
+  "files": [
+    "plugin.json",
+    "mcp_config.json",
+    "hooks.json",
+    "assets/**",
+    "rules/**",
+    "dist/**",
+    "!dist/bin/**",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
     "build:engine": "cargo build --release --manifest-path engine/Cargo.toml",
     "build:all": "npm run build:engine && npm run build",
     "typecheck": "tsc --noEmit",

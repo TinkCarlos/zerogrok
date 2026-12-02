@@ -1,6 +1,5 @@
 import {
   App,
-  applyDocumentTheme,
   applyHostFonts,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
@@ -12,11 +11,13 @@ import type {
   BotRunStatus,
   PermissionMode,
   UiLocale,
+  UiTheme,
 } from '../shared/types.ts';
 import { assignAvatarSlots, avatarSpec, createBotAvatar, slotForUnknown } from './avatar.ts';
 import { groupRunsByRoot } from '../shared/run-projects.ts';
 import { isStalled } from './flow.ts';
 import { getMessages, normalizeLocale } from './i18n.ts';
+import { applyThemePreference, normalizeTheme } from './theme.ts';
 
 type AppCallToolResult = Awaited<ReturnType<App['callServerTool']>>;
 type HostContext = NonNullable<ReturnType<App['getHostContext']>>;
@@ -75,12 +76,15 @@ function unwrapPayload<T>(res: AppCallToolResult): T | undefined {
   }
 }
 
-function applyHostContextSafe(ctx: HostContext | undefined): void {
-  if (!ctx || typeof document === 'undefined') return;
+function applyHostContextSafe(
+  doc: Document | undefined,
+  themePref: UiTheme,
+  ctx: HostContext | undefined,
+): void {
+  if (typeof document === 'undefined' && !doc) return;
   try {
-    if (ctx.theme) applyDocumentTheme(ctx.theme);
-    if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-    if (ctx.styles?.css?.fonts) {
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    if (ctx?.styles?.css?.fonts) {
       try {
         applyHostFonts(ctx.styles.css.fonts);
       } catch {
@@ -90,6 +94,7 @@ function applyHostContextSafe(ctx: HostContext | undefined): void {
   } catch {
     // Ignore under minimal test DOM shims
   }
+  applyThemePreference(doc, themePref, ctx?.theme);
 }
 
 function formatDuration(ms: number | undefined): string | undefined {
@@ -107,6 +112,9 @@ export async function mountInlineCardApp(
   const doc = root.ownerDocument ?? globalThis.document;
   const browserLocale =
     typeof window !== 'undefined' && typeof navigator !== 'undefined' ? normalizeLocale(navigator.language) : undefined;
+
+  let themePref: UiTheme = 'system';
+  let lastHostContext: HostContext | undefined;
 
   const state: InlineCardState = {
     locale: options.initialLocale ?? browserLocale ?? 'en',
@@ -324,10 +332,15 @@ export async function mountInlineCardApp(
     if (!state.connected) return;
     try {
       const res = await bridge.callServerTool({ name: 'bots_list', arguments: {} });
-      const data = unwrapPayload<{ bots?: BotConfig[]; locale?: unknown }>(res);
+      const data = unwrapPayload<{ bots?: BotConfig[]; locale?: unknown; theme?: unknown }>(res);
       if (Array.isArray(data?.bots)) state.bots = data.bots;
       const persisted = normalizeLocale(data?.locale);
       if (persisted && !options.initialLocale) state.locale = persisted;
+      const persistedTheme = normalizeTheme(data?.theme);
+      if (persistedTheme) {
+        themePref = persistedTheme;
+        applyThemePreference(doc, themePref, lastHostContext?.theme);
+      }
     } catch {
       // Keep hashed fallback avatars if roster cannot be loaded
     }
@@ -456,7 +469,8 @@ export async function mountInlineCardApp(
   };
 
   bridge.onhostcontextchanged = (ctx) => {
-    applyHostContextSafe(ctx);
+    lastHostContext = ctx;
+    applyHostContextSafe(doc, themePref, ctx);
     const hostLoc = normalizeLocale(ctx?.locale);
     if (hostLoc && !options.initialLocale && hostLoc !== state.locale) {
       state.locale = hostLoc;
@@ -464,6 +478,7 @@ export async function mountInlineCardApp(
     }
   };
 
+  applyThemePreference(doc, themePref, undefined);
   render();
 
   if (!options.standalone) {
@@ -471,7 +486,8 @@ export async function mountInlineCardApp(
       await bridge.connect();
       state.connected = true;
       const hostCtx = bridge.getHostContext();
-      applyHostContextSafe(hostCtx);
+      lastHostContext = hostCtx;
+      applyHostContextSafe(doc, themePref, hostCtx);
       const hostLoc = normalizeLocale(hostCtx?.locale);
       if (hostLoc && !options.initialLocale) state.locale = hostLoc;
       await loadRoster();

@@ -512,4 +512,92 @@ describe('BotStore', () => {
     const statusAfter = await store.getLockStatus();
     assert.equal(statusAfter.exists, false);
   });
+
+  it('preserves locale and theme independently in ui-prefs.json and preserves new settings across setPluginEnabled', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    await store.setLocale('zh');
+    await store.setTheme('dark');
+    assert.deepEqual(await store.getUiPrefs(), { locale: 'zh', theme: 'dark' });
+
+    await store.setLocale('en');
+    assert.deepEqual(await store.getUiPrefs(), { locale: 'en', theme: 'dark' });
+
+    await store.updatePluginSettings({
+      autoUpdate: true,
+      maxConcurrentPerBot: 2,
+      maxConcurrentGlobal: 6,
+      maxConcurrentPerEngine: 3,
+      maxRunsRetained: 25,
+    });
+    await store.setPluginEnabled(false);
+    const loaded = store.getPluginSettings();
+    assert.equal(loaded.pluginEnabled, false);
+    assert.equal(loaded.autoUpdate, true);
+    assert.equal(loaded.maxConcurrentPerBot, 2);
+    assert.equal(loaded.maxConcurrentGlobal, 6);
+    assert.equal(loaded.maxConcurrentPerEngine, 3);
+    assert.equal(loaded.maxRunsRetained, 25);
+  });
+
+  it('enforces configured concurrency limits and maxRunsRetained from settings.json', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    await store.updatePluginSettings({ maxConcurrentPerBot: 1, maxRunsRetained: 20 });
+
+    await store.appendRun({
+      runId: 'run-active-1',
+      botId: 'codex-bot',
+      botName: 'Codex Bot',
+      agent: 'codex',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 'first',
+      status: 'running',
+      exitCode: null,
+      output: '',
+      commandPreview: 'codex',
+      startedAt: new Date().toISOString(),
+      pid: process.pid,
+    });
+
+    await assert.rejects(
+      store.appendRun({
+        runId: 'run-active-2',
+        botId: 'codex-bot',
+        botName: 'Codex Bot',
+        agent: 'codex',
+        permissionMode: 'plan',
+        cwd: tmpDir,
+        task: 'second',
+        status: 'running',
+        exitCode: null,
+        output: '',
+        commandPreview: 'codex',
+        startedAt: new Date().toISOString(),
+        pid: process.pid,
+      }),
+      /bot_limit: codex-bot has 1\/1 active runs/,
+    );
+
+    await store.updateRun('run-active-1', { status: 'completed', exitCode: 0, finishedAt: new Date().toISOString() });
+
+    for (let i = 0; i < 24; i += 1) {
+      await store.appendRun({
+        runId: `hist-${i}`,
+        botId: 'codex-bot',
+        botName: 'Codex Bot',
+        agent: 'codex',
+        permissionMode: 'plan',
+        cwd: tmpDir,
+        task: `task-${i}`,
+        status: 'completed',
+        exitCode: 0,
+        output: 'ok',
+        commandPreview: 'codex',
+        startedAt: new Date(Date.now() - (30 - i) * 1000).toISOString(),
+        finishedAt: new Date(Date.now() - (30 - i) * 1000).toISOString(),
+      });
+    }
+    const retained = await store.listRuns();
+    assert.equal(retained.length, 20);
+  });
 });

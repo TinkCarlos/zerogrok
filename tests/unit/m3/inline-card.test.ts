@@ -76,6 +76,7 @@ class FakeEl {
 }
 
 class FakeDoc {
+  documentElement = new FakeEl('html', this);
   createElement(tag: string): FakeEl {
     return new FakeEl(tag, this);
   }
@@ -257,5 +258,27 @@ describe('Inline Bot Conversation Card', () => {
     await settle();
     assert.match(root.textContent, /失败.*Bot not found/);
     assert.doesNotMatch(root.textContent, /等待派发/);
+  });
+
+  it('applies persisted explicit theme preference and isolates against host theme changes', async () => {
+    const doc = new FakeDoc();
+    const root = doc.createElement('div');
+    const bridge: InlineCardBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ theme: 'dark', locale: 'en' }),
+      callServerTool: async ({ name }) => {
+        if (name === 'bots_list') {
+          return { content: [], structuredContent: { bots: [], locale: 'en', theme: 'light' } };
+        }
+        return { content: [], structuredContent: { runs: [] } };
+      },
+    };
+
+    await mountInlineCardApp(root as unknown as HTMLElement, bridge);
+    assert.equal(doc.documentElement.getAttribute('data-theme-mode'), 'light');
+    assert.equal(doc.documentElement.getAttribute('data-theme'), 'light');
+
+    bridge.onhostcontextchanged?.({ theme: 'dark' });
+    assert.equal(doc.documentElement.getAttribute('data-theme'), 'light');
   });
 });

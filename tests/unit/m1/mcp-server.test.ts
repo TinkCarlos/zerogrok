@@ -97,6 +97,9 @@ describe('MCP Server & Resource Contract', () => {
         'bots_run_history',
         'bots_test_dispatch',
         'bots_set_locale',
+        'bots_update_settings',
+        'bots_check_update',
+        'bots_install_update',
         'bots_agent_options',
         'bots_set_all_enabled',
         'bots_set_plugin_enabled',
@@ -304,7 +307,7 @@ describe('MCP Server & Resource Contract', () => {
     await client.connect(transport);
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 23);
+      assert.equal(tools.length, 26);
 
       await client.callTool({
         name: 'bots_create',
@@ -339,7 +342,7 @@ describe('MCP Server & Resource Contract', () => {
     await client.connect(transport);
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 23);
+      assert.equal(tools.length, 26);
     } finally {
       await client.close();
     }
@@ -703,6 +706,69 @@ describe('MCP Server & Resource Contract', () => {
       assert.equal(persisted?.status, 'cancelled');
     } finally {
       releaseSlow?.();
+    }
+  });
+
+  it('persists theme, autoUpdate, concurrency limits, and run retention via bots_update_settings and bots_list', async () => {
+    const { server } = createBotMcpServer({
+      dataDir: tmpDir,
+      htmlPath: path.join(REPO_ROOT, 'dist/ui/manager.html'),
+      updaterOptions: {
+        fetchImpl: async () => new Response('not found', { status: 404 }),
+      },
+    });
+    const client = new Client({ name: 'settings-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const updated = await client.callTool({
+        name: 'bots_update_settings',
+        arguments: {
+          theme: 'dark',
+          locale: 'zh',
+          autoUpdate: true,
+          maxConcurrentPerBot: 3,
+          maxConcurrentGlobal: 12,
+          maxConcurrentPerEngine: 4,
+          maxRunsRetained: 50,
+        },
+      });
+      assert.equal(updated.isError, undefined);
+      const body = updated.structuredContent as {
+        theme: string;
+        locale: string;
+        pluginSettings: {
+          autoUpdate: boolean;
+          maxConcurrentPerBot: number;
+          maxConcurrentGlobal: number;
+          maxConcurrentPerEngine: number;
+          maxRunsRetained: number;
+        };
+      };
+      assert.equal(body.theme, 'dark');
+      assert.equal(body.locale, 'zh');
+      assert.equal(body.pluginSettings.autoUpdate, true);
+      assert.equal(body.pluginSettings.maxConcurrentPerBot, 3);
+      assert.equal(body.pluginSettings.maxConcurrentGlobal, 12);
+      assert.equal(body.pluginSettings.maxConcurrentPerEngine, 4);
+      assert.equal(body.pluginSettings.maxRunsRetained, 50);
+
+      const listed = await client.callTool({ name: 'bots_list', arguments: {} });
+      const listBody = listed.structuredContent as typeof body & { pluginVersion: string };
+      assert.equal(listBody.theme, 'dark');
+      assert.equal(listBody.locale, 'zh');
+      assert.equal(listBody.pluginSettings.autoUpdate, true);
+      assert.equal(listBody.pluginSettings.maxRunsRetained, 50);
+      assert.ok(typeof listBody.pluginVersion === 'string' && listBody.pluginVersion.length > 0);
+
+      const checked = await client.callTool({ name: 'bots_check_update', arguments: {} });
+      const checkBody = checked.structuredContent as { phase: string; updateAvailable: boolean };
+      assert.equal(checkBody.phase, 'up_to_date');
+      assert.equal(checkBody.updateAvailable, false);
+    } finally {
+      await client.close();
+      await server.close();
     }
   });
 });
