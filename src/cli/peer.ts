@@ -660,18 +660,22 @@ async function main(): Promise<void> {
   const router = new BotRouter({ store, registry });
 
   let exitCode = 0;
-  if (subcommand === 'list') {
-    exitCode = await handleList(store, asJson);
-  } else if (subcommand === 'call') {
-    exitCode = await handleCall(store, router, flags, multiFlags, asJson);
-  } else if (subcommand === 'batch') {
-    exitCode = await handleBatch(store, router, flags, asJson);
-  } else if (subcommand === 'read') {
-    exitCode = await handleRead(router, flags, asJson);
-  } else if (subcommand === 'status') {
-    exitCode = await handleStatus(store, router, flags, asJson);
-  } else {
-    throw new Error(`Unknown subcommand "${subcommand}"`);
+  try {
+    if (subcommand === 'list') {
+      exitCode = await handleList(store, asJson);
+    } else if (subcommand === 'call') {
+      exitCode = await handleCall(store, router, flags, multiFlags, asJson);
+    } else if (subcommand === 'batch') {
+      exitCode = await handleBatch(store, router, flags, asJson);
+    } else if (subcommand === 'read') {
+      exitCode = await handleRead(router, flags, asJson);
+    } else if (subcommand === 'status') {
+      exitCode = await handleStatus(store, router, flags, asJson);
+    } else {
+      throw new Error(`Unknown subcommand "${subcommand}"`);
+    }
+  } finally {
+    await router.shutdownAsync().catch(() => {});
   }
   process.exit(exitCode);
 }

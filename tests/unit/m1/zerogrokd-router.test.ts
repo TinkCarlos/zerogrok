@@ -772,4 +772,29 @@ describe('zerogrokd UDS, CoW Sandbox, >64KiB Telemetry & TaskSlot Hot-Swap Integ
     const runs = await store.listRuns();
     assert.equal(runs.length, 1, 'Expected no ep.2 fallback run when all candidates violate security guards');
   });
+
+  it('attaches to an existing live zerogrokd daemon on the same dataDir without spawning a duplicate or shutting it down on detach', async (t) => {
+    const { dataDir } = await makeTempFixture(t);
+    const clientA = new ZerogrokdClient({ binaryPath: RELEASE_BIN, dataDir });
+    const clientB = new ZerogrokdClient({ binaryPath: RELEASE_BIN, dataDir });
+    t.after(async () => {
+      await clientB.shutdown();
+      await clientA.shutdown();
+    });
+
+    const pingA = await clientA.ping();
+    assert.ok(typeof pingA.pid === 'number' && pingA.pid > 0);
+    const snapA = clientA.getDiagnosticsSnapshot();
+    assert.equal(snapA.running, true);
+    assert.equal(snapA.pid, pingA.pid);
+
+    const pingB = await clientB.ping();
+    assert.equal(pingB.pid, pingA.pid);
+    assert.equal(clientB.getDiagnosticsSnapshot().pid, snapA.pid);
+
+    // Detaching secondary clientB must leave clientA's daemon alive.
+    await clientB.shutdown();
+    const pingA2 = await clientA.ping();
+    assert.equal(pingA2.pid, pingA.pid);
+  });
 });

@@ -231,14 +231,15 @@ describe('M3 MCP UI Resource, Symlink Resolution & Run Payload Cap', () => {
       const inline = (await client.readResource({ uri: inlineUri })).contents[0];
       assert.ok('text' in inline && inline.text.includes(`content="${uiBuild}"`));
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 23);
+      assert.equal(tools.length, 26);
       assert.ok(tools.some((entry) => entry.name === 'hot_swap_slot'));
       assert.ok(tools.some((entry) => entry.name === 'cancel_bot_run'));
       const cancelModelTool = tools.find((entry) => entry.name === 'cancel_bot_run');
       assert.equal((cancelModelTool?._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility, undefined);
       for (const name of [
-        'bots_set_all_enabled', 'bots_set_plugin_enabled', 'bots_run_events',
-        'bots_reload', 'bots_read_ui_chunk', 'bots_cancel_run', 'bots_retry_run', 'bots_diagnose',
+        'bots_set_all_enabled', 'bots_set_plugin_enabled', 'bots_update_settings', 'bots_check_update',
+        'bots_install_update', 'bots_run_events', 'bots_reload', 'bots_read_ui_chunk', 'bots_cancel_run',
+        'bots_retry_run', 'bots_diagnose',
       ]) {
         const tool = tools.find((entry) => entry.name === name);
         assert.deepEqual((tool?._meta?.ui as { visibility?: string[] })?.visibility, ['app']);

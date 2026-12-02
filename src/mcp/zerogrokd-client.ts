@@ -555,6 +555,8 @@ export class ZerogrokdClient {
 
   private proc: ChildProcess | null = null;
   private actualSocketPath?: string;
+  private externalDaemon = false;
+  private externalPid?: number;
   private startPromise: Promise<void> | null = null;
   private shutdownPromise: Promise<void> | null = null;
   private lastError?: string;
@@ -574,7 +576,7 @@ export class ZerogrokdClient {
   }
 
   get isRunning(): boolean {
-    return Boolean(this.proc && this.proc.exitCode === null && !this.proc.killed);
+    return this.externalDaemon || Boolean(this.proc && this.proc.exitCode === null && !this.proc.killed);
   }
 
   getDiagnosticsSnapshot(): {
@@ -587,11 +589,12 @@ export class ZerogrokdClient {
     sandboxRoot: string;
     error?: string;
   } {
+    const pid = this.proc?.pid ?? this.externalPid;
     return {
       enabled: true,
       running: this.isRunning,
       binaryPath: this.binaryPath,
-      ...(this.proc?.pid ? { pid: this.proc.pid } : {}),
+      ...(pid ? { pid } : {}),
       socketPath: this.actualSocketPath ?? this.socketPath,
       dbPath: this.dbPath,
       sandboxRoot: this.sandboxRoot,
@@ -610,6 +613,20 @@ export class ZerogrokdClient {
     return this.actualSocketPath ?? this.socketPath;
   }
 
+  private async probeExistingDaemon(): Promise<boolean> {
+    try {
+      const res = await this.sendRpcRaw<ZerogrokdPingResult>('daemon.ping', {}, { timeoutMs: 300 });
+      if (typeof res?.pid !== 'number') return false;
+      this.externalDaemon = true;
+      this.actualSocketPath = this.resolveConnectPath();
+      this.externalPid = res.pid;
+      this.lastError = undefined;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async ensureStarted(): Promise<void> {
     if (this.closed) {
       throw new Error('ZerogrokdClient is shut down.');
@@ -617,7 +634,16 @@ export class ZerogrokdClient {
     if (this.isRunning) return;
     if (this.startPromise) return this.startPromise;
 
-    this.startPromise = this.spawnDaemon().finally(() => {
+    this.startPromise = (async () => {
+      if (await this.probeExistingDaemon()) return;
+      try {
+        await this.spawnDaemon();
+      } catch (err) {
+        // Another process may have bound the socket concurrently while we were starting.
+        if (await this.probeExistingDaemon()) return;
+        throw err;
+      }
+    })().finally(() => {
       this.startPromise = null;
     });
     return this.startPromise;
@@ -642,13 +668,15 @@ export class ZerogrokdClient {
       },
     );
     this.proc = child;
+    this.externalDaemon = false;
+    this.externalPid = undefined;
     this.lastError = undefined;
-    child.unref();
 
     let stderrTail = '';
-    child.stderr?.on('data', (chunk: Buffer) => {
+    const onStderr = (chunk: Buffer) => {
       stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048);
-    });
+    };
+    child.stderr?.on('data', onStderr);
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -666,7 +694,6 @@ export class ZerogrokdClient {
         this.lastError = err.message;
         reject(err);
       }, DAEMON_START_TIMEOUT_MS);
-      timer.unref();
 
       const onData = (chunk: Buffer) => {
         stdoutBuf += chunk.toString('utf8');
@@ -720,6 +747,7 @@ export class ZerogrokdClient {
 
       const cleanupListeners = () => {
         child.stdout?.off('data', onData);
+        child.stderr?.off('data', onStderr);
         child.off('error', onError);
         child.off('exit', onExit);
       };
@@ -728,6 +756,11 @@ export class ZerogrokdClient {
       child.once('error', onError);
       child.once('exit', onExit);
     });
+
+    // Only unref child & stdio pipes after the ready handshake succeeds so startup errors never drop the event loop.
+    child.unref();
+    (child.stdout as { unref?: () => void } | null)?.unref?.();
+    (child.stderr as { unref?: () => void } | null)?.unref?.();
 
     child.once('exit', () => {
       if (this.proc === child) {
@@ -745,11 +778,32 @@ export class ZerogrokdClient {
     if (opts.signal?.aborted) {
       throw new Error(`zerogrokd RPC "${op}" aborted`);
     }
-    if (op !== 'daemon.shutdown') {
+    if (op === 'daemon.shutdown') {
+      if (!this.proc || this.proc.exitCode !== null) {
+        return undefined as T;
+      }
+    } else {
       await this.ensureStarted();
-    } else if (!this.isRunning) {
-      return undefined as T;
     }
+
+    try {
+      return await this.sendRpcRaw<T>(op, params, opts);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (this.externalDaemon && (code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EPIPE')) {
+        this.externalDaemon = false;
+        this.externalPid = undefined;
+        this.actualSocketPath = undefined;
+      }
+      throw err;
+    }
+  }
+
+  private sendRpcRaw<T>(
+    op: string,
+    params: Record<string, unknown> = {},
+    opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<T> {
 
     const reqId = crypto.randomUUID();
     const payload = Buffer.from(JSON.stringify({ id: reqId, op, params }), 'utf8');
@@ -891,6 +945,8 @@ export class ZerogrokdClient {
 
   async shutdown(): Promise<void> {
     this.closed = true;
+    this.externalDaemon = false;
+    this.externalPid = undefined;
     if (this.shutdownPromise) return this.shutdownPromise;
     this.shutdownPromise = (async () => {
       if (this.startPromise) {
@@ -907,6 +963,10 @@ export class ZerogrokdClient {
         if (child.exitCode !== null) {
           resolve();
           return;
+        }
+        // Re-ref the child so Node waits for daemon exit rather than draining with exit code 0.
+        if (typeof child.ref === 'function') {
+          child.ref();
         }
         const onExit = () => {
           clearTimeout(termTimer);
@@ -932,9 +992,11 @@ export class ZerogrokdClient {
             }
           }
           child.off('exit', onExit);
+          if (typeof child.unref === 'function') {
+            child.unref();
+          }
           resolve();
         }, DAEMON_SHUTDOWN_TIMEOUT_MS);
-        killTimer.unref();
         child.once('exit', onExit);
       });
       this.proc = null;
