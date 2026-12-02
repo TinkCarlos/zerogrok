@@ -83,7 +83,7 @@ test('dispatches roots and peers with root attribution while preserving executio
 
 test('keeps every active node past 200 and returns complete rootRunId even with limit 1', async (t) => {
   const dir = await fixture(t);
-  const store = new BotStore({ dataDir: dir });
+  const store = new BotStore({ dataDir: dir, maxRuns: 200 });
   const activeNodes = Array.from({ length: 202 }, (_, index) => run(`peer-${index}`, {
     rootRunId: 'active', parentRunId: 'active', cwd: '/other',
   }));
