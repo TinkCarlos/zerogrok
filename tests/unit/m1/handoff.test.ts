@@ -1,0 +1,327 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import {
+  buildFallbackHandoff,
+  capPeerWaitPayload,
+  compactRunForSummary,
+  formatHandoffForPeer,
+  normalizeSubmittedHandoff,
+  parseStructuredHandoffText,
+  persistRunOutput,
+  readRunOutputSlice,
+} from '../../../src/mcp/handoff.ts';
+import type { BotRunRecord } from '../../../src/shared/types.ts';
+
+describe('Handoff envelope & output spillover', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-handoff-'));
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('parses fenced zerogrok-handoff JSON block and picks the last valid block', () => {
+    const raw = [
+      'Initial analysis...',
+      '```zerogrok-handoff',
+      '{"status":"partial","summary":"draft","artifacts":[],"evidence":[]}',
+      '```',
+      'More logs...',
+      '```zerogrok-handoff',
+      JSON.stringify({
+        status: 'done',
+        summary: 'Implemented auth middleware and verified login flow.',
+        artifacts: [{ path: 'src/auth.ts', kind: 'file', note: 'JWT guard' }],
+        evidence: ['npm test passed (12/12)'],
+        openIssues: ['None'],
+      }),
+      '```',
+    ].join('\n');
+
+    const parsed = parseStructuredHandoffText(raw);
+    assert.ok(parsed);
+    assert.equal(parsed.status, 'done');
+    assert.equal(parsed.source, 'structured_text');
+    assert.equal(parsed.summary, 'Implemented auth middleware and verified login flow.');
+    assert.equal(parsed.artifacts[0]?.path, 'src/auth.ts');
+    assert.deepEqual(parsed.evidence, ['npm test passed (12/12)']);
+  });
+
+  it('requires non-empty unblock when blocked via MCP submit and falls back cleanly on oversized raw text', () => {
+    const missingUnblock = normalizeSubmittedHandoff(
+      { status: 'blocked', summary: 'Cannot reach API', artifacts: [], evidence: [] },
+      'mcp_tool',
+      true,
+    );
+    assert.equal(missingUnblock.ok, false);
+
+    const validBlocked = normalizeSubmittedHandoff(
+      {
+        status: 'blocked',
+        summary: 'Login required',
+        artifacts: [],
+        evidence: ['HTTP 401'],
+        unblock: 'Sign in on browser tab',
+      },
+      'mcp_tool',
+      true,
+    );
+    assert.equal(validBlocked.ok, true);
+
+    const huge = `${'HEAD_'.repeat(300)}${'M'.repeat(4_000)}${'_TAIL'.repeat(300)}`;
+    const fallback = buildFallbackHandoff(huge, 'completed');
+    assert.equal(fallback.source, 'fallback_excerpt');
+    assert.equal(fallback.status, 'done');
+    assert.ok(Buffer.byteLength(fallback.summary, 'utf8') <= 6_144);
+    assert.ok(fallback.summary.includes('omitted'));
+
+    const cjk = buildFallbackHandoff('测'.repeat(5_000), 'completed');
+    assert.ok(Buffer.byteLength(cjk.summary, 'utf8') <= 6_144);
+    assert.ok(cjk.summary.includes('omitted'));
+  });
+
+  it('accepts a ~2000-char CJK summary by bytes and rejects one over 6 KB', () => {
+    const ok = normalizeSubmittedHandoff(
+      { status: 'done', summary: '中'.repeat(2_000), artifacts: [], evidence: [] },
+      'mcp_tool',
+    );
+    assert.equal(ok.ok, true);
+    const tooBig = normalizeSubmittedHandoff(
+      { status: 'done', summary: '中'.repeat(2_100), artifacts: [], evidence: [] },
+      'mcp_tool',
+    );
+    assert.equal(tooBig.ok, false);
+  });
+
+  it('keeps status and full summary, drops evidence from the tail, and adds a peer_read hint when over 8 KB', () => {
+    const summary = '要'.repeat(2_000);
+    const evidence = Array.from({ length: 8 }, (_, i) => `E${i}-${'证'.repeat(230)}`);
+    const formatted = formatHandoffForPeer({
+      botId: 'qa-bot',
+      runId: 'run-big',
+      status: 'completed',
+      durationMs: 1,
+      handoff: { status: 'done', summary, artifacts: [], evidence, source: 'mcp_tool' },
+      readHint: 'peer_read runId=run-big',
+    });
+    assert.ok(Buffer.byteLength(formatted, 'utf8') <= 8_192);
+    assert.ok(formatted.includes('handoff_status=done'));
+    assert.ok(formatted.includes(`Summary: ${summary}`));
+    assert.ok(formatted.includes('E0-'));
+    assert.ok(!formatted.includes('E7-'));
+    assert.match(formatted, /EvidenceOmitted: \d+ trailing item\(s\); call peer_read with runId=run-big/);
+    assert.ok(!formatted.includes('[truncated'));
+  });
+
+  it('persists full output atomically, slices deterministically, and formats <= 8KB peer summary', async () => {
+    const fullText = Array.from({ length: 500 }, (_, i) => `line-${i}: payload-data`).join('\n');
+    const ref = await persistRunOutput(tmpDir, 'run-123', fullText);
+    assert.equal(ref.truncated, true);
+    assert.equal(ref.bytes, Buffer.byteLength(fullText, 'utf8'));
+
+    const page1 = await readRunOutputSlice(tmpDir, 'run-123', 0, 500);
+    assert.equal(page1.offset, 0);
+    assert.equal(page1.text.length, 500);
+    assert.equal(page1.nextOffset, 500);
+
+    const pageRest = await readRunOutputSlice(tmpDir, 'run-123', page1.nextOffset!, 8_000);
+    assert.ok(pageRest.text.startsWith(fullText.slice(500, 520)));
+
+    const run: BotRunRecord = {
+      runId: 'run-123',
+      botId: 'qa-bot',
+      botName: 'QA',
+      agent: 'pi',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 'Run suite',
+      status: 'completed',
+      exitCode: 0,
+      output: fullText,
+      commandPreview: 'pi',
+      startedAt: new Date().toISOString(),
+      handoff: {
+        status: 'done',
+        summary: 'All 12 checks passed.',
+        artifacts: [{ path: 'report.png', kind: 'screenshot' }],
+        evidence: ['npm test -> 0'],
+        source: 'mcp_tool',
+      },
+      outputRef: ref,
+    };
+
+    const compacted = compactRunForSummary(run);
+    assert.ok(Buffer.byteLength(compacted.output, 'utf8') <= 8_192);
+    assert.ok(compacted.output.includes('All 12 checks passed.'));
+
+    const formatted = formatHandoffForPeer({
+      botId: 'qa-bot',
+      runId: 'run-123',
+      status: 'completed',
+      durationMs: 1200,
+      handoff: run.handoff!,
+      outputRef: ref,
+      readHint: 'peer read --run-id run-123',
+    });
+    assert.ok(Buffer.byteLength(formatted, 'utf8') <= 8_192);
+    assert.ok(formatted.includes('DetailRef: runId=run-123'));
+    assert.ok(!formatted.includes('EvidenceOmitted'));
+  });
+
+  it('parses OpenBot-style 3-line Status/Result/Evidence replies and auto-fills unblock when blocked', () => {
+    const threeLineDone = [
+      'Checked target files.',
+      'Status: done',
+      'Result: Verified reverse git apply and all 3 README links.',
+      'Evidence: git apply --check -> 0 | tests/unit/m1 passed',
+    ].join('\n');
+    const parsedDone = parseStructuredHandoffText(threeLineDone);
+    assert.ok(parsedDone);
+    assert.equal(parsedDone.source, 'structured_text');
+    assert.equal(parsedDone.status, 'done');
+    assert.equal(parsedDone.summary, 'Verified reverse git apply and all 3 README links.');
+    assert.deepEqual(parsedDone.evidence, ['git apply --check -> 0', 'tests/unit/m1 passed']);
+
+    const threeLineBlockedNoUnblock = [
+      'Earlier draft Status: partial',
+      'Result: Ignore earlier draft',
+      '',
+      'Status: blocked',
+      'Result: Waiting for user login in browser profile 21 before continuing.',
+      'Evidence: none',
+    ].join('\n');
+    const parsedBlocked = parseStructuredHandoffText(threeLineBlockedNoUnblock);
+    assert.ok(parsedBlocked);
+    assert.equal(parsedBlocked.status, 'blocked');
+    assert.equal(parsedBlocked.summary, 'Waiting for user login in browser profile 21 before continuing.');
+    assert.equal(parsedBlocked.unblock, 'Waiting for user login in browser profile 21 before continuing.');
+    assert.deepEqual(parsedBlocked.evidence, []);
+  });
+
+  it('caps peer_wait multi-run payloads <= 8 KB while preserving status + summary and trimming trailing evidence', () => {
+    const s1 = '甲'.repeat(900);
+    const s2 = '乙'.repeat(900);
+    const makeEvidence = (prefix: string) =>
+      Array.from({ length: 8 }, (_, idx) => `${prefix}-${idx}-${'证'.repeat(70)}`);
+
+    const capped = capPeerWaitPayload({
+      settled: true,
+      summary: { total: 2, running: 0, completed: 2, failed: 0, blocked: 0 },
+      results: [
+        {
+          runId: 'wait-run-1',
+          botId: 'code-reviewer',
+          status: 'completed',
+          durationMs: 1200,
+          handoff: {
+            status: 'done',
+            summary: s1,
+            artifacts: [],
+            evidence: makeEvidence('R1'),
+            source: 'mcp_tool',
+          },
+        },
+        {
+          runId: 'wait-run-2',
+          botId: 'adversary-verifier',
+          status: 'completed',
+          durationMs: 950,
+          handoff: {
+            status: 'done',
+            summary: s2,
+            artifacts: [],
+            evidence: makeEvidence('R2'),
+            source: 'mcp_tool',
+          },
+        },
+      ],
+    });
+
+    assert.ok(Buffer.byteLength(JSON.stringify(capped), 'utf8') <= 8_192);
+    assert.equal(capped.results[0].handoff?.summary, s1);
+    assert.equal(capped.results[1].handoff?.summary, s2);
+    assert.ok(
+      capped.results.some((r) => r.evidenceOmitted?.includes('call peer_read with runId=')),
+      'Expected trailing evidence omission hint referencing peer_read',
+    );
+
+    // Heavy artifacts + 10-node outputRef/error/unblock case stays strictly <= 8,192 bytes
+    const heavyArtifacts = Array.from({ length: 16 }, (_, i) => ({
+      path: `/workspace/packages/module-${i}/reports/verification-artifact-${'x'.repeat(120)}.json`,
+      kind: 'report' as const,
+      note: 'n'.repeat(200),
+    }));
+    const tenNodes = capPeerWaitPayload({
+      settled: true,
+      summary: { total: 10, running: 0, completed: 5, failed: 5, blocked: 0 },
+      results: Array.from({ length: 10 }, (_, i) => ({
+        runId: `node-run-${i}-00000000`,
+        botId: `worker-${i}`,
+        status: i < 5 ? ('completed' as const) : ('failed' as const),
+        durationMs: 2500,
+        outputRef: {
+          runId: `node-run-${i}-00000000`,
+          path: `/Users/test/plugin_data/run-outputs/node-run-${i}-00000000.txt`,
+          bytes: 32_000,
+          truncated: true,
+        },
+        ...(i >= 5 ? { error: 'E'.repeat(580) } : {}),
+        handoff: {
+          status: i < 5 ? ('done' as const) : ('blocked' as const),
+          summary: '摘'.repeat(1_200),
+          artifacts: heavyArtifacts,
+          evidence: makeEvidence(`N${i}`),
+          openIssues: ['issue-1-' + 'q'.repeat(180), 'issue-2-' + 'q'.repeat(180)],
+          unblock: 'U'.repeat(380),
+          source: 'mcp_tool' as const,
+        },
+      })),
+    });
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(tenNodes), 'utf8') <= 8_192,
+      `Expected <= 8192 bytes, got ${Buffer.byteLength(JSON.stringify(tenNodes), 'utf8')}`,
+    );
+
+    // 18-node full-UUID multi-wave case (omitted runIds) also stays strictly <= 8,192 bytes without broken UUID suffixes
+    const eighteenUuidNodes = capPeerWaitPayload({
+      settled: true,
+      summary: { total: 18, running: 0, completed: 9, failed: 9, blocked: 0 },
+      results: Array.from({ length: 18 }, (_, i) => {
+        const uuid = `550e8400-e29b-41d4-a716-4466554400${String(i).padStart(2, '0')}`;
+        return {
+          runId: uuid,
+          botId: `multi-wave-worker-${i}`,
+          status: i < 9 ? ('completed' as const) : ('failed' as const),
+          durationMs: 3100,
+          outputRef: {
+            runId: uuid,
+            path: `/Users/test/plugin_data/run-outputs/${uuid}.txt`,
+            bytes: 48_000,
+            truncated: true,
+          },
+          ...(i >= 9 ? { error: 'E'.repeat(580) } : {}),
+          handoff: {
+            status: i < 9 ? ('done' as const) : ('blocked' as const),
+            summary: `节点摘要-${i}-` + '要'.repeat(800),
+            artifacts: heavyArtifacts.slice(0, 4),
+            evidence: makeEvidence(`W${i}`),
+            unblock: 'U'.repeat(380),
+            source: 'mcp_tool' as const,
+          },
+        };
+      }),
+    });
+    const eighteenSerialized = JSON.stringify(eighteenUuidNodes);
+    assert.ok(
+      Buffer.byteLength(eighteenSerialized, 'utf8') <= 8_192,
+      `Expected <= 8192 bytes for 18 UUID nodes, got ${Buffer.byteLength(eighteenSerialized, 'utf8')}`,
+    );
+    assert.ok(eighteenUuidNodes.results.every((r) => r.handoff?.summary.startsWith('节点摘要-')));
+  });
+});

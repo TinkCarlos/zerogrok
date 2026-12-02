@@ -1,0 +1,13 @@
+node_modules/
+dist/
+engine/target/
+.closed-loop/
+.codegraph/
+.impeccable/
+.zerogrok-sandboxes/
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.addr
+.DS_Store

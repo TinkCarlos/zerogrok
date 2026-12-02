@@ -1,0 +1,239 @@
+/* Keep DOM placement before progressMount so agy-powertools nextSibling checks stay intact,
+ * while visually ordering ZeroGrok below progress and above overview-quota inside flex-col overview-panel. */
+[data-testid="overview-panel"]:has(> [data-zerogrok-overview-root]) > [data-zerogrok-overview-root] {
+  order: 1;
+}
+
+[data-testid="overview-panel"]:has(> [data-zerogrok-overview-root]) > [data-agy-powertools-root="overview-quota"] {
+  order: 2;
+}
+
+[data-zerogrok-overview-root] {
+  display: block;
+  width: 100%;
+  flex-shrink: 0;
+}
+
+[data-zerogrok-overview-root] .zg-ov-sec {
+  padding: 4px;
+  border-top: 1px solid var(--border, rgba(128, 128, 128, 0.18));
+  display: flex;
+  flex-direction: column;
+}
+
+[data-zerogrok-overview-root] .zg-ov-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--foreground, inherit);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+}
+
+[data-zerogrok-overview-root] .zg-ov-toggle:focus-visible,
+[data-zerogrok-overview-root] .zg-ov-row:focus-visible {
+  box-shadow: 0 0 0 1px var(--ring, var(--primary, #2563eb));
+  outline: none;
+}
+
+[data-zerogrok-overview-root] .zg-ov-title {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: var(--agy-fw-medium, 500);
+  opacity: 0.55;
+  user-select: none;
+  transition: opacity 150ms ease;
+}
+
+[data-zerogrok-overview-root] .zg-ov-badge {
+  font-size: 10px;
+  line-height: 1;
+  font-weight: var(--agy-fw-medium, 500);
+  padding: 2px 6px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--primary, #2563eb) 16%, transparent);
+  color: var(--primary, #2563eb);
+  opacity: 0.92;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: opacity 150ms ease;
+}
+
+[data-zerogrok-overview-root] .zg-ov-chev {
+  width: 15px;
+  height: 15px;
+  color: var(--muted-foreground, #64748b);
+  opacity: 0;
+  transform: rotate(0deg);
+  transition: color 150ms ease, opacity 150ms ease, transform 150ms ease;
+  flex-shrink: 0;
+}
+
+[data-zerogrok-overview-root] .zg-ov-toggle[aria-expanded="true"] .zg-ov-chev {
+  transform: rotate(90deg);
+}
+
+[data-zerogrok-overview-root] .zg-ov-toggle:hover .zg-ov-title,
+[data-zerogrok-overview-root] .zg-ov-toggle:focus-visible .zg-ov-title,
+[data-zerogrok-overview-root] .zg-ov-toggle:hover .zg-ov-badge,
+[data-zerogrok-overview-root] .zg-ov-toggle:focus-visible .zg-ov-badge {
+  opacity: 1;
+}
+
+[data-zerogrok-overview-root] .zg-ov-toggle:hover .zg-ov-chev,
+[data-zerogrok-overview-root] .zg-ov-toggle:focus-visible .zg-ov-chev {
+  opacity: 1;
+  color: var(--secondary-foreground, inherit);
+}
+
+@media (hover: none) {
+  [data-zerogrok-overview-root] .zg-ov-chev {
+    opacity: 0.65;
+  }
+}
+
+[data-zerogrok-overview-root] .zg-ov-body {
+  padding: 2px 0 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+[data-zerogrok-overview-root] .zg-ov-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--foreground, inherit);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: background-color 120ms ease;
+}
+
+[data-zerogrok-overview-root] .zg-ov-row[data-child="true"] {
+  padding-left: 18px;
+}
+
+[data-zerogrok-overview-root] .zg-ov-row:hover {
+  background: color-mix(in srgb, var(--secondary, rgba(128, 128, 128, 0.14)) 82%, transparent);
+}
+
+[data-zerogrok-overview-root] .zg-ov-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+[data-zerogrok-overview-root] .zg-ov-child-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--primary, #2563eb);
+  opacity: 0.65;
+  flex: none;
+}
+
+[data-zerogrok-overview-root] .zg-ov-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--agy-fw-medium, 500);
+}
+
+[data-zerogrok-overview-root] .zg-ov-elapsed {
+  flex: none;
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground, #64748b);
+}
+
+[data-zerogrok-overview-root] .zg-ov-engine {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.25)) 85%, transparent);
+  background: color-mix(in srgb, var(--secondary, rgba(128, 128, 128, 0.14)) 85%, transparent);
+  color: var(--secondary-foreground, var(--foreground, inherit));
+  font-size: 10.5px;
+  line-height: 1;
+  font-weight: var(--agy-fw-medium, 500);
+  white-space: nowrap;
+}
+
+/* Animated SVG Bot Avatars (matching src/ui/inline-card.css) */
+[data-zerogrok-overview-root] .bot-avatar {
+  display: block;
+  flex: none;
+  --av-body: var(--av-l-body);
+  --av-shade: var(--av-l-shade);
+  --av-eye: var(--av-l-eye);
+}
+
+.dark [data-zerogrok-overview-root] .bot-avatar,
+.theme-dark [data-zerogrok-overview-root] .bot-avatar,
+[data-theme="dark"] [data-zerogrok-overview-root] .bot-avatar {
+  --av-body: var(--av-d-body);
+  --av-shade: var(--av-d-shade);
+  --av-eye: var(--av-d-eye);
+  filter: drop-shadow(0 0 3px var(--av-d-shade));
+}
+
+[data-zerogrok-overview-root] .av-body,
+[data-zerogrok-overview-root] .av-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+[data-zerogrok-overview-root] .av-body {
+  animation: zg-av-bob var(--av-dur, 3800ms) var(--av-delay, 0ms) ease-in-out infinite;
+}
+
+[data-zerogrok-overview-root] .av-eyes {
+  animation: zg-av-blink var(--av-dur, 3800ms) var(--av-delay, 0ms) ease-in-out infinite;
+}
+
+@keyframes zg-av-bob {
+  0%, 100% { transform: translateY(1px) scale(1.025, 0.975); }
+  50% { transform: translateY(-2.5px) scale(0.98, 1.02); }
+}
+
+@keyframes zg-av-blink {
+  0%, 73%, 81%, 100% { transform: scaleY(1); }
+  77% { transform: scaleY(0.18); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-zerogrok-overview-root] .bot-avatar *,
+  [data-zerogrok-overview-root] .zg-ov-chev,
+  [data-zerogrok-overview-root] .zg-ov-title,
+  [data-zerogrok-overview-root] .zg-ov-badge,
+  [data-zerogrok-overview-root] .zg-ov-row {
+    animation: none !important;
+    transition: none !important;
+  }
+}

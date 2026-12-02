@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="zg-bg" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#111A30"/>
+      <stop offset="100%" stop-color="#172542"/>
+    </linearGradient>
+    <radialGradient id="zg-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(88 38) rotate(135) scale(86)">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#0EA5E9" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0B1120" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="zg-ring" x1="36" y1="36" x2="92" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="zg-slash" x1="36" y1="92" x2="92" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="50%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#A5F3FC"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#zg-bg)"/>
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#zg-glow)"/>
+  <rect x="13" y="13" width="102" height="102" rx="25" stroke="#E2E8F0" stroke-opacity="0.22" stroke-width="2"/>
+  <path d="M 88.2 54.4 A 26 26 0 1 1 73.6 39.8" stroke="url(#zg-ring)" stroke-width="10.5" stroke-linecap="round"/>
+  <path d="M 39 89 L 85 43" stroke="url(#zg-slash)" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="91" cy="37" r="6.5" fill="#67E8F9"/>
+  <circle cx="91" cy="37" r="2.8" fill="#FFFFFF"/>
+</svg>

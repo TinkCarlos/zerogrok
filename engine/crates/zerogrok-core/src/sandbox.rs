@@ -1,0 +1,415 @@
+//! Copy-on-Write workspace sandbox manager (macOS APFS `clonefile(2)` + fallback) and base manifest snapshots.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsStr};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxBackend {
+    ApfsClonefile,
+    GitWorktree,
+    CopyFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSnapshotMeta {
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub blake3_hex: String,
+    pub mode: u32,
+    #[serde(default)]
+    pub is_symlink: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SandboxHandle {
+    pub run_id: String,
+    pub real_cwd: PathBuf,
+    pub cwd_identity: String,
+    pub sandbox_dir: PathBuf,
+    pub backend: SandboxBackend,
+    pub base_manifest: BTreeMap<PathBuf, FileSnapshotMeta>,
+}
+
+/// Computes canonical path and `dev:ino` identity for per-directory merge serialization.
+pub fn resolve_cwd_identity(cwd: &Path) -> std::io::Result<(PathBuf, String)> {
+    let canonical = fs::canonicalize(cwd)?;
+    let meta = fs::metadata(&canonical)?;
+    Ok((canonical, format!("{}:{}", meta.dev(), meta.ino())))
+}
+
+/// Resolves a relative path strictly inside `work_dir`, rejecting absolute paths, `..`, and any symlink component.
+pub fn resolve_safe_rel_path(work_dir: &Path, rel: &Path) -> Result<PathBuf, String> {
+    let mut normalized = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => normalized.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "unsafe path `{}`: must be relative without `..` or root prefix",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err("empty relative path".into());
+    }
+
+    let mut cur = work_dir.to_path_buf();
+    for comp in normalized.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "symlink component forbidden on `{}`",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Creates a CoW sandbox strictly OUTSIDE `real_cwd` (preventing recursive self-cloning).
+pub fn create_cow_sandbox(
+    real_cwd: &Path,
+    sandbox_root: &Path,
+    run_id: &str,
+) -> std::io::Result<SandboxHandle> {
+    create_cow_sandbox_with_dir_name(real_cwd, sandbox_root, run_id, run_id)
+}
+
+/// Creates a CoW sandbox using `dir_name` (e.g. stable `slot_id` for Model B session-resume continuity).
+pub fn create_cow_sandbox_with_dir_name(
+    real_cwd: &Path,
+    sandbox_root: &Path,
+    run_id: &str,
+    dir_name: &str,
+) -> std::io::Result<SandboxHandle> {
+    let (canonical_cwd, cwd_identity) = resolve_cwd_identity(real_cwd)?;
+    fs::create_dir_all(sandbox_root)?;
+    let canonical_root = fs::canonicalize(sandbox_root)?;
+    if canonical_root.starts_with(&canonical_cwd) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "sandbox_root {} must never reside inside real_cwd {}",
+                canonical_root.display(),
+                canonical_cwd.display()
+            ),
+        ));
+    }
+
+    let mut comps = Path::new(dir_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsafe sandbox dir_name `{dir_name}`: must be a single normal path segment"),
+            ));
+        }
+    }
+
+    let sandbox_dir = canonical_root.join(dir_name);
+    if sandbox_dir.parent() != Some(canonical_root.as_path()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("sandbox_dir escaped canonical_root: {}", sandbox_dir.display()),
+        ));
+    }
+    if canonical_cwd.starts_with(&sandbox_dir) || sandbox_dir.starts_with(&canonical_cwd) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "real_cwd {} and sandbox_dir {} must be disjoint",
+                canonical_cwd.display(),
+                sandbox_dir.display()
+            ),
+        ));
+    }
+    if sandbox_dir.exists() {
+        fs::remove_dir_all(&sandbox_dir)?;
+    }
+
+    // Clone FIRST, strip lock files, then capture `base_manifest` directly from the isolated `sandbox_dir`
+    // so concurrent merges on `real_cwd` never cause a T0->T1 baseline mismatch!
+    let backend = clone_directory(&canonical_cwd, &sandbox_dir)?;
+    strip_lock_artifacts(&sandbox_dir);
+    let base_manifest = capture_manifest(&sandbox_dir)?;
+
+    Ok(SandboxHandle {
+        run_id: run_id.to_string(),
+        real_cwd: canonical_cwd,
+        cwd_identity,
+        sandbox_dir,
+        backend,
+        base_manifest,
+    })
+}
+
+pub fn cleanup_sandbox(sandbox_dir: &Path) {
+    if sandbox_dir.exists() {
+        let _ = fs::remove_dir_all(sandbox_dir);
+    }
+}
+
+pub fn clone_directory(src: &Path, dst: &Path) -> std::io::Result<SandboxBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        if try_apfs_clonefile(src, dst)? {
+            return Ok(SandboxBackend::ApfsClonefile);
+        }
+    }
+    // Use copy_dir_recursive instead of `git worktree add HEAD` so uncommitted host changes are preserved!
+    copy_dir_recursive(src, dst, Path::new(""))?;
+    Ok(SandboxBackend::CopyFallback)
+}
+
+#[cfg(target_os = "macos")]
+fn try_apfs_clonefile(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    let c_src = CString::new(src.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL in src path")
+    })?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL in dst path")
+    })?;
+    let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EXDEV) | Some(libc::ENOTSUP) => Ok(false),
+        _ => Err(err),
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, rel_parent: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if should_skip_entry_at(rel_parent, &name) {
+            continue;
+        }
+        let s_path = entry.path();
+        let d_path = dst.join(&name);
+        let child_rel = if rel_parent.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            rel_parent.join(&name)
+        };
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_dir_recursive(&s_path, &d_path, &child_rel)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(&s_path)?;
+            std::os::unix::fs::symlink(target, &d_path)?;
+        } else if ft.is_file() {
+            fs::copy(&s_path, &d_path)?;
+            if let Ok(m) = entry.metadata() {
+                let _ = fs::set_permissions(&d_path, m.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn strip_lock_artifacts(sandbox_dir: &Path) {
+    let root_candidates = [
+        sandbox_dir.join(".store.lock"),
+        sandbox_dir.join(".zerogrok"),
+        sandbox_dir.join(".zerogrok-handoff.json"),
+    ];
+    for p in root_candidates {
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    // Only strip nested lock files when `.git` / `.codegraph` is a real directory (never traverse a symlinked dir!).
+    for (sub_dir, files) in [
+        (".git", &["index.lock"][..]),
+        (".codegraph", &["writer.pid", "daemon.sock"][..]),
+    ] {
+        let dir_path = sandbox_dir.join(sub_dir);
+        if let Ok(dm) = fs::symlink_metadata(&dir_path) {
+            if dm.is_dir() && !dm.file_type().is_symlink() {
+                for f in files {
+                    let fp = dir_path.join(f);
+                    if fs::symlink_metadata(&fp).is_ok() {
+                        let _ = fs::remove_file(&fp);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(sandbox_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".zerogrok-handoff") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+pub(crate) fn should_skip_entry_at(rel_parent: &Path, name: &OsStr) -> bool {
+    let s = name.to_string_lossy();
+    // Always skip transient daemon/VCS/lock artifacts at any depth (preserving .codegraph exclusion invariant).
+    if s == ".git"
+        || s == "node_modules"
+        || s == ".codegraph"
+        || s == ".zerogrok"
+        || s.starts_with(".zerogrok-handoff")
+        || s == ".DS_Store"
+        || s == ".store.lock"
+        || s == "index.lock"
+    {
+        return true;
+    }
+    // Only skip build `target` and `.zerogrok-sandboxes` at workspace root so nested `src/target` is preserved!
+    if rel_parent.as_os_str().is_empty() && (s == "target" || s == ".zerogrok-sandboxes") {
+        return true;
+    }
+    // Skip transient `.closed-loop/gates` runtime state while keeping `.closed-loop/tasks` protected in manifest!
+    if rel_parent == Path::new(".closed-loop") && s == "gates" {
+        return true;
+    }
+    false
+}
+
+/// Captures relative path -> `(size, mtime_ns, blake3_hex, mode, is_symlink)` excluding transient/vendor trees.
+pub fn capture_manifest(root: &Path) -> std::io::Result<BTreeMap<PathBuf, FileSnapshotMeta>> {
+    capture_manifest_incremental(root, None, false)
+}
+
+/// Captures manifest reusing unchanged `(size, mtime_ns, mode)` hashes from `prev` and optionally tolerating
+/// transient mid-flight `NotFound` entries when scanning live worker sandboxes.
+pub fn capture_manifest_incremental(
+    root: &Path,
+    prev: Option<&BTreeMap<PathBuf, FileSnapshotMeta>>,
+    tolerate_transient_missing: bool,
+) -> std::io::Result<BTreeMap<PathBuf, FileSnapshotMeta>> {
+    let mut out = BTreeMap::new();
+    walk_manifest(root, root, Path::new(""), prev, tolerate_transient_missing, &mut out)?;
+    Ok(out)
+}
+
+fn walk_manifest(
+    root: &Path,
+    dir: &Path,
+    rel_parent: &Path,
+    prev: Option<&BTreeMap<PathBuf, FileSnapshotMeta>>,
+    tolerate_missing: bool,
+    out: &mut BTreeMap<PathBuf, FileSnapshotMeta>,
+) -> std::io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if tolerate_missing && e.kind() == std::io::ErrorKind::NotFound && dir != root => {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) if tolerate_missing && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let name = entry.file_name();
+        if should_skip_entry_at(rel_parent, &name) {
+            continue;
+        }
+        let path = entry.path();
+        let rel = if rel_parent.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            rel_parent.join(&name)
+        };
+        let ft = match entry.file_type() {
+            Ok(t) => t,
+            Err(e) if tolerate_missing && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if ft.is_dir() {
+            walk_manifest(root, &path, &rel, prev, tolerate_missing, out)?;
+        } else if ft.is_symlink() {
+            let lmeta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if tolerate_missing && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let target = match fs::read_link(&path) {
+                Ok(t) => t,
+                Err(e) if tolerate_missing && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let hash = blake3::hash(target.as_os_str().as_bytes()).to_hex().to_string();
+            let mtime_ns = (lmeta.mtime() as i128) * 1_000_000_000 + (lmeta.mtime_nsec() as i128);
+            out.insert(
+                rel,
+                FileSnapshotMeta {
+                    size: target.as_os_str().len() as u64,
+                    mtime_ns,
+                    blake3_hex: hash,
+                    mode: lmeta.permissions().mode(),
+                    is_symlink: true,
+                },
+            );
+        } else if ft.is_file() {
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) if tolerate_missing && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let size = meta.len();
+            let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
+            let mode = meta.permissions().mode();
+            let hash = if let Some(p_meta) = prev.and_then(|m| m.get(&rel)) {
+                if !p_meta.is_symlink
+                    && p_meta.size == size
+                    && p_meta.mtime_ns == mtime_ns
+                    && p_meta.mode == mode
+                {
+                    p_meta.blake3_hex.clone()
+                } else {
+                    match fs::read(&path) {
+                        Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),
+                        Err(e) if tolerate_missing && e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            } else {
+                match fs::read(&path) {
+                    Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),
+                    Err(e) if tolerate_missing && e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            out.insert(
+                rel,
+                FileSnapshotMeta {
+                    size,
+                    mtime_ns,
+                    blake3_hex: hash,
+                    mode,
+                    is_symlink: false,
+                },
+            );
+        }
+    }
+    Ok(())
+}

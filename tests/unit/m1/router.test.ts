@@ -1,0 +1,2990 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it, type TestContext } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { AdapterRegistry } from '../../../src/adapters/index.ts';
+import {
+  defaultCommandRunner,
+  formatCommandPreview,
+  type AgentAdapter,
+  type CommandSpec,
+  type ExecuteResult,
+} from '../../../src/adapters/interface.ts';
+import { spawn, spawnSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { BotRouter, MAX_MCP_OUTPUT_BYTES, isProcessAlive, summarizeStreamEvent } from '../../../src/mcp/router.ts';
+import { AGENT_TYPES, PERMISSION_MODES, type AdapterMcpBridgeSpec, type AgentOptionsCatalog, type AgentType, type HealthStatus, type PermissionMode } from '../../../src/shared/types.ts';
+import { BotRunRecordSchema } from '../../../src/shared/validation.ts';
+import { BotStore } from '../../../src/store/bot-store.ts';
+
+function createMockAdapter(
+  agent: AgentType,
+  impl: {
+    exec?: (req: { task: string; cwd: string; signal?: AbortSignal }) => Promise<ExecuteResult>;
+    health?: HealthStatus;
+  } = {},
+): AgentAdapter {
+  const capabilities = Object.fromEntries(
+    PERMISSION_MODES.map((m) => [m, { supported: true, enforcement: `mock-${m}` }]),
+  ) as Record<PermissionMode, { supported: boolean; enforcement: string }>;
+
+  return {
+    agent,
+    async checkHealth() {
+      return (
+        impl.health ?? {
+          agent,
+          installed: true,
+          binaryPath: `/usr/local/bin/${agent}`,
+          version: '1.0.0-mock',
+          authenticated: true,
+          authDetail: 'Mock authenticated',
+          capabilities,
+        }
+      );
+    },
+    buildInvocation(bot, req) {
+      return {
+        cmd: agent,
+        args: ['--mode', bot.permissionMode, '--api-key', 'secret-value', '--task', req.task],
+        cwd: req.cwd,
+        enforcementNote: `mock:${bot.permissionMode}`,
+      };
+    },
+    async execute(bot, req) {
+      if (impl.exec) return impl.exec(req);
+      return {
+        status: 'completed',
+        output: `executed:${bot.id}:${req.task}`,
+        stderr: '',
+        exitCode: 0,
+        commandPreview: `${agent} --mode ${bot.permissionMode}`,
+        enforcementNote: `mock:${bot.permissionMode}`,
+      };
+    },
+  };
+}
+
+describe('BotRouter & AdapterRegistry', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agent-bots-router-'));
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('supports registry overrides, dispatch lifecycle, and secret redaction', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    registry.register(createMockAdapter('pi'));
+    registry.registerOverride(
+      'pi',
+      createMockAdapter('pi', {
+        exec: async (req) => ({
+          status: 'completed',
+          output: `overridden:${req.task}`,
+          stderr: '',
+          exitCode: 0,
+          commandPreview: '',
+          enforcementNote: 'override-note',
+        }),
+      }),
+    );
+
+    assert.deepEqual(registry.list(), ['pi']);
+    const bot = await store.createBot({
+      name: 'Pi Helper',
+      agent: 'pi',
+      routingPrompt: 'Quick checks',
+      permissionMode: 'plan',
+    });
+
+    const router = new BotRouter({ store, registry });
+    const { isError, result } = await router.dispatchBot({
+      botId: bot.id,
+      task: 'Inspect package.json',
+      cwd: tmpDir,
+    });
+
+    assert.equal(isError, false);
+    assert.equal(result.executedBy, 'external_cli');
+    assert.equal(result.status, 'completed');
+    assert.equal(result.output, 'overridden:Inspect package.json');
+    assert.equal(result.enforcementNote, 'override-note');
+
+    const runs = await store.listRuns({ botId: bot.id });
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].status, 'completed');
+    assert.ok(!runs[0].commandPreview.includes('secret-value'));
+    assert.ok(runs[0].commandPreview.includes('--api-key ***'));
+
+    registry.clearOverrides();
+    const res2 = await router.dispatchBot({ botId: bot.id, task: 'second', cwd: tmpDir });
+    assert.equal(res2.result.output, 'executed:pi-helper:second');
+  });
+
+  it('rechecks admission after preparing a bridge and leaves no run or live token on a concurrent disable or reload', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const otherStore = new BotStore({ dataDir: tmpDir });
+    const bot = await store.createBot({ name: 'Admission race', agent: 'pi', routingPrompt: 'Test', permissionMode: 'full' });
+
+    for (const code of ['plugin_disabled', 'runtime_reloading']) {
+      const prepared = Promise.withResolvers<AdapterMcpBridgeSpec>();
+      const resume = Promise.withResolvers<void>();
+      let executions = 0;
+      const adapter = createMockAdapter('pi');
+      const registry = new AdapterRegistry();
+      registry.register({
+        ...adapter,
+        mcpBridgeModes: ['full'],
+        buildInvocation(currentBot, req) {
+          assert.ok(req.mcpBridge);
+          prepared.resolve(req.mcpBridge);
+          return { ...adapter.buildInvocation(currentBot, req), cleanup: () => resume.promise };
+        },
+        execute(currentBot, req) {
+          executions += 1;
+          return adapter.execute(currentBot, req);
+        },
+      });
+      const router = new BotRouter({ store, registry });
+      const call = router.dispatchBot({ botId: bot.id, task: 'do not spawn', cwd: tmpDir });
+      const rejected = assert.rejects(call, { code });
+      const bridge = await prepared.promise;
+      try {
+        const reload = code === 'runtime_reloading' ? router.cancelActiveRunsForReload() : undefined;
+        if (!reload) await otherStore.setPluginEnabled(false);
+        resume.resolve();
+        await rejected;
+        assert.equal(executions, 0);
+        assert.deepEqual(await store.listRuns(), []);
+        if (reload) {
+          assert.deepEqual(await reload, { cancelledRunsCount: 0, cancelledRunIds: [] });
+          await assert.rejects(fetch(bridge.url));
+        } else {
+          const res = await fetch(bridge.url, { method: 'POST', headers: { Authorization: `Bearer ${bridge.token}` } });
+          assert.equal(res.status, 401);
+          await otherStore.setPluginEnabled(true);
+        }
+      } finally {
+        resume.resolve();
+        await router.cancelActiveRunsForReload();
+      }
+    }
+  });
+
+  it('handles denied, failed, timeout, cancelled, and >900 KiB output truncation', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    const router = new BotRouter({ store, registry });
+
+    const bot = await store.createBot({
+      name: 'Codex Guard',
+      agent: 'codex',
+      routingPrompt: 'Guarded tasks',
+      permissionMode: 'ask',
+    });
+
+    registry.register(
+      createMockAdapter('codex', {
+        exec: async () => ({
+          status: 'denied',
+          output: 'Approval required for write',
+          stderr: '',
+          exitCode: 1,
+          commandPreview: 'codex exec',
+          enforcementNote: 'ask-fail-closed',
+        }),
+      }),
+    );
+    const denied = await router.dispatchBot({ botId: bot.id, task: 'edit', cwd: tmpDir });
+    assert.equal(denied.isError, false);
+    assert.equal(denied.result.status, 'denied');
+
+    registry.registerOverride(
+      'codex',
+      createMockAdapter('codex', {
+        exec: async () => ({
+          status: 'completed',
+          output: 'A'.repeat(MAX_MCP_OUTPUT_BYTES + 10_000),
+          stderr: '',
+          exitCode: 0,
+          commandPreview: 'codex exec',
+          enforcementNote: 'ok',
+        }),
+      }),
+    );
+    const big = await router.dispatchBot({ botId: bot.id, task: 'big', cwd: tmpDir });
+    assert.ok(Buffer.byteLength(big.result.output, 'utf8') <= MAX_MCP_OUTPUT_BYTES);
+
+    registry.registerOverride(
+      'codex',
+      createMockAdapter('codex', {
+        exec: async (req) =>
+          new Promise((resolve) => {
+            req.signal?.addEventListener('abort', () => {
+              resolve({
+                status: 'failed',
+                output: 'aborted',
+                stderr: 'aborted',
+                exitCode: null,
+                commandPreview: 'codex exec',
+                enforcementNote: 'signal',
+              });
+            });
+          }),
+      }),
+    );
+
+    const timedOut = await router.dispatchBot({
+      botId: bot.id,
+      task: 'slow',
+      cwd: tmpDir,
+      timeoutMs: 1_000,
+    });
+    assert.equal(timedOut.isError, true);
+    assert.equal(timedOut.result.status, 'timeout');
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 30);
+    const cancelled = await router.dispatchBot({
+      botId: bot.id,
+      task: 'cancel',
+      cwd: tmpDir,
+      signal: ac.signal,
+    });
+    assert.equal(cancelled.isError, true);
+    assert.equal(cancelled.result.status, 'cancelled');
+  });
+
+  it('rejects missing/disabled bots, missing adapters, and invalid cwd', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    const router = new BotRouter({ store, registry });
+
+    await assert.rejects(() => router.dispatchBot({ botId: 'missing', task: 'x' }), {
+      code: 'bot_not_found',
+    });
+
+    const disabled = await store.createBot({
+      name: 'Disabled Bot',
+      agent: 'cursor',
+      routingPrompt: 'Never',
+      permissionMode: 'chat',
+      enabled: false,
+    });
+    await assert.rejects(() => router.dispatchBot({ botId: disabled.id, task: 'x' }), {
+      code: 'bot_disabled',
+    });
+
+    await store.updateBot({ id: disabled.id, enabled: true });
+    await assert.rejects(() => router.dispatchBot({ botId: disabled.id, task: 'x' }), {
+      code: 'adapter_not_found',
+    });
+
+    registry.register(createMockAdapter('cursor'));
+    const filePath = path.join(tmpDir, 'not-a-dir.txt');
+    await writeFile(filePath, 'hi');
+    await assert.rejects(
+      () => router.dispatchBot({ botId: disabled.id, task: 'x', cwd: filePath }),
+      { code: 'invalid_cwd' },
+    );
+  });
+
+  it('returns deterministic checkHealth fallback for unregistered adapters', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    registry.register(createMockAdapter('pi'));
+    const router = new BotRouter({ store, registry });
+
+    const all = await router.checkHealth();
+    assert.equal(all.length, AGENT_TYPES.length);
+    assert.deepEqual(
+      all.map((s) => s.agent),
+      [...AGENT_TYPES],
+    );
+    const pi = all.find((s) => s.agent === 'pi');
+    const codex = all.find((s) => s.agent === 'codex');
+    const antigravity = all.find((s) => s.agent === 'antigravity');
+    assert.equal(pi?.installed, true);
+    assert.equal(codex?.installed, false);
+    assert.equal(codex?.authDetail, 'Adapter not registered');
+    assert.equal(codex?.capabilities.chat.supported, false);
+    assert.equal(antigravity?.installed, false);
+    assert.equal(antigravity?.authDetail, 'Adapter not registered');
+    assert.equal(antigravity?.capabilities.chat.supported, false);
+  });
+
+  it('runs real subprocesses via defaultCommandRunner with stdin and timeout', async () => {
+    const ok = await defaultCommandRunner({
+      cmd: process.execPath,
+      args: ['-e', "const fs = require('fs'); process.stdout.write('in:' + fs.readFileSync(0, 'utf8')); process.stderr.write('err');"],
+      cwd: tmpDir,
+      stdin: 'hello',
+    });
+    assert.equal(ok.exitCode, 0);
+    assert.equal(ok.stdout, 'in:hello');
+    assert.equal(ok.stderr, 'err');
+    assert.equal(ok.timedOut, false);
+
+    const timed = await defaultCommandRunner({
+      cmd: process.execPath,
+      args: ['-e', 'setTimeout(() => {}, 5000)'],
+      cwd: tmpDir,
+      timeoutMs: 60,
+    });
+    assert.equal(timed.timedOut, true);
+    assert.equal(
+      formatCommandPreview('codex', ['--token=abc', 'run task']),
+      "codex --token=*** 'run task'",
+    );
+
+    const capped = await defaultCommandRunner({
+      cmd: process.execPath,
+      args: ['-e', "process.stdout.write('a' + '🚀'.repeat(1_050_000))"],
+      cwd: tmpDir,
+    });
+    assert.equal(capped.exitCode, 0);
+    assert.ok(Buffer.byteLength(capped.stdout, 'utf8') <= 4 * 1024 * 1024);
+    assert.ok(!capped.stdout.includes('\uFFFD'), 'Expected clean UTF-8 boundary at 4 MiB cap');
+  });
+
+  it('terminates grandchild processes holding stdio open promptly on timeout', async () => {
+    const start = Date.now();
+    const res = await defaultCommandRunner({
+      cmd: '/bin/sh',
+      args: ['-c', 'sleep 5 & echo started; wait'],
+      cwd: tmpDir,
+      timeoutMs: 100,
+    });
+    const elapsedMs = Date.now() - start;
+    assert.equal(res.timedOut, true);
+    assert.ok(elapsedMs < 2500, `Expected defaultCommandRunner to settle <2500ms, took ${elapsedMs}ms`);
+  });
+
+  it('kills an orphan that ignores SIGTERM and does not hold the command stdio on abort', {
+    skip: process.platform === 'win32',
+    timeout: 5000,
+  }, async () => {
+    const abort = new AbortController();
+    const ready = Promise.withResolvers<number>();
+    let output = '';
+    const grandchild = `
+      process.on('SIGTERM', () => {});
+      process.send('ready');
+      setInterval(() => {}, 1000);
+    `;
+    const run = defaultCommandRunner({
+      cmd: process.execPath,
+      args: ['-e', `
+        const { spawn } = require('node:child_process');
+        const child = spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], {
+          stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+        });
+        child.once('message', () => {
+          child.disconnect();
+          console.log(child.pid);
+        });
+        setInterval(() => {}, 1000);
+      `],
+      cwd: tmpDir,
+      signal: abort.signal,
+      timeoutMs: 3000,
+      onStdout: (chunk) => {
+        output += chunk;
+        if (output.includes('\n')) ready.resolve(Number(output.trim()));
+      },
+    });
+    const pid = await Promise.race([ready.promise, run.then(() => assert.fail('Grandchild did not start'))]);
+    assert.ok(Number.isInteger(pid) && pid > 0);
+    const isRunning = () => {
+      const state = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+      assert.ifError(state.error);
+      // A killed orphan can still be waiting for init to reap it.
+      return Boolean(state.stdout.trim()) && !state.stdout.trimStart().startsWith('Z');
+    };
+    try {
+      assert.equal(isRunning(), true);
+      abort.abort();
+      assert.equal((await run).timedOut, false);
+      for (let attempt = 0; attempt < 40 && isRunning(); attempt += 1) await delay(10);
+      assert.equal(isRunning(), false, 'Aborted process group left a running grandchild');
+    } finally {
+      abort.abort();
+      if (isRunning()) process.kill(pid, 'SIGKILL');
+      await run;
+    }
+  });
+
+  it('hands off slow tasks after waitMs, survives caller signal abort, and settles via waitForRun', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    let resolveSlow!: (res: ExecuteResult) => void;
+    let sawSignalAborted = false;
+
+    registry.register(
+      createMockAdapter('pi', {
+        exec: (req) =>
+          new Promise<ExecuteResult>((resolve) => {
+            req.signal?.addEventListener('abort', () => {
+              sawSignalAborted = true;
+            });
+            resolveSlow = resolve;
+          }),
+      }),
+    );
+
+    const bot = await store.createBot({
+      name: 'Slow Pi Bot',
+      agent: 'pi',
+      routingPrompt: 'Slow web work',
+      permissionMode: 'full',
+    });
+
+    const router = new BotRouter({ store, registry });
+    const callerAc = new AbortController();
+
+    const initial = await router.dispatchBot({
+      botId: bot.id,
+      task: 'Generate demo',
+      cwd: tmpDir,
+      timeoutMs: 10_000,
+      waitMs: 30,
+      signal: callerAc.signal,
+    });
+
+    assert.equal(initial.isError, false);
+    assert.equal(initial.result.status, 'running');
+    assert.equal(initial.result.enforcementNote, 'mock:full');
+    assert.ok(initial.result.output.includes(initial.result.runId));
+
+    // Aborting the original MCP request signal after background handoff must not cancel the job.
+    callerAc.abort();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sawSignalAborted, false);
+
+    // A short waitForRun timeout returns 'running' without killing the job.
+    const stillRunning = await router.waitForRun(initial.result.runId, 25);
+    assert.equal(stillRunning?.status, 'running');
+    assert.equal(sawSignalAborted, false);
+
+    // Aborting a waitForRun signal stops waiting without killing the background job.
+    const waitAc = new AbortController();
+    setTimeout(() => waitAc.abort(), 15);
+    const waitAborted = await router.waitForRun(initial.result.runId, 5_000, waitAc.signal);
+    assert.equal(waitAborted?.status, 'running');
+    assert.equal(sawSignalAborted, false);
+
+    // Completing the background execution settles and persists the terminal record.
+    setTimeout(() => {
+      resolveSlow({
+        status: 'completed',
+        output: 'background-finished',
+        stderr: '',
+        exitCode: 0,
+        commandPreview: 'pi --mode full',
+        enforcementNote: 'pi:full-final',
+      });
+    }, 30);
+
+    const finished = await router.waitForRun(initial.result.runId, 2_000);
+    assert.equal(finished?.status, 'completed');
+    assert.equal(finished?.output, 'background-finished');
+    assert.equal(finished?.enforcementNote, 'pi:full-final');
+  });
+
+  it('enforces full timeoutMs and shutdown cancellation on background runs', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    registry.register(
+      createMockAdapter('pi', {
+        exec: (req) =>
+          new Promise<ExecuteResult>((resolve) => {
+            req.signal?.addEventListener('abort', () => {
+              resolve({
+                status: 'failed',
+                output: 'killed',
+                stderr: 'killed',
+                exitCode: 143,
+                commandPreview: 'pi',
+                enforcementNote: 'mock:full',
+              });
+            });
+          }),
+      }),
+    );
+
+    const bot = await store.createBot({
+      name: 'Bg Timeout Bot',
+      agent: 'pi',
+      routingPrompt: 'Timeout check',
+      permissionMode: 'full',
+    });
+
+    const router = new BotRouter({ store, registry });
+    const timed = await router.dispatchBot({
+      botId: bot.id,
+      task: 'Wait until timeout',
+      cwd: tmpDir,
+      timeoutMs: 1_000,
+      waitMs: 10,
+    });
+    assert.equal(timed.result.status, 'running');
+    const timedDone = await router.waitForRun(timed.result.runId, 3_000);
+    assert.equal(timedDone?.status, 'timeout');
+
+    const shut = await router.dispatchBot({
+      botId: bot.id,
+      task: 'Wait until shutdown',
+      cwd: tmpDir,
+      timeoutMs: 10_000,
+      waitMs: 0,
+    });
+    assert.equal(shut.result.status, 'running');
+    router.shutdown();
+    const shutDone = await router.waitForRun(shut.result.runId, 2_000);
+    assert.equal(shutDone?.status, 'cancelled');
+  });
+
+  it('retries reload cancellation history writes and reports persistent write failures', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const bot = await store.createBot({ name: 'Cancel durability', agent: 'pi', routingPrompt: 'Test', permissionMode: 'full' });
+    const registry = new AdapterRegistry();
+    registry.register(createMockAdapter('pi', {
+      exec: async ({ signal }) => {
+        await new Promise<void>((resolve) => signal!.addEventListener('abort', () => resolve(), { once: true }));
+        return { status: 'cancelled', output: '', stderr: '', exitCode: null, commandPreview: 'pi', enforcementNote: '' };
+      },
+    }));
+
+    const update = store.updateRun.bind(store);
+    const append = store.appendRun.bind(store);
+    store.updateRun = async (runId, patch) => {
+      if (patch.status === 'cancelled') throw new Error('simulated failed terminal update');
+      return update(runId, patch);
+    };
+
+    for (const persistentFailure of [false, true]) {
+      if (persistentFailure) {
+        store.appendRun = async (record, checkAdmission) => {
+          if (record.status === 'cancelled') throw new Error('simulated persistent write failure');
+          return append(record, checkAdmission);
+        };
+      }
+      const router = new BotRouter({ store, registry });
+      const { result } = await router.dispatchBot({ botId: bot.id, task: 'hold', cwd: tmpDir, waitMs: 0 });
+      assert.equal(result.status, 'running');
+      const cancelled = await router.cancelActiveRunsForReload();
+      assert.deepEqual(cancelled.cancelledRunIds, [result.runId]);
+      const stored = await store.getRun(result.runId);
+      if (persistentFailure) {
+        assert.equal(stored?.status, 'running');
+        assert.match(cancelled.cancellationWarnings?.[0] ?? '', /could not be saved/);
+      } else {
+        assert.equal(stored?.status, 'cancelled');
+        assert.match(stored?.error ?? '', /runtime reload/);
+        assert.equal(cancelled.cancellationWarnings, undefined);
+      }
+    }
+  });
+
+  it('survives store.updateRun rejection in background and honors pre-aborted signal with waitMs=0', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    registry.register(
+      createMockAdapter('pi', {
+        exec: async (req) => {
+          if (req.signal?.aborted) {
+            return {
+              status: 'cancelled',
+              output: 'pre-aborted',
+              stderr: '',
+              exitCode: null,
+              commandPreview: 'pi',
+              enforcementNote: 'mock:full',
+            };
+          }
+          await new Promise((r) => setTimeout(r, 40));
+          return {
+            status: 'completed',
+            output: 'ok-despite-update-error',
+            stderr: '',
+            exitCode: 0,
+            commandPreview: 'pi',
+            enforcementNote: 'mock:full',
+          };
+        },
+      }),
+    );
+
+    const bot = await store.createBot({
+      name: 'Resilient Bot',
+      agent: 'pi',
+      routingPrompt: 'Resilience',
+      permissionMode: 'full',
+    });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const router = new BotRouter({ store, registry });
+    const immediateCancelled = await router.dispatchBot({
+      botId: bot.id,
+      task: 'Pre aborted',
+      cwd: tmpDir,
+      waitMs: 0,
+      signal: preAborted.signal,
+    });
+    assert.equal(immediateCancelled.isError, true);
+    assert.equal(immediateCancelled.result.status, 'cancelled');
+
+    const origUpdateRun = store.updateRun.bind(store);
+    store.updateRun = async () => {
+      throw new Error('simulated disk lock failure');
+    };
+    try {
+      const bg = await router.dispatchBot({
+        botId: bot.id,
+        task: 'Update failure in bg',
+        cwd: tmpDir,
+        waitMs: 5,
+      });
+      assert.equal(bg.result.status, 'running');
+      const resolved = await router.waitForRun(bg.result.runId, 2_000);
+      assert.equal(resolved?.status, 'completed');
+      assert.equal(resolved?.output, 'ok-despite-update-error');
+    } finally {
+      store.updateRun = origUpdateRun;
+    }
+  });
+
+  it('tracks live pid/stdout/stderr telemetry, supports timeoutMs=0, detects idle stalls, and reconciles dead PIDs', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+
+    let spawnedPid = 0;
+    let aliveInsideRun = false;
+    const stdoutSeen: string[] = [];
+    const stderrSeen: string[] = [];
+    const streamRes = await defaultCommandRunner({
+      cmd: process.execPath,
+      args: [
+        '-e',
+        'process.stdout.write("step-1\\n"); process.stderr.write("warn-1\\n"); setTimeout(() => { process.stdout.write("step-2\\n"); process.exit(0); }, 100);',
+      ],
+      cwd: tmpDir,
+      onSpawn: (pid) => {
+        spawnedPid = pid;
+        aliveInsideRun = isProcessAlive(pid);
+      },
+      onStdout: (c) => stdoutSeen.push(c),
+      onStderr: (c) => stderrSeen.push(c),
+    });
+    assert.ok(spawnedPid > 0);
+    assert.equal(aliveInsideRun, true);
+    assert.equal(isProcessAlive(spawnedPid), false);
+    assert.equal(streamRes.exitCode, 0);
+    assert.ok(stdoutSeen.join('').includes('step-1'));
+    assert.ok(stderrSeen.join('').includes('warn-1'));
+
+    registry.register({
+      agent: 'pi',
+      async checkHealth() {
+        return createMockAdapter('pi').checkHealth();
+      },
+      buildInvocation(bot, req) {
+        return { cmd: process.execPath, args: ['-e', req.task], cwd: req.cwd, enforcementNote: 'pi:full' };
+      },
+      async execute(bot, req, runner = defaultCommandRunner) {
+        const res = await runner({
+          cmd: process.execPath,
+          args: ['-e', req.task],
+          cwd: req.cwd,
+          timeoutMs: bot.timeoutMs,
+          signal: req.signal,
+        });
+        return {
+          status: res.timedOut ? 'timeout' : req.signal?.aborted ? 'cancelled' : res.exitCode === 0 ? 'completed' : 'failed',
+          output: res.stdout.trim(),
+          stderr: res.stderr,
+          exitCode: res.exitCode,
+          commandPreview: 'node -e ...',
+          enforcementNote: 'pi:full',
+        };
+      },
+    });
+
+    const bot = await store.createBot({
+      name: 'Live Telemetry Bot',
+      agent: 'pi',
+      routingPrompt: 'Stream progress',
+      permissionMode: 'full',
+    });
+    const router = new BotRouter({ store, registry });
+
+    // 1. Active stdout keeps running even with timeoutMs: 0 and tight idleTimeoutMs, exposing live telemetry
+    const activeScript = `
+      let count = 0;
+      const t = setInterval(() => {
+        count += 1;
+        console.log(JSON.stringify({ type: 'tool_execution_start', toolName: 'step-' + count }));
+        if (count === 1) console.error('non-fatal-warn');
+        if (count >= 4) { clearInterval(t); console.log('all-done'); process.exit(0); }
+      }, 250);
+    `;
+    const liveInitial = await router.dispatchBot({
+      botId: bot.id,
+      task: activeScript,
+      cwd: tmpDir,
+      timeoutMs: 0,
+      idleTimeoutMs: 1000,
+      waitMs: 0,
+    });
+    assert.equal(liveInitial.isError, false);
+    assert.equal(liveInitial.result.status, 'running');
+    assert.ok(typeof liveInitial.result.pid === 'number' && liveInitial.result.pid > 0);
+    assert.equal(liveInitial.result.alive, true);
+    assert.ok(typeof liveInitial.result.lastActivityAt === 'string');
+    assert.ok(typeof liveInitial.result.idleMs === 'number');
+    let live = await router.waitForRun(liveInitial.result.runId);
+    for (let attempt = 0; attempt < 50 && live?.status === 'running' && (!live.lastProgress || !live.recentStderr); attempt++) {
+      await delay(20);
+      live = await router.waitForRun(liveInitial.result.runId);
+    }
+    assert.equal(live?.status, 'running');
+    assert.ok(live.lastProgress?.includes('step-'));
+    assert.ok(live.recentStderr?.includes('non-fatal-warn'));
+
+    const activeDone = await router.waitForRun(liveInitial.result.runId, 5_000);
+    assert.equal(activeDone?.status, 'completed');
+    assert.equal(activeDone?.alive, false);
+    assert.ok(activeDone?.output.includes('all-done'));
+
+    // 2. Silent hanging process triggers idleTimeoutMs even when timeoutMs=0 (unlimited)
+    const silentHang = await router.dispatchBot({
+      botId: bot.id,
+      task: 'setTimeout(() => {}, 10000);',
+      cwd: tmpDir,
+      timeoutMs: 0,
+      idleTimeoutMs: 1000,
+      waitMs: 50,
+    });
+    assert.equal(silentHang.result.status, 'running');
+    const silentDone = await router.waitForRun(silentHang.result.runId, 3_000);
+    assert.equal(silentDone?.status, 'timeout');
+    assert.ok(silentDone?.error?.includes('stalled with no stdout/stderr activity'));
+
+    // 2b. Synchronous idle stall surfaces diagnostic text directly in dispatchBot result.output
+    const syncSilentHang = await router.dispatchBot({
+      botId: bot.id,
+      task: 'setTimeout(() => {}, 10000);',
+      cwd: tmpDir,
+      timeoutMs: 0,
+      idleTimeoutMs: 1000,
+      waitMs: 5_000,
+    });
+    assert.equal(syncSilentHang.isError, true);
+    assert.equal(syncSilentHang.result.status, 'timeout');
+    assert.ok(
+      syncSilentHang.result.output.includes('stalled with no stdout/stderr activity'),
+      `Expected stall diagnostic in dispatchBot output, got: ${syncSilentHang.result.output}`,
+    );
+
+    // 3. Reconciles stale 'running' record whose PID has exited
+    const exitedChild = spawn(process.execPath, ['-e', 'process.exit(0)']);
+    await new Promise<void>((resolve) => exitedChild.once('exit', () => resolve()));
+    const deadPid = exitedChild.pid!;
+    await store.appendRun({
+      runId: 'stale-dead-run',
+      botId: bot.id,
+      botName: bot.name,
+      agent: 'pi',
+      permissionMode: 'full',
+      cwd: tmpDir,
+      task: 'Crashed run',
+      status: 'running',
+      exitCode: null,
+      output: '',
+      commandPreview: 'pi -p crashed',
+      startedAt: new Date(Date.now() - 10_000).toISOString(),
+      pid: deadPid,
+    });
+    const reconciled = await router.waitForRun('stale-dead-run', 0);
+    assert.equal(reconciled?.status, 'failed');
+    assert.equal(reconciled?.alive, false);
+    assert.ok(reconciled?.error?.includes(String(deadPid)));
+
+    // 4. Stale pid-less 'running' record older than 15s reconciles to failed
+    await store.appendRun({
+      runId: 'stale-no-pid-run',
+      botId: bot.id,
+      botName: bot.name,
+      agent: 'pi',
+      permissionMode: 'full',
+      cwd: tmpDir,
+      task: 'Never spawned',
+      status: 'running',
+      exitCode: null,
+      output: '',
+      commandPreview: 'pi -p never',
+      startedAt: new Date(Date.now() - 20_000).toISOString(),
+    });
+    const noPidReconciled = await router.waitForRun('stale-no-pid-run', 0);
+    assert.equal(noPidReconciled?.status, 'failed');
+    assert.equal(noPidReconciled?.alive, false);
+    assert.ok(noPidReconciled?.error?.includes('never recorded a live PID'));
+  });
+
+  it('prevents oversized JSONL chunks and tiny text_delta tokens from corrupting lastProgress', () => {
+    assert.equal(summarizeStreamEvent('{"type":"message_update","broken":', 'tool:bash'), undefined);
+    assert.equal(
+      summarizeStreamEvent(
+        JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'ok' } }),
+        'tool:bash',
+      ),
+      'tool:bash',
+    );
+    assert.equal(
+      summarizeStreamEvent(
+        JSON.stringify({
+          type: 'message_update',
+          assistantMessageEvent: { type: 'text_delta', content: 'Accumulated response text' },
+        }),
+        'tool:bash',
+      ),
+      'Accumulated response text',
+    );
+  });
+
+  it('injects peer roster/env only for agent/full modes, blocks active cycles & depth overflow, allows sequential re-calls, and protects parent idleTimeout while child is active', async (t) => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const seenContexts: Record<string, string | undefined> = {};
+    const seenEnvs: Record<string, Record<string, string> | undefined> = {};
+
+    const mkCapturingAdapter = (agent: AgentType): AgentAdapter => ({
+      agent,
+      async checkHealth() {
+        return createMockAdapter(agent).checkHealth();
+      },
+      buildInvocation(bot, req) {
+        return { cmd: agent, args: [req.task], cwd: req.cwd, enforcementNote: `${agent}:${bot.permissionMode}` };
+      },
+      async execute(bot, req, runner = defaultCommandRunner) {
+        seenContexts[bot.id] = req.context;
+        const res = await runner({
+          cmd: process.execPath,
+          args: ['-e', 'console.log(JSON.stringify({ peerCli: process.env.ZEROGROK_PEER_CLI || "", caller: process.env.ZEROGROK_CALLER_BOT_ID || "", childRun: process.env.ZEROGROK_CHILD_RUN || "" }))'],
+          cwd: req.cwd,
+          signal: req.signal,
+        });
+        try {
+          seenEnvs[bot.id] = JSON.parse(res.stdout.trim());
+        } catch {
+          seenEnvs[bot.id] = undefined;
+        }
+        return {
+          status: 'completed',
+          output: `ok:${bot.id}`,
+          stderr: '',
+          exitCode: 0,
+          commandPreview: agent,
+          enforcementNote: `${agent}:${bot.permissionMode}`,
+        };
+      },
+    });
+
+    const registry = new AdapterRegistry();
+    registry.register(mkCapturingAdapter('pi'));
+    registry.register(mkCapturingAdapter('codex'));
+
+    const devBot = await store.createBot({
+      id: 'dev-bot',
+      name: 'Dev Bot',
+      agent: 'pi',
+      routingPrompt: 'Develop code',
+      permissionMode: 'full',
+    });
+    const qaBot = await store.createBot({
+      id: 'qa-bot',
+      name: 'QA Bot',
+      agent: 'codex',
+      routingPrompt: 'Run software tests',
+      permissionMode: 'agent',
+    });
+    const planBot = await store.createBot({
+      id: 'plan-bot',
+      name: 'Plan Bot',
+      agent: 'pi',
+      routingPrompt: 'Read-only planner',
+      permissionMode: 'plan',
+    });
+
+    const router = new BotRouter({ store, registry });
+    t.after(() => router.shutdown());
+
+    await router.dispatchBot({ botId: devBot.id, task: 'Build feature', cwd: tmpDir });
+    assert.ok(seenContexts['dev-bot']?.includes('[ZeroGrok Child Execution]'));
+    assert.ok(seenContexts['dev-bot']?.includes('[ZeroGrok Peer Bots]'));
+    assert.ok(seenContexts['dev-bot']?.includes('qa-bot'));
+    assert.ok(!seenContexts['dev-bot']?.includes('- id: dev-bot |'));
+    assert.ok(Boolean(seenEnvs['dev-bot']?.peerCli));
+    assert.equal(seenEnvs['dev-bot']?.caller, 'dev-bot');
+    assert.equal(seenEnvs['dev-bot']?.childRun, '1');
+
+    await router.dispatchBot({ botId: planBot.id, task: 'Plan only', cwd: tmpDir });
+    assert.ok(seenContexts['plan-bot']?.includes('[ZeroGrok Child Execution]'));
+    assert.ok(!seenContexts['plan-bot']?.includes('[ZeroGrok Peer Bots]'));
+    assert.equal(seenEnvs['plan-bot']?.peerCli, '');
+    assert.equal(seenEnvs['plan-bot']?.childRun, '1');
+
+    // Active cycle A -> B -> A is rejected
+    await assert.rejects(
+      () =>
+        router.dispatchBot({
+          botId: devBot.id,
+          task: 'Cycle back',
+          cwd: tmpDir,
+          callerBotId: qaBot.id,
+          callDepth: 2,
+          callChain: [devBot.id, qaBot.id],
+        }),
+      { code: 'peer_cycle_detected' },
+    );
+
+    // Depth overflow rejected
+    await assert.rejects(
+      () =>
+        router.dispatchBot({
+          botId: qaBot.id,
+          task: 'Too deep',
+          cwd: tmpDir,
+          callerBotId: devBot.id,
+          callDepth: 4,
+          callChain: [devBot.id],
+        }),
+      { code: 'peer_depth_exceeded' },
+    );
+
+    // Sequential re-call of the same child bot succeeds (parent -> qa -> ok -> parent -> qa again)
+    const seq1 = await router.dispatchBot({
+      botId: qaBot.id,
+      task: 'Pass 1',
+      cwd: tmpDir,
+      parentRunId: 'root-seq',
+      rootRunId: 'root-seq',
+      callerBotId: devBot.id,
+      callDepth: 1,
+      callChain: [devBot.id],
+    });
+    const seq2 = await router.dispatchBot({
+      botId: qaBot.id,
+      task: 'Pass 2',
+      cwd: tmpDir,
+      parentRunId: 'root-seq',
+      rootRunId: 'root-seq',
+      callerBotId: devBot.id,
+      callDepth: 1,
+      callChain: [devBot.id],
+    });
+    assert.equal(seq1.result.status, 'completed');
+    assert.equal(seq2.result.status, 'completed');
+    const children = await router.getChildRuns('root-seq');
+    assert.equal(children.length, 2);
+
+    // Cross-process waitForRun polls a record stored by another process until completion
+    const extChild = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 600)'], {
+      stdio: 'ignore',
+    });
+    const extRunId = 'cross-proc-run-1';
+    await store.appendRun({
+      runId: extRunId,
+      botId: qaBot.id,
+      botName: qaBot.name,
+      agent: 'codex',
+      permissionMode: 'agent',
+      cwd: tmpDir,
+      task: 'External peer',
+      status: 'running',
+      exitCode: null,
+      output: '',
+      commandPreview: 'codex',
+      startedAt: new Date().toISOString(),
+      pid: extChild.pid,
+    });
+    setTimeout(() => {
+      void store.updateRun(extRunId, {
+        status: 'completed',
+        exitCode: 0,
+        output: 'cross-proc-done',
+        alive: false,
+        finishedAt: new Date().toISOString(),
+      });
+    }, 300);
+    const waited = await router.waitForRun(extRunId, 2_000);
+    assert.equal(waited?.status, 'completed');
+    assert.equal(waited?.output, 'cross-proc-done');
+    extChild.kill('SIGTERM');
+
+    // Parent silent idleTimer does NOT kill parent while an active child run is alive
+    const childProc = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 1500)'], {
+      stdio: 'ignore',
+    });
+    let parentAborted = false;
+    let releaseParent!: (res: ExecuteResult) => void;
+    registry.registerOverride('pi', {
+      agent: 'pi',
+      async checkHealth() {
+        return createMockAdapter('pi').checkHealth();
+      },
+      buildInvocation(bot, req) {
+        return { cmd: 'pi', args: [req.task], cwd: req.cwd, enforcementNote: 'pi:full' };
+      },
+      execute(_bot, req) {
+        return new Promise<ExecuteResult>((resolve) => {
+          releaseParent = resolve;
+          req.signal?.addEventListener('abort', () => {
+            parentAborted = true;
+            resolve({
+              status: 'cancelled',
+              output: '',
+              stderr: 'aborted',
+              exitCode: 143,
+              commandPreview: 'pi',
+              enforcementNote: 'pi:full',
+            });
+          });
+        });
+      },
+    });
+    const parentDispatch = await router.dispatchBot({
+      botId: devBot.id,
+      task: 'Wait on child',
+      cwd: tmpDir,
+      idleTimeoutMs: 1_000,
+      waitMs: 50,
+    });
+    assert.equal(parentDispatch.result.status, 'running');
+    const childCwd = path.join(tmpDir, 'child-workspace');
+    await mkdir(childCwd);
+    await store.appendRun({
+      runId: 'active-child-run',
+      botId: qaBot.id,
+      botName: qaBot.name,
+      agent: 'codex',
+      permissionMode: 'agent',
+      cwd: childCwd,
+      task: 'Child working',
+      status: 'running',
+      exitCode: null,
+      output: '',
+      commandPreview: 'codex',
+      startedAt: new Date().toISOString(),
+      pid: childProc.pid,
+      parentRunId: parentDispatch.result.runId,
+      rootRunId: parentDispatch.result.runId,
+      callerBotId: devBot.id,
+      callDepth: 1,
+    });
+    await new Promise((r) => setTimeout(r, 1_250));
+    assert.equal(parentAborted, false, 'Parent should not be idle-killed while child is active');
+    await store.updateRun('active-child-run', {
+      status: 'completed',
+      exitCode: 0,
+      output: 'child-ok',
+      alive: false,
+      finishedAt: new Date().toISOString(),
+    });
+    childProc.kill('SIGTERM');
+    releaseParent({
+      status: 'completed',
+      output: 'parent-ok',
+      stderr: '',
+      exitCode: 0,
+      commandPreview: 'pi',
+      enforcementNote: 'pi:full',
+    });
+    const parentDone = await router.waitForRun(parentDispatch.result.runId, 2_000);
+    assert.equal(parentDone?.status, 'completed');
+    assert.equal(parentDone?.output, 'parent-ok');
+
+    // Enforce allowedPeerIds allowlist and context size cap for peer calls
+    const restrictedPlanBot = await store.createBot({
+      id: 'restricted-plan',
+      name: 'Restricted Plan',
+      agent: 'pi',
+      routingPrompt: 'Read only with single peer',
+      permissionMode: 'plan',
+      allowedPeerIds: [qaBot.id],
+    });
+    await assert.rejects(
+      () =>
+        router.dispatchBot({
+          botId: devBot.id,
+          task: 'Disallowed write bot',
+          cwd: tmpDir,
+          parentRunId: 'root-allow',
+          rootRunId: 'root-allow',
+          callerBotId: restrictedPlanBot.id,
+          callDepth: 1,
+          callChain: [restrictedPlanBot.id],
+        }),
+      { code: 'peer_not_allowed' },
+    );
+    await assert.rejects(
+      () =>
+        router.dispatchBot({
+          botId: qaBot.id,
+          task: 'Huge context',
+          cwd: tmpDir,
+          context: 'Y'.repeat(8_500),
+          parentRunId: 'root-allow',
+          rootRunId: 'root-allow',
+          callerBotId: restrictedPlanBot.id,
+          callDepth: 1,
+          callChain: [restrictedPlanBot.id],
+        }),
+      { code: 'context_too_large' },
+    );
+    const allowedRes = await router.dispatchBot({
+      botId: qaBot.id,
+      task: 'Allowed peer',
+      cwd: tmpDir,
+      parentRunId: 'root-allow',
+      rootRunId: 'root-allow',
+      callerBotId: restrictedPlanBot.id,
+      callDepth: 1,
+      callChain: [restrictedPlanBot.id],
+    });
+    assert.equal(allowedRes.result.status, 'completed');
+    assert.ok(allowedRes.result.handoff);
+    assert.ok(allowedRes.result.outputRef);
+
+    // P1-2: 6,000-char context + fromRunIds referencing prior run succeeds without false context_too_large
+    const withFromRun = await router.dispatchBot({
+      botId: qaBot.id,
+      task: 'Use prior handoff',
+      cwd: tmpDir,
+      context: 'C'.repeat(6_000),
+      fromRunIds: [allowedRes.result.runId],
+      parentRunId: 'root-allow',
+      rootRunId: 'root-allow',
+      callerBotId: restrictedPlanBot.id,
+      callDepth: 1,
+      callChain: [restrictedPlanBot.id],
+    });
+    assert.equal(withFromRun.result.status, 'completed');
+
+    // P1-1 & P2-2: bridge token cleanup on appendRun throw + clamped error on child failure
+    const failingStore = new BotStore({ dataDir: tmpDir });
+    const origAppend = failingStore.appendRun.bind(failingStore);
+    failingStore.appendRun = async () => {
+      throw new Error('simulated append failure');
+    };
+    const bridgeRouter = new BotRouter({
+      store: failingStore,
+      registry: new AdapterRegistry(),
+    });
+    t.after(() => bridgeRouter.shutdown());
+    const fakeAdapter: AgentAdapter = {
+      ...createMockAdapter('pi'),
+      mcpBridgeModes: ['full'],
+    };
+    (bridgeRouter as unknown as { registry: AdapterRegistry }).registry.register(fakeAdapter);
+    let leakedToken: string | undefined;
+    const origBuild = fakeAdapter.buildInvocation.bind(fakeAdapter);
+    fakeAdapter.buildInvocation = (b, r) => {
+      leakedToken = r.mcpBridge?.token;
+      return origBuild(b, r);
+    };
+    await assert.rejects(
+      () => bridgeRouter.dispatchBot({ botId: devBot.id, task: 'fail append', cwd: tmpDir }),
+      /simulated append failure/,
+    );
+    assert.ok(leakedToken);
+    const bridgePort = (bridgeRouter as unknown as { bridge: { listeningPort: number | null } }).bridge.listeningPort;
+    assert.ok(bridgePort);
+    const probeAfterThrow = await fetch(`http://127.0.0.1:${bridgePort}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${leakedToken}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(probeAfterThrow.status, 401);
+    failingStore.appendRun = origAppend;
+
+    // P2-2: bridge.callPeer clamps huge error strings <= 600 bytes
+    const errRegistry = new AdapterRegistry();
+    const finishErrParent = Promise.withResolvers<void>();
+    errRegistry.register(createMockAdapter('pi', { exec: async () => {
+      await finishErrParent.promise;
+      return { status: 'completed', output: 'parent done', stderr: '', exitCode: 0, commandPreview: 'pi', enforcementNote: '' };
+    } }));
+    errRegistry.register({
+      ...createMockAdapter('codex', {
+        exec: async () => ({
+          status: 'failed',
+          output: '',
+          stderr: 'ERR_'.repeat(1_500),
+          exitCode: 1,
+          commandPreview: 'codex',
+          enforcementNote: 'codex:agent',
+        }),
+      }),
+    });
+    const errRouter = new BotRouter({ store, registry: errRegistry });
+    t.after(async () => {
+      finishErrParent.resolve();
+      await errRouter.cancelActiveRunsForReload();
+    });
+    const { result: errParent } = await errRouter.dispatchBot({ botId: devBot.id, task: 'error-test parent', cwd: tmpDir, waitMs: 0 });
+    const bridgeCallPeer = (errRouter as unknown as {
+      bridge: {
+        deps: {
+          callPeer: (
+            b: { runId: string; botId: string; rootRunId: string; callDepth: number; callChain: string[]; cwd: string; canCallPeers: boolean },
+            r: { botId: string; task: string },
+            s: AbortSignal,
+          ) => Promise<{ error?: string }>;
+        };
+      };
+    }).bridge.deps.callPeer;
+    const clampedErrRes = await bridgeCallPeer(
+      { runId: errParent.runId, botId: devBot.id, rootRunId: errParent.runId, callDepth: 0, callChain: [devBot.id], cwd: childCwd, canCallPeers: true },
+      { botId: qaBot.id, task: 'fail big' },
+      new AbortController().signal,
+    );
+    assert.ok(clampedErrRes.error && Buffer.byteLength(clampedErrRes.error, 'utf8') <= 600);
+    finishErrParent.resolve();
+    assert.equal((await errRouter.waitForRun(errParent.runId, 2_000))?.status, 'completed');
+  });
+
+  const handoffTiming = {
+    postHandoffExitGraceMs: 15,
+    codexPostHandoffTelemetryGraceMs: 90,
+  };
+
+  async function startHandoffRun(t: TestContext, agent: 'codex' | 'pi') {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    const started = Promise.withResolvers<CommandSpec>();
+    const exit = Promise.withResolvers<void>();
+    const caller = new AbortController();
+    let bridge: AdapterMcpBridgeSpec | undefined;
+    let seenContext: string | undefined;
+    registry.register({
+      ...createMockAdapter(agent),
+      mcpBridgeModes: ['full'],
+      async execute(_bot, req, runner = defaultCommandRunner) {
+        bridge = req.mcpBridge;
+        seenContext = req.context;
+        const res = await runner({ cmd: agent, args: [], cwd: req.cwd, signal: req.signal });
+        return {
+          status: req.signal?.aborted ? 'cancelled' : 'completed',
+          output: res.stdout,
+          stderr: res.stderr,
+          exitCode: res.exitCode,
+          commandPreview: agent,
+          enforcementNote: 'test',
+        };
+      },
+    });
+    const bot = await store.createBot({
+      name: 'Handoff worker',
+      agent,
+      routingPrompt: 'Complete the task',
+      permissionMode: 'full',
+      model: 'requested-model',
+      reasoningEffort: 'high',
+    });
+    const router = new BotRouter({
+      store,
+      registry,
+      ...handoffTiming,
+      runner: async (command) => {
+        const signal = command.signal!;
+        const onAbort = () => exit.resolve();
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+        started.resolve(command);
+        try {
+          await exit.promise;
+          return { exitCode: signal.aborted ? null : 0, stdout: 'Task summary', stderr: '' };
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+        }
+      },
+    });
+    const client = new Client({ name: 'handoff-test', version: '1.0.0' });
+    const completion = router.dispatchBot({ botId: bot.id, task: 'Complete the task', cwd: tmpDir, signal: caller.signal });
+    const close = async () => {
+      try {
+        await client.close();
+      } finally {
+        await router.cancelActiveRunsForReload();
+      }
+    };
+    const command = await started.promise;
+    assert.equal(command.env?.ZEROGROK_CHILD_RUN, '1');
+    assert.ok(seenContext?.includes('[ZeroGrok Child Execution]'));
+    assert.ok(seenContext?.includes('Once submit_handoff returns accepted=true'));
+    try {
+      assert.ok(bridge);
+      await client.connect(new StreamableHTTPClientTransport(new URL(bridge.url), {
+        requestInit: { headers: { Authorization: `Bearer ${bridge.token}` } },
+      }));
+    } catch (err) {
+      await close();
+      throw err;
+    }
+    const submit = async () => {
+      const ack = await client.callTool({
+        name: 'submit_handoff',
+        arguments: { status: 'done', summary: 'Task summary' },
+      });
+      assert.equal(ack.isError, undefined, JSON.stringify(ack.content));
+      const data = ack.structuredContent as { accepted: boolean; runId: string };
+      assert.equal(data.accepted, true);
+      const persisted = await store.getRun(data.runId);
+      assert.equal(persisted?.status, 'running');
+      assert.equal(persisted?.handoff?.source, 'mcp_tool');
+      return data.runId;
+    };
+    return { caller, command, completion, finish: exit.resolve, router, store, submit, [Symbol.asyncDispose]: close };
+  }
+
+  it('post-handoff acks Codex immediately and persists the new turn after the short grace', { timeout: 5_000 }, async (t) => {
+    await using run = await startHandoffRun(t, 'codex');
+    const { command, completion, finish, store, submit } = run;
+    command.onStdout?.('{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":2}}\n');
+    const runId = await submit();
+
+    t.mock.timers.tick(handoffTiming.postHandoffExitGraceMs + 1);
+    assert.equal((await store.getRun(runId))?.status, 'running');
+    assert.equal(command.signal?.aborted, false);
+
+    command.onStdout?.('{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":6}}');
+    assert.equal((await store.getRun(runId))?.telemetry?.usage, undefined);
+    command.onStdout?.('\n{"type":"item.completed","item":{"type":"agent_message","text":"final output"}}\n');
+    const live = await store.getRun(runId);
+    const usage = { inputTokens: 23, outputTokens: 8, totalTokens: 31 };
+    const steps = { value: 3, unit: 'step' };
+    assert.equal(live?.status, 'running');
+    assert.deepEqual(live?.telemetry?.usage, usage);
+    assert.deepEqual(live?.telemetry?.steps, steps);
+
+    finish();
+    const { result } = await completion;
+    assert.equal(result.status, 'completed');
+    assert.equal(result.exitCode, 0);
+    const saved = await store.getRun(runId);
+    assert.deepEqual(saved?.telemetry?.usage, usage);
+    assert.deepEqual(saved?.telemetry?.steps, steps);
+  });
+
+  it('post-handoff enforces the Codex hard cutoff despite stdout and stderr noise', { timeout: 5_000 }, async (t) => {
+    await using run = await startHandoffRun(t, 'codex');
+    const { command, completion, store, submit } = run;
+    const runId = await submit();
+    for (const elapsed of [10, 20, 30, 29]) {
+      t.mock.timers.tick(elapsed);
+      command.onStdout?.('ordinary stdout\n');
+      command.onStderr?.('ordinary stderr\n');
+    }
+    assert.equal((await store.getRun(runId))?.status, 'running');
+    assert.equal(command.signal?.aborted, false);
+
+    t.mock.timers.tick(1);
+    await store.getRun(runId);
+    assert.equal(command.signal?.aborted, true);
+    const { result } = await completion;
+    assert.equal(result.status, 'completed');
+    assert.equal(result.error, undefined);
+    assert.equal(result.telemetry?.usage, undefined);
+    assert.equal(result.telemetry?.steps, undefined);
+    assert.equal(result.telemetry?.requestedModel, 'requested-model');
+    assert.equal(result.telemetry?.requestedReasoningEffort, 'high');
+    assert.equal(result.telemetry?.reportedModel, undefined);
+    assert.equal(result.telemetry?.reportedReasoningEffort, undefined);
+  });
+
+  it('post-handoff switches Codex back to short grace after a new completed turn', { timeout: 5_000 }, async (t) => {
+    await using run = await startHandoffRun(t, 'codex');
+    const { command, completion, store, submit } = run;
+    const runId = await submit();
+    t.mock.timers.tick(handoffTiming.postHandoffExitGraceMs + 1);
+    command.onStdout?.('{"type":"turn.completed","usage":{}}\n');
+    const live = await store.getRun(runId);
+    assert.deepEqual(live?.telemetry?.steps, { value: 1, unit: 'step' });
+    assert.equal(live?.telemetry?.usage, undefined);
+
+    t.mock.timers.tick(handoffTiming.postHandoffExitGraceMs - 1);
+    assert.equal(command.signal?.aborted, false);
+    t.mock.timers.tick(1);
+    await store.getRun(runId);
+    assert.equal(command.signal?.aborted, true);
+    assert.equal((await completion).result.status, 'completed');
+  });
+
+  it('post-handoff keeps the expired Codex deadline while checking for active children', { timeout: 5_000 }, async (t) => {
+    for (const rollback of [false, true]) {
+      await t.test(rollback ? 'with a wall-clock rollback' : 'without a wall-clock rollback', async (subtest) => {
+        await using run = await startHandoffRun(subtest, 'codex');
+        const { command, completion, store, submit } = run;
+        const runId = await submit();
+        const children = Promise.withResolvers<Awaited<ReturnType<BotStore['listRuns']>>>();
+        const lookup = subtest.mock.method(store, 'listRuns', () => children.promise);
+
+        subtest.mock.timers.tick(handoffTiming.codexPostHandoffTelemetryGraceMs);
+        assert.equal(lookup.mock.callCount(), 1);
+        if (rollback) subtest.mock.timers.setTime(Date.now() - 50);
+        command.onStdout?.('{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":6}}\n');
+        assert.equal((await store.getRun(runId))?.telemetry?.usage?.totalTokens, 26);
+        children.resolve([]);
+
+        await store.getRun(runId);
+        assert.equal(command.signal?.aborted, true);
+        assert.equal((await completion).result.status, 'completed');
+      });
+    }
+  });
+
+  it('post-handoff gives a full short grace for a turn completed after active-child deferral', { timeout: 5_000 }, async (t) => {
+    await using run = await startHandoffRun(t, 'codex');
+    const { command, completion, store, submit } = run;
+    const runId = await submit();
+    const parent = (await store.getRun(runId))!;
+    const child = { ...parent, runId: 'running-child', parentRunId: runId };
+    let childActive = true;
+    const lookup = t.mock.method(store, 'listRuns', async () => childActive ? [child] : []);
+
+    t.mock.timers.tick(handoffTiming.codexPostHandoffTelemetryGraceMs);
+    await store.getRun(runId);
+    assert.equal(lookup.mock.callCount(), 1);
+    assert.equal(command.signal?.aborted, false);
+    t.mock.timers.tick(handoffTiming.postHandoffExitGraceMs - 1);
+    command.onStdout?.('{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":6}}\n');
+    assert.equal((await store.getRun(runId))?.telemetry?.usage?.totalTokens, 26);
+    childActive = false;
+
+    t.mock.timers.tick(handoffTiming.postHandoffExitGraceMs - 1);
+    await store.getRun(runId);
+    assert.equal(command.signal?.aborted, false);
+    t.mock.timers.tick(1);
+    await store.getRun(runId);
+    assert.equal(command.signal?.aborted, true);
+    assert.equal((await completion).result.status, 'completed');
+  });
+
+  it('post-handoff explicit caller and reload cancellation does not wait for Codex', { timeout: 5_000 }, async (t) => {
+    for (const reason of ['caller', 'reload'] as const) {
+      await t.test(reason, async (subtest) => {
+        await using run = await startHandoffRun(subtest, 'codex');
+        const { caller, command, completion, router, store, submit } = run;
+        const runId = await submit();
+        subtest.mock.timers.tick(handoffTiming.postHandoffExitGraceMs + 1);
+        assert.equal((await store.getRun(runId))?.status, 'running');
+        assert.equal(command.signal?.aborted, false);
+        if (reason === 'caller') caller.abort();
+        else assert.deepEqual((await router.cancelActiveRunsForReload()).cancelledRunIds, [runId]);
+        assert.equal(command.signal?.aborted, true);
+        assert.equal((await completion).result.status, 'cancelled');
+        assert.equal((await store.getRun(runId))?.status, 'cancelled');
+      });
+    }
+  });
+
+  it('post-handoff leaves Pi on the original short grace', { timeout: 5_000 }, async (t) => {
+    await using run = await startHandoffRun(t, 'pi');
+    const { command, completion, store, submit } = run;
+    const runId = await submit();
+    t.mock.timers.tick(handoffTiming.postHandoffExitGraceMs - 1);
+    assert.equal(command.signal?.aborted, false);
+    t.mock.timers.tick(1);
+    await store.getRun(runId);
+    assert.equal(command.signal?.aborted, true);
+    assert.equal((await completion).result.status, 'completed');
+  });
+
+  it('defaults timeoutMs=0 with 3600s bridge timeout, extends parent timeout while child runs, locks MCP handoff on teardown timeout, preserves timeout message over startup stderr + lastProgress, and cleans up unawaited peer_dispatch children', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const seenBridgeSpecs = new Map<string, AdapterMcpBridgeSpec | undefined>();
+    let releaseOrphanChild: (() => void) | undefined;
+    let orphanAborted = false;
+
+    const registry = new AdapterRegistry();
+    registry.register({
+      agent: 'codex',
+      mcpBridgeModes: ['full', 'plan'],
+      async checkHealth() {
+        return createMockAdapter('codex').checkHealth();
+      },
+      buildInvocation(bot, req) {
+        seenBridgeSpecs.set(bot.id, req.mcpBridge);
+        return {
+          cmd: 'codex',
+          args: [req.task],
+          cwd: req.cwd,
+          enforcementNote: `codex:${bot.permissionMode}`,
+        };
+      },
+      async execute(bot, req, runner = defaultCommandRunner) {
+        seenBridgeSpecs.set(bot.id, req.mcpBridge);
+        if (req.task === 'handoff-then-slow-exit') {
+          const bridge = req.mcpBridge!;
+          const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+          const { StreamableHTTPClientTransport } = await import(
+            '@modelcontextprotocol/sdk/client/streamableHttp.js'
+          );
+          const client = new Client({ name: 'worker', version: '1.0.0' });
+          await client.connect(
+            new StreamableHTTPClientTransport(new URL(bridge.url), {
+              requestInit: { headers: { Authorization: `Bearer ${bridge.token}` } },
+            }),
+          );
+          await client.callTool({
+            name: 'submit_handoff',
+            arguments: {
+              status: 'done',
+              summary: 'Standards PASS, Spec PASS.',
+              evidence: ['git apply --check -> 0'],
+            },
+          });
+          await client.close();
+
+          // Simulate slow CLI teardown hitting wall-clock timeout with early startup stderr noise.
+          await new Promise<void>((resolve) => {
+            if (req.signal?.aborted) {
+              resolve();
+              return;
+            }
+            req.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return {
+            status: 'cancelled',
+            output: 'All checks passed.',
+            stderr: 'ERROR codex_models_manager: failed to refresh available models: request timed out\n',
+            exitCode: null,
+            commandPreview: 'codex exec',
+            enforcementNote: 'codex:full',
+          };
+        }
+
+        if (req.task === 'handoff-blocked-slow-exit') {
+          const bridge = req.mcpBridge!;
+          const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+          const { StreamableHTTPClientTransport } = await import(
+            '@modelcontextprotocol/sdk/client/streamableHttp.js'
+          );
+          const client = new Client({ name: 'worker-blocked', version: '1.0.0' });
+          await client.connect(
+            new StreamableHTTPClientTransport(new URL(bridge.url), {
+              requestInit: { headers: { Authorization: `Bearer ${bridge.token}` } },
+            }),
+          );
+          await client.callTool({
+            name: 'submit_handoff',
+            arguments: {
+              status: 'blocked',
+              summary: 'Login required in profile 21.',
+              unblock: 'Sign in and retry.',
+            },
+          });
+          await client.close();
+          await new Promise<void>((resolve) => {
+            if (req.signal?.aborted) return resolve();
+            req.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return {
+            status: 'cancelled',
+            output: 'Blocked on login.',
+            stderr: 'ERROR codex_models_manager: startup refresh timed out\n',
+            exitCode: null,
+            commandPreview: 'codex exec',
+            enforcementNote: 'codex:full',
+          };
+        }
+
+        if (req.task === 'stderr-and-progress-timeout') {
+          const res = await runner({
+            cmd: process.execPath,
+            args: [
+              '-e',
+              'process.stderr.write("ERROR codex_models_manager: startup refresh timed out\\n"); process.stdout.write(JSON.stringify({ type: "tool_call", name: "read_patch" }) + "\\n"); setTimeout(() => {}, 10000);',
+            ],
+            cwd: req.cwd,
+            signal: req.signal,
+          });
+          return {
+            status: res.timedOut ? 'timeout' : req.signal?.aborted ? 'cancelled' : 'completed',
+            output: '',
+            stderr: res.stderr,
+            exitCode: res.exitCode,
+            commandPreview: 'codex exec',
+            enforcementNote: 'codex:full',
+          };
+        }
+
+        if (req.task === 'async-parent-flow') {
+          const bridge = req.mcpBridge!;
+          const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+          const { StreamableHTTPClientTransport } = await import(
+            '@modelcontextprotocol/sdk/client/streamableHttp.js'
+          );
+          const client = new Client({ name: 'parent-bot', version: '1.0.0' });
+          await client.connect(
+            new StreamableHTTPClientTransport(new URL(bridge.url), {
+              requestInit: { headers: { Authorization: `Bearer ${bridge.token}` } },
+            }),
+          );
+          try {
+            // Phase 1: run a child whose subprocess PID exits immediately while adapter post-processing settles 120ms later,
+            // verifying peer_wait does not prematurely treat alive=false + status='running' as settled.
+            const dPidExit = await client.callTool({
+              name: 'peer_dispatch',
+              arguments: { botId: 'peer-worker', task: 'child-pid-exits-before-settle' },
+            });
+            const pidChildId = (dPidExit.structuredContent as { runId: string }).runId;
+            await delay(60);
+            const waitPidChild = await client.callTool({
+              name: 'peer_wait',
+              arguments: { runIds: [pidChildId], mode: 'all' },
+            });
+            const waitPidData = waitPidChild.structuredContent as {
+              settled: boolean;
+              summary: { running: number; completed: number };
+              results: Array<{ status: string; handoff?: { summary: string } }>;
+            };
+            assert.equal(waitPidData.settled, true);
+            assert.equal(waitPidData.summary.running, 0);
+            assert.equal(waitPidData.summary.completed, 1);
+            assert.equal(waitPidData.results[0]?.status, 'completed');
+            assert.equal(waitPidData.results[0]?.handoff?.summary, 'post-pid-settled');
+
+            // Phase 2: with Phase 1 already completed on the same parent, omit runIds in peer_wait({ mode: "any" })
+            // after dispatching a new slow child + submitting a partial checkpoint — must wait for the new running child!
+            const dFast = await client.callTool({
+              name: 'peer_dispatch',
+              arguments: { botId: 'peer-worker', task: 'child-sleep-1200' },
+            });
+            const childId = (dFast.structuredContent as { runId: string }).runId;
+            await client.callTool({
+              name: 'submit_handoff',
+              arguments: { status: 'partial', summary: 'Waiting for Phase 2 peer' },
+            });
+            const waitAny = await client.callTool({
+              name: 'peer_wait',
+              arguments: { mode: 'any' },
+            });
+            const waitData = waitAny.structuredContent as {
+              settled: boolean;
+              summary: { running: number; completed: number };
+              results: Array<{ runId: string; status: string; handoff?: { summary: string } }>;
+            };
+            const targetItem = waitData.results.find((r) => r.runId === childId);
+            await client.callTool({
+              name: 'submit_handoff',
+              arguments: {
+                status: 'done',
+                summary: `Parent collected: ${waitData.settled}:${targetItem?.handoff?.summary}`,
+              },
+            });
+            return {
+              status: 'completed',
+              output: 'parent-finished',
+              stderr: '',
+              exitCode: 0,
+              commandPreview: 'codex exec',
+              enforcementNote: 'codex:full',
+            };
+          } finally {
+            await client.close();
+          }
+        }
+
+        if (req.task === 'child-pid-exits-before-settle') {
+          await runner({
+            cmd: process.execPath,
+            args: ['-e', 'process.exit(0)'],
+            cwd: req.cwd,
+            signal: req.signal,
+          });
+          await delay(140);
+          return {
+            status: 'completed',
+            output: ['Status: done', 'Result: post-pid-settled', 'Evidence: exit-0'].join('\n'),
+            stderr: '',
+            exitCode: 0,
+            commandPreview: 'codex exec',
+            enforcementNote: 'codex:plan',
+          };
+        }
+
+        if (req.task === 'child-sleep-1200') {
+          await delay(1_200);
+          return {
+            status: 'completed',
+            output: ['Status: done', 'Result: child-3line-ok', 'Evidence: check-1'].join('\n'),
+            stderr: '',
+            exitCode: 0,
+            commandPreview: 'codex exec',
+            enforcementNote: 'codex:plan',
+          };
+        }
+
+        if (req.task === 'parent-exits-leaving-orphan') {
+          const bridge = req.mcpBridge!;
+          const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+          const { StreamableHTTPClientTransport } = await import(
+            '@modelcontextprotocol/sdk/client/streamableHttp.js'
+          );
+          const client = new Client({ name: 'negligent-parent', version: '1.0.0' });
+          await client.connect(
+            new StreamableHTTPClientTransport(new URL(bridge.url), {
+              requestInit: { headers: { Authorization: `Bearer ${bridge.token}` } },
+            }),
+          );
+          await client.callTool({
+            name: 'peer_dispatch',
+            arguments: { botId: 'peer-worker', task: 'orphan-child-hang' },
+          });
+          await client.close();
+          return {
+            status: 'completed',
+            output: 'parent exited without peer_wait',
+            stderr: '',
+            exitCode: 0,
+            commandPreview: 'codex exec',
+            enforcementNote: 'codex:full',
+          };
+        }
+
+        if (req.task === 'orphan-child-hang') {
+          await new Promise<void>((resolve) => {
+            releaseOrphanChild = resolve;
+            req.signal?.addEventListener(
+              'abort',
+              () => {
+                orphanAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return {
+            status: req.signal?.aborted ? 'cancelled' : 'completed',
+            output: '',
+            stderr: '',
+            exitCode: null,
+            commandPreview: 'codex exec',
+            enforcementNote: 'codex:plan',
+          };
+        }
+
+        return {
+          status: 'completed',
+          output: `ok:${bot.id}`,
+          stderr: '',
+          exitCode: 0,
+          commandPreview: 'codex exec',
+          enforcementNote: `codex:${bot.permissionMode}`,
+        };
+      },
+    });
+
+    const leadBot = await store.createBot({
+      id: 'lead-dev',
+      name: 'Lead Dev',
+      agent: 'codex',
+      routingPrompt: 'Lead dev',
+      permissionMode: 'full',
+    });
+    const peerWorker = await store.createBot({
+      id: 'peer-worker',
+      name: 'Peer Worker',
+      agent: 'codex',
+      routingPrompt: 'Peer worker',
+      permissionMode: 'plan',
+    });
+
+    const router = new BotRouter({ store, registry });
+    try {
+      // 1. Omitted timeoutMs defaults to unlimited (0) and sets bridge timeoutSec to 3600s
+      const defaultRun = await router.dispatchBot({
+        botId: leadBot.id,
+        task: 'quick',
+        cwd: tmpDir,
+      });
+      assert.equal(defaultRun.result.status, 'completed');
+      assert.equal(seenBridgeSpecs.get(leadBot.id)?.timeoutSec, 3_600);
+
+      // 2. MCP submit_handoff(status="done") locks status='completed' even if wall-clock timeout fires during CLI exit
+      const lockedRun = await router.dispatchBot({
+        botId: leadBot.id,
+        task: 'handoff-then-slow-exit',
+        cwd: tmpDir,
+        timeoutMs: 1_000,
+      });
+      assert.equal(lockedRun.isError, false);
+      assert.equal(lockedRun.result.status, 'completed');
+      assert.equal(lockedRun.result.error, undefined);
+      assert.equal(lockedRun.result.handoff?.status, 'done');
+      assert.equal(lockedRun.result.handoff?.source, 'mcp_tool');
+      assert.ok(!lockedRun.result.output.includes('[timeout]'));
+
+      // 2b. MCP submit_handoff(status="blocked") before teardown timeout also preserves clean blocked handoff without startup stderr pollution
+      const blockedRun = await router.dispatchBot({
+        botId: leadBot.id,
+        task: 'handoff-blocked-slow-exit',
+        cwd: tmpDir,
+        timeoutMs: 1_000,
+      });
+      assert.equal(blockedRun.isError, false);
+      assert.equal(blockedRun.result.status, 'completed');
+      assert.equal(blockedRun.result.error, undefined);
+      assert.equal(blockedRun.result.handoff?.status, 'blocked');
+      assert.ok(!blockedRun.result.output.includes('codex_models_manager'));
+
+      // 3. Real timeout preserves "Execution timed out after ...ms" despite startup stderr, and keeps [Last progress]
+      const realTimeout = await router.dispatchBot({
+        botId: leadBot.id,
+        task: 'stderr-and-progress-timeout',
+        cwd: tmpDir,
+        timeoutMs: 1_000,
+      });
+      assert.equal(realTimeout.isError, true);
+      assert.equal(realTimeout.result.status, 'timeout');
+      assert.match(realTimeout.result.error ?? '', /^Execution timed out after 1000ms:/);
+      assert.match(realTimeout.result.error ?? '', /codex_models_manager/);
+      assert.match(realTimeout.result.output, /\[Last progress\] tool:read_patch/);
+      assert.match(realTimeout.result.output, /\[timeout\] Execution timed out after 1000ms/);
+
+      // 4. Parent explicit timeoutMs=1000 does NOT kill parent while child sleeps 1200ms via peer_dispatch + peer_wait,
+      //    and child's 3-line text reply is parsed as structured_text handoff
+      const parentFlow = await router.dispatchBot({
+        botId: leadBot.id,
+        task: 'async-parent-flow',
+        cwd: tmpDir,
+        timeoutMs: 1_000,
+      });
+      assert.equal(parentFlow.isError, false);
+      assert.equal(parentFlow.result.status, 'completed');
+      assert.equal(parentFlow.result.handoff?.summary, 'Parent collected: true:child-3line-ok');
+
+      // 5. Parent exiting without awaiting peer_dispatch child automatically cancels the orphan child
+      const orphanParent = await router.dispatchBot({
+        botId: leadBot.id,
+        task: 'parent-exits-leaving-orphan',
+        cwd: tmpDir,
+      });
+      assert.equal(orphanParent.result.status, 'completed');
+      assert.equal(orphanAborted, true);
+      const orphanChildren = await router.getChildRuns(orphanParent.result.runId);
+      assert.equal(orphanChildren.length, 1);
+      assert.equal(orphanChildren[0]?.botId, peerWorker.id);
+      assert.equal(orphanChildren[0]?.status, 'cancelled');
+    } finally {
+      releaseOrphanChild?.();
+      router.shutdown();
+    }
+  });
+
+  it('persists discovered agent options across router instances and preserves cache on failed refresh', async () => {
+    const store1 = new BotStore({ dataDir: tmpDir });
+    const registry1 = new AdapterRegistry();
+    let piCalls = 0;
+    let codexCalls = 0;
+    let piOutcome: { kind: 'ok'; id: string } | { kind: 'error'; msg: string } | { kind: 'empty' } | { kind: 'throw'; msg: string } = {
+      kind: 'ok',
+      id: 'pi-model-v1',
+    };
+
+    const makeOptionsAdapter = (agent: AgentType, onDiscover: () => Promise<AgentOptionsCatalog>): AgentAdapter => ({
+      ...createMockAdapter(agent),
+      discoverOptions: onDiscover,
+    });
+
+    registry1.register(
+      makeOptionsAdapter('pi', async () => {
+        piCalls += 1;
+        if (piOutcome.kind === 'throw') throw new Error(piOutcome.msg);
+        if (piOutcome.kind === 'error') {
+          return {
+            agent: 'pi',
+            source: 'pi --list-models',
+            models: [],
+            supportsReasoningEffort: true,
+            supportsSpeedMode: false,
+            error: piOutcome.msg,
+          };
+        }
+        if (piOutcome.kind === 'empty') {
+          return {
+            agent: 'pi',
+            source: 'pi --list-models',
+            models: [],
+            supportsReasoningEffort: true,
+            supportsSpeedMode: false,
+          };
+        }
+        return {
+          agent: 'pi',
+          source: 'pi --list-models',
+          models: [{ id: piOutcome.id, label: piOutcome.id }],
+          supportsReasoningEffort: true,
+          supportsSpeedMode: false,
+        };
+      }),
+    );
+    registry1.register(
+      makeOptionsAdapter('codex', async () => {
+        codexCalls += 1;
+        return {
+          agent: 'codex',
+          source: '~/.codex/models_cache.json',
+          models: [{ id: 'codex-model-v1', label: 'codex-model-v1' }],
+          supportsReasoningEffort: true,
+          supportsSpeedMode: true,
+        };
+      }),
+    );
+
+    const router1 = new BotRouter({ store: store1, registry: registry1 });
+    try {
+      // 1. First fetch for pi probes once and persists to disk
+      const [piFirst] = await router1.getAgentOptions('pi', false);
+      assert.equal(piCalls, 1);
+      assert.deepEqual(piFirst.models.map((m) => m.id), ['pi-model-v1']);
+
+      // 2. Second fetch on same router reuses cache
+      const [piSecond] = await router1.getAgentOptions('pi', false);
+      assert.equal(piCalls, 1);
+      assert.deepEqual(piSecond.models.map((m) => m.id), ['pi-model-v1']);
+
+      // 3. Switching to codex probes codex once without overwriting pi
+      const [codexFirst] = await router1.getAgentOptions('codex', false);
+      assert.equal(codexCalls, 1);
+      assert.deepEqual(codexFirst.models.map((m) => m.id), ['codex-model-v1']);
+    } finally {
+      router1.shutdown();
+    }
+
+    // 4. Fresh router + store instance (simulates restart / >60s idle / reopen) still skips probing,
+    //    and a direct refresh=true failure on cold memory still recovers previous catalog from disk
+    const store2 = new BotStore({ dataDir: tmpDir });
+    const router2 = new BotRouter({ store: store2, registry: registry1 });
+    try {
+      piOutcome = { kind: 'throw', msg: '' };
+      const [piColdRefreshFail] = await router2.getAgentOptions('pi', true);
+      assert.equal(piCalls, 2);
+      assert.equal(piColdRefreshFail.error, 'Error');
+      assert.deepEqual(piColdRefreshFail.models.map((m) => m.id), ['pi-model-v1']);
+
+      const [piFromDisk] = await router2.getAgentOptions('pi', false);
+      const [codexFromDisk] = await router2.getAgentOptions('codex', false);
+      assert.equal(piCalls, 2);
+      assert.equal(codexCalls, 1);
+      assert.deepEqual(piFromDisk.models.map((m) => m.id), ['pi-model-v1']);
+      assert.deepEqual(codexFromDisk.models.map((m) => m.id), ['codex-model-v1']);
+
+      // 5. Failed refresh (adapter error, empty list, or throw) preserves cached catalog in memory & disk
+      piOutcome = { kind: 'error', msg: 'cli auth expired' };
+      const [piErrRefresh] = await router2.getAgentOptions('pi', true);
+      assert.equal(piCalls, 3);
+      assert.equal(piErrRefresh.error, 'cli auth expired');
+      assert.deepEqual(piErrRefresh.models.map((m) => m.id), ['pi-model-v1']);
+
+      piOutcome = { kind: 'empty' };
+      const [piEmptyRefresh] = await router2.getAgentOptions('pi', true);
+      assert.equal(piCalls, 4);
+      assert.equal(piEmptyRefresh.error, 'Refresh returned no models');
+      assert.deepEqual(piEmptyRefresh.models.map((m) => m.id), ['pi-model-v1']);
+
+      piOutcome = { kind: 'throw', msg: 'spawn ENOENT' };
+      const [piThrowRefresh] = await router2.getAgentOptions('pi', true);
+      assert.equal(piCalls, 5);
+      assert.equal(piThrowRefresh.error, 'spawn ENOENT');
+      assert.deepEqual(piThrowRefresh.models.map((m) => m.id), ['pi-model-v1']);
+
+      const [piStillCached] = await router2.getAgentOptions('pi', false);
+      assert.equal(piCalls, 5);
+      assert.equal(piStillCached.error, undefined);
+      assert.deepEqual(piStillCached.models.map((m) => m.id), ['pi-model-v1']);
+
+      // 6. Successful refresh overwrites memory and disk cache
+      piOutcome = { kind: 'ok', id: 'pi-model-v2' };
+      const [piUpdated] = await router2.getAgentOptions('pi', true);
+      assert.equal(piCalls, 6);
+      assert.equal(piUpdated.error, undefined);
+      assert.deepEqual(piUpdated.models.map((m) => m.id), ['pi-model-v2']);
+      assert.deepEqual((await store2.getAgentOptionsCatalog('pi'))?.models.map((m) => m.id), ['pi-model-v2']);
+    } finally {
+      router2.shutdown();
+    }
+  });
+
+  it('deduplicates concurrent initial option probes and ignores stale responses during concurrent refresh', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    let opencodeCalls = 0;
+    const firstProbeStarted = Promise.withResolvers<void>();
+    const secondProbeStarted = Promise.withResolvers<void>();
+    const firstProbeGate = Promise.withResolvers<void>();
+    const secondProbeGate = Promise.withResolvers<void>();
+
+    registry.register({
+      ...createMockAdapter('opencode'),
+      async discoverOptions() {
+        opencodeCalls += 1;
+        if (opencodeCalls === 1) {
+          firstProbeStarted.resolve();
+          await firstProbeGate.promise;
+          return {
+            agent: 'opencode',
+            source: 'opencode models',
+            models: [{ id: 'stale-v1', label: 'stale-v1' }],
+            supportsReasoningEffort: false,
+            supportsSpeedMode: false,
+          };
+        }
+        secondProbeStarted.resolve();
+        await secondProbeGate.promise;
+        return {
+          agent: 'opencode',
+          source: 'opencode models',
+          models: [{ id: 'fresh-v2', label: 'fresh-v2' }],
+          supportsReasoningEffort: false,
+          supportsSpeedMode: false,
+        };
+      },
+    });
+
+    const router = new BotRouter({ store, registry });
+    try {
+      // Concurrent refresh=false calls share one in-flight probe
+      const p1 = router.getAgentOptions('opencode', false);
+      const p2 = router.getAgentOptions('opencode', false);
+      // Concurrent refresh=true supersedes the earlier in-flight probe via optionsFetchSeq
+      const pRefresh = router.getAgentOptions('opencode', true);
+      await Promise.all([firstProbeStarted.promise, secondProbeStarted.promise]);
+      assert.equal(opencodeCalls, 2);
+
+      // Finish refresh=true first, then let stale probe settle
+      secondProbeGate.resolve();
+      const [refreshed] = await pRefresh;
+      assert.deepEqual(refreshed.models.map((m) => m.id), ['fresh-v2']);
+
+      firstProbeGate.resolve();
+      await Promise.all([p1, p2]);
+
+      const [finalCached] = await router.getAgentOptions('opencode', false);
+      assert.equal(opencodeCalls, 2);
+      assert.deepEqual(finalCached.models.map((m) => m.id), ['fresh-v2']);
+      assert.deepEqual((await store.getAgentOptionsCatalog('opencode'))?.models.map((m) => m.id), ['fresh-v2']);
+    } finally {
+      router.shutdown();
+    }
+  });
+
+  it('marks run as failed when child calls submit_handoff(failed) and exits with code 0', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const bot = await store.createBot({
+      id: 'bridge-worker',
+      name: 'Bridge Worker',
+      agent: 'codex',
+      permissionMode: 'full',
+      routingPrompt: 'Worker',
+      enabled: true,
+      timeoutMs: 10_000,
+    });
+
+    const registry = new AdapterRegistry();
+    registry.register({
+      ...createMockAdapter('codex'),
+      mcpBridgeModes: ['full'],
+      async execute(_bot, req) {
+        assert.ok(req.mcpBridge);
+        const client = new Client({ name: 'test-child', version: '1.0.0' });
+        const transport = new StreamableHTTPClientTransport(new URL(req.mcpBridge.url), {
+          requestInit: {
+            headers: {
+              Authorization: `Bearer ${req.mcpBridge.token}`,
+            },
+          },
+        });
+        await client.connect(transport);
+        try {
+          const res = await client.callTool({
+            name: 'submit_handoff',
+            arguments: {
+              status: 'failed',
+              summary: 'Verification failed',
+              unblock: 'Fix failing assertion in auth.ts',
+            },
+          });
+          assert.notEqual(res.isError, true);
+        } finally {
+          await client.close();
+        }
+        return {
+          status: 'completed',
+          output: 'Process exited normally after reporting failure.',
+          stderr: '',
+          exitCode: 0,
+          commandPreview: 'codex exec',
+          enforcementNote: 'codex:full',
+        };
+      },
+    });
+
+    const router = new BotRouter({ store, registry });
+    try {
+      const { result } = await router.dispatchBot({ botId: bot.id, task: 'Run check', cwd: tmpDir, waitMs: 5_000 });
+      assert.equal(result.status, 'failed');
+      const stored = await store.getRun(result.runId);
+      assert.equal(stored?.status, 'failed');
+      assert.equal(stored?.error, 'Fix failing assertion in auth.ts');
+    } finally {
+      router.shutdown();
+    }
+  });
+
+  it('does not double-wait or disk-poll in waitForRun for an active in-process run', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const bot = await store.createBot({
+      id: 'slow-worker',
+      name: 'Slow Worker',
+      agent: 'pi',
+      permissionMode: 'plan',
+      routingPrompt: 'Slow',
+      enabled: true,
+      timeoutMs: 30_000,
+    });
+
+    const releaseGate = Promise.withResolvers<void>();
+    const registry = new AdapterRegistry();
+    registry.register({
+      ...createMockAdapter('pi'),
+      async execute() {
+        await releaseGate.promise;
+        return { status: 'completed', output: 'done', stderr: '', exitCode: 0, commandPreview: 'pi -p', enforcementNote: 'pi:plan' };
+      },
+    });
+
+    const origGetRun = store.getRun.bind(store);
+    let getRunCalls = 0;
+    store.getRun = (async (id: string) => {
+      getRunCalls += 1;
+      return origGetRun(id);
+    }) as typeof store.getRun;
+
+    const router = new BotRouter({ store, registry });
+    try {
+      const { result: started } = await router.dispatchBot({ botId: bot.id, task: 'Wait', cwd: tmpDir, waitMs: 0 });
+      assert.equal(started.status, 'running');
+      getRunCalls = 0;
+
+      const t0 = Date.now();
+      const waited = await router.waitForRun(started.runId, 120);
+      const elapsed = Date.now() - t0;
+
+      assert.equal(waited?.status, 'running');
+      assert.equal(getRunCalls, 1);
+      assert.ok(elapsed >= 100 && elapsed < 220, `expected single ~120ms wait, got ${elapsed}ms`);
+
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 30).unref();
+      const tAbort = Date.now();
+      const abortedWait = await router.waitForRun(started.runId, 2_000, ac.signal);
+      const abortElapsed = Date.now() - tAbort;
+      assert.equal(abortedWait?.status, 'running');
+      assert.ok(abortElapsed < 250, `expected early abort return, got ${abortElapsed}ms`);
+    } finally {
+      releaseGate.resolve();
+      await delay(20);
+      router.shutdown();
+    }
+  });
+
+  it('strips inherited ZEROGROK_* peer/bridge env vars for non-peerCliEnabled child runs while keeping bridge env', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const planBot = await store.createBot({
+      id: 'isolated-plan',
+      name: 'Isolated Plan',
+      agent: 'pi',
+      permissionMode: 'plan',
+      routingPrompt: 'Read only',
+      enabled: true,
+      timeoutMs: 10_000,
+    });
+    const bridgeBot = await store.createBot({
+      id: 'bridged-codex',
+      name: 'Bridged Codex',
+      agent: 'codex',
+      permissionMode: 'full',
+      routingPrompt: 'Full worker',
+      enabled: true,
+      timeoutMs: 10_000,
+    });
+
+    const prevEnv: Record<string, string | undefined> = {
+      ZEROGROK_CALLER_BOT_ID: process.env.ZEROGROK_CALLER_BOT_ID,
+      ZEROGROK_CALL_DEPTH: process.env.ZEROGROK_CALL_DEPTH,
+      ZEROGROK_CALL_CHAIN: process.env.ZEROGROK_CALL_CHAIN,
+      ZEROGROK_BRIDGE_TOKEN: process.env.ZEROGROK_BRIDGE_TOKEN,
+    };
+    process.env.ZEROGROK_CALLER_BOT_ID = 'parent-admin';
+    process.env.ZEROGROK_CALL_DEPTH = '1';
+    process.env.ZEROGROK_CALL_CHAIN = 'parent-admin';
+    process.env.ZEROGROK_BRIDGE_TOKEN = 'parent-secret-token';
+
+    let seenPlanEnv: Record<string, string | undefined> | undefined;
+    let seenBridgeSpec: CommandSpec | undefined;
+    const registry = new AdapterRegistry();
+    registry.register({
+      ...createMockAdapter('pi'),
+      async execute(_bot, req, runner) {
+        assert.ok(runner);
+        const res = await runner({
+          cmd: process.execPath,
+          args: ['-e', 'process.stdout.write(JSON.stringify({ caller: process.env.ZEROGROK_CALLER_BOT_ID ?? null, token: process.env.ZEROGROK_BRIDGE_TOKEN ?? null, child: process.env.ZEROGROK_CHILD_RUN ?? null }))'],
+          cwd: req.cwd,
+        });
+        seenPlanEnv = JSON.parse(res.stdout);
+        return { status: 'completed', output: 'ok', stderr: '', exitCode: 0, commandPreview: 'pi -p', enforcementNote: 'pi:plan' };
+      },
+    });
+    registry.register({
+      ...createMockAdapter('codex'),
+      mcpBridgeModes: ['full'],
+      async execute(_bot, req, runner) {
+        assert.ok(req.mcpBridge);
+        assert.ok(runner);
+        await runner({
+          cmd: process.execPath,
+          args: ['-e', 'process.stdout.write(JSON.stringify({ caller: process.env.ZEROGROK_CALLER_BOT_ID ?? null, token: process.env.ZEROGROK_BRIDGE_TOKEN ?? null }))'],
+          cwd: req.cwd,
+          env: { [req.mcpBridge.tokenEnvVar]: req.mcpBridge.token },
+        });
+        return { status: 'completed', output: 'ok', stderr: '', exitCode: 0, commandPreview: 'codex exec', enforcementNote: 'codex:full' };
+      },
+    });
+
+    const spyRunner = async (spec: CommandSpec) => {
+      if (spec.env?.ZEROGROK_BRIDGE_TOKEN) {
+        seenBridgeSpec = spec;
+      }
+      return defaultCommandRunner(spec);
+    };
+
+    const router = new BotRouter({ store, registry, runner: spyRunner });
+    try {
+      const { result: resPlan } = await router.dispatchBot({
+        botId: planBot.id,
+        task: 'Check env isolation',
+        cwd: tmpDir,
+        allowPeerCalls: false,
+        waitMs: 5_000,
+      });
+      assert.equal(resPlan.status, 'completed');
+      assert.deepEqual(seenPlanEnv, { caller: null, token: null, child: '1' });
+
+      const { result: resBridge } = await router.dispatchBot({
+        botId: bridgeBot.id,
+        task: 'Check bridge env',
+        cwd: tmpDir,
+        waitMs: 5_000,
+      });
+      assert.equal(resBridge.status, 'completed');
+      assert.ok(seenBridgeSpec);
+      assert.ok(seenBridgeSpec.unsetEnv?.includes('ZEROGROK_CALLER_BOT_ID'));
+      assert.equal(seenBridgeSpec.unsetEnv?.includes('ZEROGROK_BRIDGE_TOKEN'), false);
+    } finally {
+      router.shutdown();
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it('cancels a single run, an entire rootRunId tree, zombie disk runs, and idempotently reports alreadyTerminal', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const parentBot = await store.createBot({
+      id: 'cancel-parent',
+      name: 'Cancel Parent',
+      agent: 'pi',
+      permissionMode: 'plan',
+      routingPrompt: 'Parent',
+      timeoutMs: 30_000,
+    });
+    const childBot = await store.createBot({
+      id: 'cancel-child',
+      name: 'Cancel Child',
+      agent: 'codex',
+      permissionMode: 'plan',
+      routingPrompt: 'Child',
+      timeoutMs: 30_000,
+    });
+
+    const parentGate = Promise.withResolvers<void>();
+    const childGate = Promise.withResolvers<void>();
+    let parentAborted = false;
+    let childAborted = false;
+
+    const registry = new AdapterRegistry();
+    registry.register({
+      ...createMockAdapter('pi'),
+      async execute(_bot, req) {
+        req.signal?.addEventListener('abort', () => {
+          parentAborted = true;
+          parentGate.resolve();
+        }, { once: true });
+        await parentGate.promise;
+        return {
+          status: parentAborted ? 'cancelled' : 'completed',
+          output: parentAborted ? 'cancelled' : 'ok',
+          stderr: '',
+          exitCode: null,
+          commandPreview: 'pi -p',
+          enforcementNote: 'pi:plan',
+        };
+      },
+    });
+    registry.register({
+      ...createMockAdapter('codex'),
+      async execute(_bot, req) {
+        req.signal?.addEventListener('abort', () => {
+          childAborted = true;
+          childGate.resolve();
+        }, { once: true });
+        await childGate.promise;
+        return {
+          status: childAborted ? 'cancelled' : 'completed',
+          output: childAborted ? 'cancelled' : 'ok',
+          stderr: '',
+          exitCode: null,
+          commandPreview: 'codex exec',
+          enforcementNote: 'codex:plan',
+        };
+      },
+    });
+
+    const router = new BotRouter({ store, registry });
+    try {
+      const { result: pRun } = await router.dispatchBot({ botId: parentBot.id, task: 'Parent task', cwd: tmpDir, waitMs: 0 });
+      const { result: cRun } = await router.dispatchBot({
+        botId: childBot.id,
+        task: 'Child task',
+        cwd: tmpDir,
+        waitMs: 0,
+        parentRunId: pRun.runId,
+        rootRunId: pRun.runId,
+      });
+
+      // Single-node cancel only stops the child, leaving parent running
+      const singleCancel = await router.cancelRun({ runId: cRun.runId, cascade: false });
+      assert.equal(singleCancel.cancelled, true);
+      assert.equal(singleCancel.cascade, false);
+      assert.deepEqual(singleCancel.cancelledRunIds, [cRun.runId]);
+      assert.equal(childAborted, true);
+      assert.equal(parentAborted, false);
+      assert.equal((await store.getRun(cRun.runId))?.status, 'cancelled');
+      assert.equal((await store.getRun(pRun.runId))?.status, 'running');
+
+      // Idempotent cancel on already-terminal run
+      const repeatCancel = await router.cancelRun({ runId: cRun.runId, cascade: false });
+      assert.equal(repeatCancel.cancelled, false);
+      assert.equal(repeatCancel.alreadyTerminal, true);
+      assert.deepEqual(repeatCancel.cancelledRunIds, []);
+
+      // Cascade cancel on parent stops the remaining tree
+      const treeCancel = await router.cancelRun({ runId: pRun.runId, cascade: true });
+      assert.equal(treeCancel.cancelled, true);
+      assert.equal(treeCancel.cascade, true);
+      assert.deepEqual(treeCancel.cancelledRunIds, [pRun.runId]);
+      assert.equal(parentAborted, true);
+      assert.equal((await store.getRun(pRun.runId))?.status, 'cancelled');
+
+      // Stale cross-process disk running record with dead pid is marked cancelled
+      await store.appendRun({
+        runId: 'zombie-disk-run',
+        botId: parentBot.id,
+        botName: parentBot.name,
+        agent: parentBot.agent,
+        permissionMode: parentBot.permissionMode,
+        cwd: tmpDir,
+        task: 'Zombie',
+        status: 'running',
+        exitCode: null,
+        output: '',
+        commandPreview: 'pi -p',
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+        pid: 999_999_99,
+      });
+      const zombieCancel = await router.cancelRun({ runId: 'zombie-disk-run' });
+      assert.equal(zombieCancel.cancelled, true);
+      assert.deepEqual(zombieCancel.cancelledRunIds, ['zombie-disk-run']);
+      assert.equal((await store.getRun('zombie-disk-run'))?.status, 'cancelled');
+
+      await assert.rejects(router.cancelRun({ runId: 'missing-run' }), /not found/i);
+    } finally {
+      parentGate.resolve();
+      childGate.resolve();
+      router.shutdown();
+    }
+  });
+
+  it('retries a failed run preserving task/cwd, supporting botIdOverride, and rejecting still-running runs', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const botA = await store.createBot({
+      id: 'retry-a',
+      name: 'Retry A',
+      agent: 'pi',
+      permissionMode: 'plan',
+      routingPrompt: 'A',
+    });
+    const botB = await store.createBot({
+      id: 'retry-b',
+      name: 'Retry B',
+      agent: 'codex',
+      permissionMode: 'plan',
+      routingPrompt: 'B',
+    });
+
+    const runningGate = Promise.withResolvers<void>();
+    const registry = new AdapterRegistry();
+    registry.register({
+      ...createMockAdapter('pi'),
+      async execute(_bot, req) {
+        if (req.task === 'Hold') {
+          req.signal?.addEventListener('abort', () => runningGate.resolve(), { once: true });
+          await runningGate.promise;
+          return { status: 'cancelled', output: 'held', stderr: '', exitCode: null, commandPreview: 'pi -p', enforcementNote: 'pi:plan' };
+        }
+        return { status: 'failed', output: '', stderr: 'rate limit', exitCode: 1, commandPreview: 'pi -p', enforcementNote: 'pi:plan' };
+      },
+    });
+    registry.register({
+      ...createMockAdapter('codex'),
+      async execute(_bot, req) {
+        return {
+          status: 'completed',
+          output: `Retried:${req.task}@${req.cwd}`,
+          stderr: '',
+          exitCode: 0,
+          commandPreview: 'codex exec',
+          enforcementNote: 'codex:plan',
+        };
+      },
+    });
+
+    const router = new BotRouter({ store, registry });
+    try {
+      const { result: failedRun } = await router.dispatchBot({
+        botId: botA.id,
+        task: 'Fix auth bug',
+        cwd: tmpDir,
+        waitMs: 5_000,
+      });
+      assert.equal(failedRun.status, 'failed');
+
+      const retried = await router.retryRun({
+        runId: failedRun.runId,
+        botIdOverride: botB.id,
+        waitMs: 5_000,
+      });
+      assert.equal(retried.isError, false);
+      assert.equal(retried.retriedFromRunId, failedRun.runId);
+      assert.equal(retried.result.botId, botB.id);
+      assert.equal(retried.result.status, 'completed');
+      assert.match(retried.result.output, /Retried:Fix auth bug@/);
+      const storedRetry = await store.getRun(retried.result.runId);
+      assert.equal(storedRetry?.retriedFromRunId, failedRun.runId);
+
+      const { result: activeRun } = await router.dispatchBot({
+        botId: botA.id,
+        task: 'Hold',
+        cwd: tmpDir,
+        waitMs: 0,
+      });
+      await assert.rejects(router.retryRun({ runId: activeRun.runId }), /still running/i);
+      await router.cancelRun({ runId: activeRun.runId });
+
+      // Unattributed failed run stays unattributed when retried without cwdOverride,
+      // and attributes normally when cwdOverride is explicitly provided.
+      const { result: unattrFailed } = await router.dispatchBot({
+        botId: botA.id,
+        task: 'Unattributed task',
+        waitMs: 5_000,
+      });
+      assert.equal((await store.getRun(unattrFailed.runId))?.projectUnattributed, true);
+
+      const retriedUnattr = await router.retryRun({
+        runId: unattrFailed.runId,
+        botIdOverride: botB.id,
+        waitMs: 5_000,
+      });
+      const storedUnattrRetry = await store.getRun(retriedUnattr.result.runId);
+      assert.equal(storedUnattrRetry?.projectUnattributed, true);
+      assert.equal(storedUnattrRetry?.projectId, undefined);
+
+      const retriedExplicit = await router.retryRun({
+        runId: unattrFailed.runId,
+        botIdOverride: botB.id,
+        cwdOverride: tmpDir,
+        waitMs: 5_000,
+      });
+      const storedExplicitRetry = await store.getRun(retriedExplicit.result.runId);
+      assert.equal(storedExplicitRetry?.projectUnattributed, undefined);
+      assert.ok(storedExplicitRetry?.projectId);
+    } finally {
+      runningGate.resolve();
+      router.shutdown();
+    }
+  });
+
+  it('emits preflightWarnings on dispatchBot for unsupported options and resolves queryRunEvents for __unattributed__ and __all__', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const bot = await store.createBot({
+      id: 'agy-warn-bot',
+      name: 'Agy Warn',
+      agent: 'antigravity',
+      permissionMode: 'plan',
+      contextWindow: '500k',
+      speedMode: 'fast',
+      allowedPeerIds: ['other-bot'],
+      routingPrompt: 'warn',
+    });
+    const cleanBot = await store.createBot({
+      id: 'pi-clean-bot',
+      name: 'Pi Clean',
+      agent: 'pi',
+      permissionMode: 'plan',
+      routingPrompt: 'clean',
+    });
+
+    const registry = new AdapterRegistry();
+    registry.register({
+      ...createMockAdapter('antigravity'),
+      async execute() {
+        return { status: 'completed', output: 'done', stderr: '', exitCode: 0, commandPreview: 'agy -p', enforcementNote: 'agy:plan' };
+      },
+    });
+    registry.register({
+      ...createMockAdapter('pi'),
+      async execute() {
+        return { status: 'completed', output: 'clean', stderr: '', exitCode: 0, commandPreview: 'pi -p', enforcementNote: 'pi:plan' };
+      },
+    });
+
+    const router = new BotRouter({ store, registry });
+    try {
+      const { result: warned } = await router.dispatchBot({
+        botId: bot.id,
+        task: 'Unattributed with unsupported opts',
+        waitMs: 5_000,
+      });
+      assert.equal(warned.status, 'completed');
+      assert.equal(warned.preflightWarnings?.length, 3);
+
+      const unattrEvs = await router.queryRunEvents({
+        rootRunId: warned.runId,
+        projectId: '__unattributed__',
+      });
+      assert.equal(unattrEvs.streams.length, 1);
+      assert.ok(unattrEvs.streams[0].events.length >= 1);
+
+      const allEvs = await router.queryRunEvents({
+        rootRunId: warned.runId,
+        projectId: '__all__',
+      });
+      assert.equal(allEvs.streams.length, 1);
+
+      const { result: clean } = await router.dispatchBot({
+        botId: cleanBot.id,
+        task: 'Clean check',
+        cwd: tmpDir,
+        waitMs: 5_000,
+      });
+      assert.equal(clean.preflightWarnings, undefined);
+    } finally {
+      router.shutdown();
+    }
+  });
+
+  it('protects idleTimeoutMs from OS sleep clock jumps while preserving real wake-state idle stalls', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const bot = await store.createBot({
+      id: 'sleep-guard-bot',
+      name: 'Sleep Guard Bot',
+      agent: 'pi',
+      permissionMode: 'full',
+      routingPrompt: 'Sleep guard',
+    });
+
+    let fakeNow = 1_000_000;
+    const registry = new AdapterRegistry();
+    registry.register({
+      ...createMockAdapter('pi'),
+      async execute(_bot, req, runner) {
+        if (req.task === 'sleep-then-complete') {
+          await new Promise((r) => setTimeout(r, 40));
+          // Simulate a 450s OS sleep clock jump far exceeding idleTimeoutMs=150
+          fakeNow += 450_000;
+          await new Promise((r) => setTimeout(r, 45));
+          // Wake-up recovery emits stdout within postWakeGraceMs
+          await runner!({ cmd: process.execPath, args: ['-e', 'console.log("WOKEN_OK")'], cwd: req.cwd, signal: req.signal });
+          return { status: 'completed', output: 'WOKEN_OK', stderr: '', exitCode: 0, commandPreview: 'pi -p', enforcementNote: 'pi:full' };
+        }
+        // Sleep jump followed by genuine silence past postWakeGraceMs
+        await new Promise((r) => setTimeout(r, 40));
+        fakeNow += 450_000;
+        await new Promise((_, reject) => {
+          const onAbort = () => reject(new Error('Aborted'));
+          if (req.signal?.aborted) onAbort();
+          else req.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+        return { status: 'failed', output: '', stderr: '', exitCode: 1, commandPreview: 'pi -p', enforcementNote: 'pi:full' };
+      },
+    });
+
+    const router = new BotRouter({
+      store,
+      registry,
+      idleWatchdogTickMs: 80,
+      idleSleepJumpThresholdMs: 200,
+      idlePostWakeGraceMs: 300,
+      now: () => fakeNow,
+      zerogrokd: false,
+    });
+    const bump = setInterval(() => {
+      fakeNow += 40;
+    }, 40);
+    bump.unref();
+    try {
+      const woken = await router.dispatchBot({
+        botId: bot.id,
+        task: 'sleep-then-complete',
+        cwd: tmpDir,
+        timeoutMs: 0,
+        idleTimeoutMs: 1000,
+        waitMs: 5_000,
+      });
+      assert.equal(woken.result.status, 'completed');
+      assert.match(woken.result.output, /WOKEN_OK/);
+
+      const stalledAfterWake = await router.dispatchBot({
+        botId: bot.id,
+        task: 'sleep-then-real-stall',
+        cwd: tmpDir,
+        timeoutMs: 0,
+        idleTimeoutMs: 1000,
+        waitMs: 5_000,
+      });
+      assert.equal(stalledAfterWake.isError, true);
+      assert.equal(stalledAfterWake.result.status, 'timeout');
+      assert.match(stalledAfterWake.result.output, /Execution stalled with no stdout\/stderr activity for 1000ms/);
+    } finally {
+      clearInterval(bump);
+      router.shutdown();
+    }
+  });
+
+  it('cancels active runs globally or by projectId via cancelAllActiveRuns idempotently', async () => {
+    const projA = path.join(tmpDir, 'proj-a');
+    const projB = path.join(tmpDir, 'proj-b');
+    await mkdir(projA, { recursive: true });
+    await mkdir(projB, { recursive: true });
+
+    const store = new BotStore({ dataDir: tmpDir });
+    const bot = await store.createBot({
+      id: 'bulk-cancel-bot',
+      name: 'Bulk Cancel Bot',
+      agent: 'pi',
+      permissionMode: 'plan',
+      routingPrompt: 'Hold',
+    });
+
+    const registry = new AdapterRegistry();
+    registry.register({
+      ...createMockAdapter('pi'),
+      async execute(_bot, req) {
+        await new Promise((_resolve, reject) => {
+          const onAbort = () => reject(new Error('Aborted'));
+          if (req.signal?.aborted) onAbort();
+          else req.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+        return { status: 'cancelled', output: '', stderr: '', exitCode: 1, commandPreview: 'pi -p', enforcementNote: 'pi:plan' };
+      },
+    });
+
+    const router = new BotRouter({ store, registry, zerogrokd: false });
+    try {
+      const runA = await router.dispatchBot({ botId: bot.id, task: 'Hang A', cwd: projA, waitMs: 0 });
+      const runB = await router.dispatchBot({ botId: bot.id, task: 'Hang B', cwd: projB, waitMs: 0 });
+      assert.equal(runA.result.status, 'running');
+      assert.equal(runB.result.status, 'running');
+
+      const scoped = await router.cancelAllActiveRuns({ projectId: projA });
+      assert.equal(scoped.cancelled, true);
+      assert.equal(scoped.all, true);
+      assert.equal(scoped.projectId, realpathSync(projA));
+      assert.deepEqual(scoped.cancelledRunIds, [runA.result.runId]);
+      assert.equal((await store.getRun(runA.result.runId))?.status, 'cancelled');
+      assert.equal((await store.getRun(runB.result.runId))?.status, 'running');
+
+      const all = await router.cancelAllActiveRuns();
+      assert.equal(all.cancelled, true);
+      assert.deepEqual(all.cancelledRunIds, [runB.result.runId]);
+      assert.equal((await store.getRun(runB.result.runId))?.status, 'cancelled');
+
+      const idempotent = await router.cancelAllActiveRuns();
+      assert.equal(idempotent.cancelled, false);
+      assert.equal(idempotent.alreadyTerminal, true);
+      assert.deepEqual(idempotent.cancelledRunIds, []);
+    } finally {
+      router.shutdown();
+    }
+  });
+
+  it('persists deduplicated fromRunIds and peerReadRunIds across peer_call, peer_dispatch, and peer_read', async (t) => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const leadBot = await store.createBot({
+      id: 'prov-lead',
+      name: 'Provenance Lead',
+      agent: 'pi',
+      routingPrompt: 'Lead orchestration',
+      permissionMode: 'full',
+    });
+    const workerBot = await store.createBot({
+      id: 'prov-worker',
+      name: 'Provenance Worker',
+      agent: 'codex',
+      routingPrompt: 'Worker execution',
+      permissionMode: 'plan',
+    });
+
+    const leadBridgeReady = Promise.withResolvers<AdapterMcpBridgeSpec>();
+    const finishLead = Promise.withResolvers<void>();
+    const registry = new AdapterRegistry();
+    registry.register({
+      ...createMockAdapter('pi'),
+      mcpBridgeModes: ['full'],
+      async execute(_bot, req) {
+        if (!req.mcpBridge) throw new Error('Expected MCP bridge for lead bot');
+        leadBridgeReady.resolve(req.mcpBridge);
+        await finishLead.promise;
+        return {
+          status: 'completed',
+          output: 'lead finished',
+          stderr: '',
+          exitCode: 0,
+          commandPreview: 'pi --mode full',
+          enforcementNote: 'mock:full',
+        };
+      },
+    });
+    registry.register({
+      ...createMockAdapter('codex', {
+        exec: async (req) => ({
+          status: 'completed',
+          output: `worker-output:${req.task}`,
+          stderr: '',
+          exitCode: 0,
+          commandPreview: 'codex --mode agent',
+          enforcementNote: 'mock:agent',
+        }),
+      }),
+    });
+
+    const router = new BotRouter({ store, registry, zerogrokd: false });
+    const client = new Client({ name: 'provenance-test', version: '1.0.0' });
+    try {
+      const leadRes = await router.dispatchBot({
+        botId: leadBot.id,
+        task: 'Coordinate provenance check',
+        cwd: tmpDir,
+        waitMs: 0,
+      });
+      const leadRunId = leadRes.result.runId;
+      const bridgeSpec = await leadBridgeReady.promise;
+
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(bridgeSpec.url), {
+          requestInit: { headers: { Authorization: `Bearer ${bridgeSpec.token}` } },
+        }),
+      );
+
+      const seed1 = (
+        await client.callTool({
+          name: 'peer_call',
+          arguments: { botId: workerBot.id, task: 'seed-1' },
+        })
+      ).structuredContent as { runId: string; status: string };
+      assert.equal(seed1.status, 'completed');
+
+      const seed2 = (
+        await client.callTool({
+          name: 'peer_call',
+          arguments: { botId: workerBot.id, task: 'seed-2' },
+        })
+      ).structuredContent as { runId: string; status: string };
+      assert.equal(seed2.status, 'completed');
+
+      // peer_call persists trimmed & deduplicated fromRunIds
+      const fromCall = (
+        await client.callTool({
+          name: 'peer_call',
+          arguments: {
+            botId: workerBot.id,
+            task: 'from-call',
+            fromRunIds: [` ${seed1.runId} `, seed1.runId, seed2.runId],
+          },
+        })
+      ).structuredContent as { runId: string; status: string };
+      assert.equal(fromCall.status, 'completed');
+      const reloadedStore = new BotStore({ dataDir: tmpDir });
+      assert.deepEqual((await reloadedStore.getRun(fromCall.runId))?.fromRunIds, [
+        seed1.runId,
+        seed2.runId,
+      ]);
+
+      // peer_dispatch persists deduplicated fromRunIds and excludes self runId
+      const selfChildId = '00000000-0000-4000-8000-000000000099';
+      const origRandomUUID = crypto.randomUUID.bind(crypto);
+      let usedFixedUuid = false;
+      const uuidMock = t.mock.method(crypto, 'randomUUID', () => {
+        if (!usedFixedUuid) {
+          usedFixedUuid = true;
+          return selfChildId;
+        }
+        return origRandomUUID();
+      });
+      const dispatchedRes = await client.callTool({
+        name: 'peer_dispatch',
+        arguments: {
+          botId: workerBot.id,
+          task: 'from-dispatch',
+          fromRunIds: [selfChildId, seed2.runId, ` ${seed1.runId} `, seed2.runId],
+        },
+      });
+      uuidMock.mock.restore();
+      assert.equal(dispatchedRes.isError, undefined);
+      const dispatched = dispatchedRes.structuredContent as { runId: string };
+      assert.equal(dispatched.runId, selfChildId);
+
+      const waited = await client.callTool({
+        name: 'peer_wait',
+        arguments: { runIds: [selfChildId], waitMs: 5_000 },
+      });
+      assert.equal(waited.isError, undefined);
+      assert.deepEqual((await reloadedStore.getRun(selfChildId))?.fromRunIds, [
+        seed2.runId,
+        seed1.runId,
+      ]);
+
+      // peer_read records unique target runIds on caller, skips self-read, and returns intact slices
+      const read1a = await client.callTool({
+        name: 'peer_read',
+        arguments: { runId: seed1.runId, offset: 0, limit: 13 },
+      });
+      assert.equal(read1a.isError, undefined);
+      assert.equal((read1a.structuredContent as { text: string }).text, 'worker-output');
+
+      const read1b = await client.callTool({
+        name: 'peer_read',
+        arguments: { runId: seed1.runId, offset: 13, limit: 100 },
+      });
+      assert.equal(read1b.isError, undefined);
+      assert.equal((read1b.structuredContent as { text: string }).text, ':seed-1');
+
+      const read2 = await client.callTool({
+        name: 'peer_read',
+        arguments: { runId: seed2.runId },
+      });
+      assert.equal(read2.isError, undefined);
+      assert.equal((read2.structuredContent as { text: string }).text, 'worker-output:seed-2');
+
+      // Reading own run output must succeed without recording self runId
+      const readSelf = await client.callTool({
+        name: 'peer_read',
+        arguments: { runId: leadRunId },
+      });
+      assert.equal(readSelf.isError, undefined);
+      assert.deepEqual((await reloadedStore.getRun(leadRunId))?.peerReadRunIds, [
+        seed1.runId,
+        seed2.runId,
+      ]);
+
+      // Best-effort provenance persistence failure must not break peer_read return payload
+      const origUpdateRun = store.updateRun.bind(store);
+      store.updateRun = async () => {
+        throw new Error('simulated store write failure');
+      };
+      try {
+        const readDuringErr = await client.callTool({
+          name: 'peer_read',
+          arguments: { runId: fromCall.runId },
+        });
+        assert.equal(readDuringErr.isError, undefined);
+        assert.equal((readDuringErr.structuredContent as { text: string }).text, 'worker-output:from-call');
+      } finally {
+        store.updateRun = origUpdateRun;
+      }
+
+      finishLead.resolve();
+      const settledLead = await router.waitForRun(leadRunId, 5_000);
+      assert.equal(settledLead?.status, 'completed');
+      assert.deepEqual((await reloadedStore.getRun(leadRunId))?.peerReadRunIds, [
+        seed1.runId,
+        seed2.runId,
+      ]);
+    } finally {
+      finishLead.resolve();
+      await client.close().catch(() => {});
+      await router.cancelActiveRunsForReload();
+    }
+  });
+
+  it('keeps BotRunRecordSchema backward-compatible with legacy records lacking fromRunIds and peerReadRunIds', () => {
+    const legacyRecord = {
+      runId: 'legacy-run-1',
+      botId: 'legacy-bot',
+      botName: 'Legacy Bot',
+      agent: 'pi',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 'Inspect repo',
+      status: 'completed',
+      exitCode: 0,
+      output: 'ok',
+      commandPreview: 'pi --mode plan',
+      startedAt: '2026-11-29T10:00:00.000Z',
+      finishedAt: '2026-11-29T10:00:05.000Z',
+      durationMs: 5000,
+    };
+    const parsed = BotRunRecordSchema.safeParse(legacyRecord);
+    assert.equal(parsed.success, true);
+    assert.equal(parsed.data.fromRunIds, undefined);
+    assert.equal(parsed.data.peerReadRunIds, undefined);
+
+    const tooManyFrom = BotRunRecordSchema.safeParse({
+      ...legacyRecord,
+      fromRunIds: ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7'],
+    });
+    assert.equal(tooManyFrom.success, false);
+
+    const tooManyReads = BotRunRecordSchema.safeParse({
+      ...legacyRecord,
+      peerReadRunIds: Array.from({ length: 17 }, (_, i) => `r-${i}`),
+    });
+    assert.equal(tooManyReads.success, false);
+  });
+});

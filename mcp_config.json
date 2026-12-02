@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "bots": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/mcp/server.mjs"
+      ],
+      "env": {
+        "AGENT_BOTS_PLUGIN_DATA": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

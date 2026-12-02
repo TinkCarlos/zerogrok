@@ -1,0 +1,377 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { BotStore } from '../../../src/store/bot-store.ts';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const PEER_CLI = path.join(REPO_ROOT, 'dist/cli/peer.mjs');
+
+describe('ZeroGrok Peer CLI (dist/cli/peer.mjs)', () => {
+  let tmpDir: string;
+  let mockBinDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-peer-cli-'));
+    mockBinDir = path.join(tmpDir, 'mock-bin');
+    const { mkdirSync, writeFileSync, chmodSync } = await import('node:fs');
+    mkdirSync(mockBinDir, { recursive: true });
+    const mockCli = path.join(REPO_ROOT, 'tests/e2e/mock-cli.mjs');
+    for (const binName of ['pi', 'codex', 'cursor-agent', 'opencode']) {
+      const shim = path.join(mockBinDir, binName);
+      writeFileSync(
+        shim,
+        `#!/bin/sh\nMOCK_CLI_NAME="${binName}" exec "${process.execPath}" "${mockCli}" "$@"\n`,
+        { mode: 0o755 },
+      );
+      chmodSync(shim, 0o755);
+    }
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('blocks standalone calls and every batch item when the plugin or caller is disabled', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    for (const id of ['caller', 'peer']) {
+      await store.createBot({ id, name: id, agent: 'codex', routingPrompt: 'test', permissionMode: 'full' });
+    }
+    const run = (...args: string[]) => spawnSync(process.execPath, [PEER_CLI, ...args], {
+      cwd: tmpDir,
+      env: { ...process.env, PATH: `${mockBinDir}:${process.env.PATH ?? ''}`, AGENT_BOTS_DATA_DIR: tmpDir, ZEROGROK_CALLER_BOT_ID: 'caller' },
+      encoding: 'utf8',
+    });
+    await store.setPluginEnabled(false);
+    assert.equal(JSON.parse(run('list', '--json').stdout).code, 'plugin_disabled');
+    const call = () => run('call', '--bot', 'peer', '--task', 'do not run');
+    assert.equal(call().status, 1);
+    assert.match(call().stderr, /plugin_disabled/);
+    const batch = run('batch', '--spec-json', JSON.stringify([{ bot: 'peer', task: 'one' }, { bot: 'peer', task: 'two' }]), '--json');
+    assert.equal(batch.status, 1);
+    for (const item of JSON.parse(batch.stdout).results) {
+      assert.equal(item.runId, undefined);
+      assert.match(item.error, /plugin_disabled/);
+      assert.equal(item.code, 'plugin_disabled');
+    }
+
+    await store.setPluginEnabled(true);
+    await store.updateBot({ id: 'caller', enabled: false });
+    assert.match(call().stderr, /bot_disabled.*Caller/);
+    await writeFile(path.join(tmpDir, 'settings.json'), '{invalid');
+    assert.match(call().stderr, /settings_unavailable/);
+    assert.deepEqual(await store.listRuns(), []);
+  });
+
+  it('exempts a waiting same-cwd parent from the write lock for CLI call and batch, but not an active sibling', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    for (const id of ['caller', 'peer']) {
+      await store.createBot({ id, name: id, agent: 'codex', routingPrompt: 'test', permissionMode: 'full' });
+    }
+    const parent = await store.appendRun({
+      runId: 'cli-parent', botId: 'caller', botName: 'caller', agent: 'codex', permissionMode: 'full',
+      cwd: tmpDir, task: 'parent', commandPreview: 'codex exec', status: 'running',
+      exitCode: null, output: '', ownerPid: process.pid, startedAt: new Date().toISOString(),
+    });
+    const run = (...args: string[]) => spawnSync(process.execPath, [PEER_CLI, ...args, '--json'], {
+      cwd: tmpDir,
+      env: {
+        ...process.env,
+        PATH: `${mockBinDir}:${process.env.PATH ?? ''}`,
+        AGENT_BOTS_DATA_DIR: tmpDir,
+        ZEROGROK_PARENT_RUN_ID: parent.runId,
+        ZEROGROK_ROOT_RUN_ID: parent.runId,
+        ZEROGROK_CALLER_BOT_ID: parent.botId,
+        ZEROGROK_CALL_DEPTH: '0',
+        ZEROGROK_CALL_CHAIN: parent.botId,
+        ZEROGROK_MAX_CONCURRENT_RUNS: '6',
+        ZEROGROK_MAX_CONCURRENT_RUNS_PER_ENGINE: '4',
+      },
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    const call = (task: string) => run('call', '--bot', 'peer', '--task', task);
+    const batch = (concurrency: number, items: Array<{ task: string; cwd?: string }>) =>
+      run('batch', '--concurrency', String(concurrency), '--spec-json',
+        JSON.stringify(items.map((item) => ({ bot: 'peer', ...item }))));
+    const assertCompleted = async (runId: string) => {
+      const child = await store.getRun(runId);
+      assert.equal(child?.status, 'completed');
+      assert.equal(child?.parentRunId, parent.runId);
+      assert.equal(child?.syncPeerCall, true);
+      assert.equal(child?.canonicalCwd, await realpath(tmpDir));
+    };
+
+    const called = call('sync writer');
+    assert.equal(called.status, 0, called.stderr);
+    await assertCompleted(JSON.parse(called.stdout).run.runId);
+    const serial = batch(1, [{ task: 'serial one' }, { task: 'serial two' }]);
+    assert.equal(serial.status, 0, serial.stderr);
+    const serialResult = JSON.parse(serial.stdout);
+    assert.deepEqual(serialResult.summary, { total: 2, completed: 2, failed: 0 });
+    for (const item of serialResult.results) await assertCompleted(item.runId);
+
+    // Hold a real admission record open to make the competing writer deterministic.
+    const sibling = await store.appendRun({
+      ...parent, runId: 'cli-active-sibling', botId: 'peer', botName: 'peer', task: 'active writer',
+      parentRunId: parent.runId, rootRunId: parent.runId, syncPeerCall: true,
+    });
+    const conflict = /cwd_write_conflict: peer \(cli-active-sibling, codex:full\)/;
+    const deniedCall = call('conflicting call');
+    assert.equal(deniedCall.status, 1);
+    assert.match(deniedCall.stderr, /busy/);
+    assert.match(deniedCall.stderr, conflict);
+
+    const otherCwd = path.join(tmpDir, 'other-project');
+    await mkdir(otherCwd);
+    const parallel = batch(2, [{ task: 'conflicting batch item' }, { task: 'independent writer', cwd: otherCwd }]);
+    assert.equal(parallel.status, 1, parallel.stderr);
+    const parallelResult = JSON.parse(parallel.stdout);
+    assert.deepEqual(parallelResult.summary, { total: 2, completed: 1, failed: 1 });
+    const [deniedItem, independentItem] = parallelResult.results;
+    assert.equal(deniedItem.code, 'busy');
+    assert.equal(deniedItem.runId, undefined);
+    assert.match(deniedItem.error, conflict);
+    assert.equal(independentItem.status, 'completed');
+    const runs = await store.listRuns();
+    assert.equal(runs.find((item) => item.runId === parent.runId)?.status, 'running');
+    assert.equal(runs.find((item) => item.runId === sibling.runId)?.status, 'running');
+    assert.ok(!runs.some((item) => item.task.startsWith('conflicting')));
+  });
+
+  it('lists enabled bots, calls peer bot by ID or Chinese name with --task-file, records lineage, and enforces cycle/depth limits', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    await store.createBot({
+      id: 'dev-bot',
+      name: '开发专家',
+      agent: 'pi',
+      routingPrompt: '开发代码',
+      permissionMode: 'full',
+    });
+    await store.createBot({
+      id: 'qa-bot',
+      name: '测试专家',
+      agent: 'codex',
+      routingPrompt: '执行测试',
+      permissionMode: 'full',
+    });
+    await store.createBot({
+      id: 'off-bot',
+      name: 'Disabled',
+      agent: 'cursor',
+      routingPrompt: 'Disabled',
+      permissionMode: 'chat',
+      enabled: false,
+    });
+
+    const rootCwd = path.join(tmpDir, 'root-project');
+    const peerCwd = path.join(tmpDir, 'peer-project');
+    await Promise.all([mkdir(rootCwd), mkdir(peerCwd)]);
+    await store.appendRun({
+      runId: 'root-run-1', botId: 'dev-bot', botName: '开发专家', agent: 'pi', permissionMode: 'full',
+      cwd: rootCwd, task: 'legacy root', commandPreview: 'pi -p', status: 'completed',
+      exitCode: 0, output: 'done', startedAt: '2026-11-29T01:00:00Z',
+    });
+
+    const baseEnv = {
+      ...process.env,
+      PATH: `${mockBinDir}:${process.env.PATH ?? ''}`,
+      AGENT_BOTS_DATA_DIR: tmpDir,
+      ZEROGROK_PARENT_RUN_ID: 'root-run-1',
+      ZEROGROK_ROOT_RUN_ID: 'root-run-1',
+      ZEROGROK_CALLER_BOT_ID: 'dev-bot',
+      ZEROGROK_CALL_DEPTH: '0',
+      ZEROGROK_CALL_CHAIN: 'dev-bot',
+    };
+
+    // 1. list --json
+    const listRes = spawnSync(process.execPath, [PEER_CLI, 'list', '--json'], {
+      cwd: tmpDir,
+      env: baseEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(listRes.status, 0, listRes.stderr);
+    const listed = JSON.parse(listRes.stdout) as { bots: Array<{ id: string; inCallChain: boolean }> };
+    assert.equal(listed.bots.length, 2);
+    assert.equal(listed.bots.find((b) => b.id === 'dev-bot')?.inCallChain, true);
+    assert.equal(listed.bots.find((b) => b.id === 'qa-bot')?.inCallChain, false);
+
+    // 2. call by Chinese name + --task-file
+    const taskFile = path.join(tmpDir, 'peer-task.txt');
+    await writeFile(taskFile, 'Line 1\nLine 2: verify API', 'utf8');
+    const callRes = spawnSync(
+      process.execPath,
+      [PEER_CLI, 'call', '--bot', '测试专家', '--task-file', taskFile, '--cwd', peerCwd, '--json'],
+      { cwd: tmpDir, env: baseEnv, encoding: 'utf8' },
+    );
+    assert.equal(callRes.status, 0, callRes.stderr);
+    const called = JSON.parse(callRes.stdout) as {
+      run: {
+        runId: string;
+        botId: string;
+        status: string;
+        parentRunId?: string;
+        rootRunId?: string;
+        callerBotId?: string;
+        callDepth?: number;
+        output: string;
+      };
+    };
+    assert.equal(called.run.botId, 'qa-bot');
+    assert.equal(called.run.status, 'completed');
+    assert.equal(called.run.parentRunId, 'root-run-1');
+    assert.equal(called.run.rootRunId, 'root-run-1');
+    assert.equal(called.run.callerBotId, 'dev-bot');
+    assert.equal(called.run.callDepth, 1);
+    const storedPeer = await store.getRun(called.run.runId);
+    assert.equal(storedPeer?.projectId, await realpath(rootCwd));
+    assert.equal(storedPeer?.cwd, peerCwd);
+    assert.ok(called.run.output.includes('MOCK_CODEX_OK'));
+
+    // 3. status --run-id --json
+    const statusRes = spawnSync(
+      process.execPath,
+      [PEER_CLI, 'status', '--run-id', called.run.runId, '--json'],
+      { cwd: tmpDir, env: baseEnv, encoding: 'utf8' },
+    );
+    assert.equal(statusRes.status, 0, statusRes.stderr);
+    const statusJson = JSON.parse(statusRes.stdout) as { run: { runId: string; status: string } };
+    assert.equal(statusJson.run.runId, called.run.runId);
+    assert.equal(statusJson.run.status, 'completed');
+
+    // 4. Cycle rejection when calling dev-bot which is in ZEROGROK_CALL_CHAIN
+    const cycleRes = spawnSync(
+      process.execPath,
+      [PEER_CLI, 'call', '--bot', 'dev-bot', '--task', 'Cycle back', '--cwd', tmpDir],
+      { cwd: tmpDir, env: baseEnv, encoding: 'utf8' },
+    );
+    assert.notEqual(cycleRes.status, 0);
+    assert.match(cycleRes.stderr, /Peer call cycle detected/);
+
+    // 5. Depth rejection when ZEROGROK_CALL_DEPTH is already at max (3 -> child 4)
+    const depthRes = spawnSync(
+      process.execPath,
+      [PEER_CLI, 'call', '--bot', 'qa-bot', '--task', 'Too deep', '--cwd', tmpDir],
+      {
+        cwd: tmpDir,
+        env: { ...baseEnv, ZEROGROK_CALL_DEPTH: '3' },
+        encoding: 'utf8',
+      },
+    );
+    assert.notEqual(depthRes.status, 0);
+    assert.match(depthRes.stderr, /exceeds maximum allowed depth/);
+
+    // 6. peer read + --from-run + --context size guard + peer batch
+    const readRes = spawnSync(
+      process.execPath,
+      [PEER_CLI, 'read', '--run-id', called.run.runId, '--offset', '0', '--limit', '200', '--json'],
+      { cwd: tmpDir, env: baseEnv, encoding: 'utf8' },
+    );
+    assert.equal(readRes.status, 0, readRes.stderr);
+    const readJson = JSON.parse(readRes.stdout) as { text: string; runId: string };
+    assert.equal(readJson.runId, called.run.runId);
+    assert.ok(readJson.text.includes('MOCK_CODEX_OK'));
+
+    const oversizeRes = spawnSync(
+      process.execPath,
+      [PEER_CLI, 'call', '--bot', 'qa-bot', '--task', 'Oversized ctx', '--context', 'X'.repeat(8_500), '--cwd', tmpDir],
+      { cwd: tmpDir, env: baseEnv, encoding: 'utf8' },
+    );
+    assert.notEqual(oversizeRes.status, 0);
+    assert.match(oversizeRes.stderr, /exceeds 8000 chars/);
+
+    const fromRunRes = spawnSync(
+      process.execPath,
+      [
+        PEER_CLI,
+        'call',
+        '--bot',
+        'qa-bot',
+        '--task',
+        'Follow-up with summary',
+        '--from-run',
+        called.run.runId,
+        '--cwd',
+        tmpDir,
+        '--json',
+      ],
+      { cwd: tmpDir, env: baseEnv, encoding: 'utf8' },
+    );
+    assert.equal(fromRunRes.status, 0, fromRunRes.stderr);
+
+    const extraCwds = ['c3', 'c4', 'c5'].map((name) => path.join(tmpDir, name));
+    await Promise.all(extraCwds.map((dir) => mkdir(dir)));
+    const batchRes = spawnSync(
+      process.execPath,
+      [
+        PEER_CLI,
+        'batch',
+        '--spec-json',
+        JSON.stringify([
+          { bot: 'qa-bot', task: 'Batch A', cwd: rootCwd },
+          { bot: 'qa-bot', task: 'Batch B', cwd: peerCwd },
+          { bot: 'qa-bot', task: 'Batch C', cwd: extraCwds[0] },
+          { bot: 'qa-bot', task: 'Batch D', cwd: extraCwds[1] },
+          { bot: 'qa-bot', task: 'Batch E', cwd: extraCwds[2] },
+        ]),
+        '--concurrency',
+        '5',
+        '--cwd',
+        tmpDir,
+        '--json',
+      ],
+      { cwd: tmpDir, env: baseEnv, encoding: 'utf8' },
+    );
+    assert.equal(batchRes.status, 0, batchRes.stderr);
+    const batchJson = JSON.parse(batchRes.stdout) as { summary: { total: number; completed: number }; results: unknown[] };
+    assert.equal(batchJson.summary.total, 5);
+    assert.equal(batchJson.summary.completed, 5);
+
+    const sixItemsRejected = spawnSync(
+      process.execPath,
+      [
+        PEER_CLI,
+        'batch',
+        '--spec-json',
+        JSON.stringify([1, 2, 3, 4, 5, 6].map((i) => ({ bot: 'qa-bot', task: `Item ${i}`, cwd: tmpDir }))),
+        '--concurrency',
+        '6',
+        '--cwd',
+        tmpDir,
+        '--json',
+      ],
+      { cwd: tmpDir, env: baseEnv, encoding: 'utf8' },
+    );
+    assert.equal(sixItemsRejected.status, 1);
+    assert.match(sixItemsRejected.stderr, /1\.\.5 items/);
+
+    // 7. peer batch keeps polling slow tasks until terminal completion
+    const slowBatchRes = spawnSync(
+      process.execPath,
+      [
+        PEER_CLI,
+        'batch',
+        '--spec-json',
+        JSON.stringify([{ bot: 'qa-bot', task: 'Slow batch item' }]),
+        '--cwd',
+        tmpDir,
+        '--json',
+      ],
+      {
+        cwd: tmpDir,
+        env: { ...baseEnv, MOCK_CLI_SCENARIO: JSON.stringify({ delayMs: 400 }) },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(slowBatchRes.status, 0, slowBatchRes.stderr);
+    const slowBatchJson = JSON.parse(slowBatchRes.stdout) as {
+      summary: { total: number; completed: number };
+      results: Array<{ status: string }>;
+    };
+    assert.equal(slowBatchJson.summary.completed, 1);
+    assert.equal(slowBatchJson.results[0]?.status, 'completed');
+  });
+});

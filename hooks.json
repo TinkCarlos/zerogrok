@@ -1,0 +1,11 @@
+{
+  "agent-bots-routing": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./dist/hooks/pre-invocation.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}
