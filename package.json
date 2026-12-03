@@ -1,6 +1,6 @@
 {
   "name": "zerogrok",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "MIT",
   "description": "ZeroGrok: Multi-agent CLI orchestration & visual control plane for Antigravity, powered by an optional native Rust zerogrokd engine.",
   "type": "module",

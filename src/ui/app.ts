@@ -8677,7 +8677,7 @@ export async function mountManagerApp(
       ]),
       el('div', { className: 'update-meta-line' }, [
         el('span', {}, [s.currentVersionLabel]),
-        el('strong', {}, [`v${updateStatus?.currentVersion ?? state.pluginVersion ?? '0.1.1'}`]),
+        el('strong', {}, [`v${updateStatus?.currentVersion ?? state.pluginVersion ?? '0.1.2'}`]),
       ]),
       updateStatus?.latestVersion
         ? el('div', { className: 'update-meta-line' }, [
@@ -9529,7 +9529,7 @@ function autoBoot(): void {
   }
 
   const isStandaloneWindow = typeof window.parent !== 'undefined' && window.parent === window;
-  const app = new App({ name: 'ZeroGrok', version: '0.1.1' }, {});
+  const app = new App({ name: 'ZeroGrok', version: '0.1.2' }, {});
   void mountManagerApp(root, app, { standalone: isStandaloneWindow });
 }
 
