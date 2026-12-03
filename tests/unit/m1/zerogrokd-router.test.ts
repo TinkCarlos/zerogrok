@@ -797,4 +797,220 @@ describe('zerogrokd UDS, CoW Sandbox, >64KiB Telemetry & TaskSlot Hot-Swap Integ
     const pingA2 = await clientA.ping();
     assert.equal(pingA2.pid, pingA.pid);
   });
+
+  it('rejects requireMcpHandoff on non-bridge adapters and preserves clean baseContext + peerEnv across multi-epoch hot-swaps', { timeout: 30000 }, async (t) => {
+    const { dataDir, workspaceDir, binDir } = await makeTempFixture(t);
+    await writeMockCodexBinary(binDir);
+
+    const agyPath = path.join(binDir, 'agy');
+    const agyScript = `#!/bin/sh
+exec "${process.execPath}" "${agyPath}.mjs" "$@"
+`;
+    const agyJs = `
+import { writeFileSync } from 'node:fs';
+import path from 'node:path';
+const pIdx = process.argv.indexOf('-p');
+const prompt = pIdx >= 0 ? (process.argv[pIdx + 1] ?? '') : '';
+const epochTag = process.env.ZEROGROK_CALLER_BOT_ID || 'none';
+writeFileSync(
+  path.join(${JSON.stringify(dataDir)}, 'agy-' + epochTag + '.json'),
+  JSON.stringify({
+    prompt,
+    peerCli: process.env.ZEROGROK_PEER_CLI ?? null,
+    parentRunId: process.env.ZEROGROK_PARENT_RUN_ID ?? null,
+    callerBotId: process.env.ZEROGROK_CALLER_BOT_ID ?? null,
+  }),
+  'utf8',
+);
+if (prompt.includes('HOLD_FOR_EP3')) {
+  console.log(JSON.stringify({ event: 'init', conversation_id: 'c-ep2', init: { model: 'gemini-4-neon-xhigh' } }));
+  setInterval(() => {}, 1000);
+} else {
+  console.log(JSON.stringify({ event: 'init', conversation_id: 'c-ep3', init: { model: 'gemini-4-neon-high' } }));
+  console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '\\x60\\x60\\x60zerogrok-handoff\\n{"status":"done","summary":"agy swapped ok","artifacts":[],"evidence":["ok"]}\\n\\x60\\x60\\x60' } }));
+}
+`;
+    await writeFile(agyPath, agyScript, { mode: 0o755 });
+    await writeFile(`${agyPath}.mjs`, agyJs, 'utf8');
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+    t.after(() => {
+      process.env.PATH = prevPath;
+    });
+
+    const store = new BotStore({ dataDir });
+    const registry = createDefaultAdapterRegistry();
+    const router = new BotRouter({ store, registry, zerogrokdBin: RELEASE_BIN });
+    t.after(() => router.shutdownAsync());
+
+    await store.createBot({
+      id: 'codex-ep1',
+      name: 'Codex Ep1',
+      agent: 'codex',
+      permissionMode: 'full',
+      routingPrompt: 'Slow codex',
+    });
+    await store.createBot({
+      id: 'peer-helper',
+      name: 'Peer Helper',
+      agent: 'codex',
+      permissionMode: 'full',
+      routingPrompt: 'Desktop helper',
+    });
+    await store.createBot({
+      id: 'agy-ep2',
+      name: 'Agy Ep2',
+      agent: 'antigravity',
+      model: 'gemini-4-neon-xhigh',
+      permissionMode: 'full',
+      allowedPeerIds: ['peer-helper'],
+      routingPrompt: 'Agy peer-capable worker',
+    });
+    await store.createBot({
+      id: 'agy-ep3',
+      name: 'Agy Ep3',
+      agent: 'antigravity',
+      model: 'gemini-4-neon-high',
+      permissionMode: 'full',
+      allowedPeerIds: ['peer-helper'],
+      routingPrompt: 'Agy final worker',
+    });
+
+    await assert.rejects(
+      () =>
+        router.dispatchBot({
+          botId: 'agy-ep2',
+          task: 'Should reject strict MCP handoff on non-bridge agy',
+          cwd: workspaceDir,
+          requireMcpHandoff: true,
+        }),
+      (err: unknown) => (err as { code?: string })?.code === 'invalid_request',
+    );
+
+    const ep1 = await router.dispatchBot({
+      botId: 'codex-ep1',
+      task: 'SLOW_HANG_EPOCH1',
+      context: 'USER_BASE_CTX',
+      cwd: workspaceDir,
+      writeScopeGlobs: ['allowed/**'],
+      waitMs: 0,
+    });
+    assert.ok(ep1.result.slotId);
+    for (let i = 0; i < 40; i += 1) {
+      if ((await store.getRun(ep1.result.runId))?.daemonRunId) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const swap2 = await router.hotSwapSlot({
+      slotId: ep1.result.slotId,
+      runId: ep1.result.runId,
+      newBotId: 'agy-ep2',
+      revisedTask: 'HOLD_FOR_EP3',
+      waitMs: 0,
+    });
+    assert.equal(swap2.epoch, 2);
+    for (let i = 0; i < 40; i += 1) {
+      if (existsSync(path.join(dataDir, 'agy-agy-ep2.json'))) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const swap3 = await router.hotSwapSlot({
+      slotId: ep1.result.slotId,
+      runId: swap2.newRunId,
+      newBotId: 'agy-ep3',
+      revisedTask: 'FINISH_EP3',
+      waitMs: 15_000,
+    });
+    assert.equal(swap3.epoch, 3);
+    assert.equal(swap3.status, 'completed');
+
+    const ep2Captured = JSON.parse(await readFile(path.join(dataDir, 'agy-agy-ep2.json'), 'utf8')) as {
+      prompt: string;
+      peerCli: string | null;
+      parentRunId: string | null;
+      callerBotId: string | null;
+    };
+    const ep3Captured = JSON.parse(await readFile(path.join(dataDir, 'agy-agy-ep3.json'), 'utf8')) as {
+      prompt: string;
+      peerCli: string | null;
+      parentRunId: string | null;
+      callerBotId: string | null;
+    };
+    assert.ok(ep2Captured.peerCli?.endsWith('peer.mjs') || ep2Captured.peerCli?.endsWith('peer.ts'));
+    assert.equal(ep2Captured.parentRunId, swap2.newRunId);
+    assert.equal(ep2Captured.callerBotId, 'agy-ep2');
+    assert.equal(ep3Captured.parentRunId, swap3.newRunId);
+    assert.equal(ep3Captured.callerBotId, 'agy-ep3');
+    assert.match(ep3Captured.prompt, /USER_BASE_CTX/);
+    assert.match(ep3Captured.prompt, /\[Task Contract\]/);
+    assert.match(ep3Captured.prompt, /allowed\/\*\*/);
+    assert.match(ep3Captured.prompt, /\[ZeroGrok Peer Bots\]/);
+    assert.match(ep3Captured.prompt, /```zerogrok-handoff/);
+    // Ensure ep.1 -> ep.2 -> ep.3 did NOT duplicate [ZeroGrok Child Execution] or [ZeroGrok Handoff Contract].
+    assert.equal(ep3Captured.prompt.split('[ZeroGrok Child Execution]').length - 1, 1);
+    assert.equal(ep3Captured.prompt.split('[ZeroGrok Handoff Contract]').length - 1, 1);
+
+    // Post-terminal failure hot-swap (after ep.1 exited and left activeRuns) must still retain baseContext + [Task Contract]
+    // and reject hot-swapping a requireMcpHandoff=true slot onto a non-bridge antigravity bot.
+    const failedStrict = await router.dispatchBot({
+      botId: 'codex-ep1',
+      task: 'FAIL_EPOCH1',
+      context: 'POST_FAIL_BASE_CTX',
+      cwd: workspaceDir,
+      writeScopeGlobs: ['scoped/**'],
+      requireMcpHandoff: true,
+      waitMs: 15_000,
+    });
+    assert.equal(failedStrict.result.status, 'failed');
+    assert.ok(failedStrict.result.slotId);
+    assert.equal(router.getActiveRunIds().includes(failedStrict.result.runId), false);
+
+    await assert.rejects(
+      () =>
+        router.hotSwapSlot({
+          slotId: failedStrict.result.slotId,
+          runId: failedStrict.result.runId,
+          newBotId: 'agy-ep3',
+          revisedTask: 'SHOULD_REJECT_NON_BRIDGE_SWAP',
+        }),
+      (err: unknown) => (err as { code?: string })?.code === 'invalid_request',
+    );
+
+    const failedNormal = await router.dispatchBot({
+      botId: 'codex-ep1',
+      task: 'FAIL_EPOCH1',
+      context: 'TERMINAL_SWAP_CTX',
+      cwd: workspaceDir,
+      writeScopeGlobs: ['after-fail/**'],
+      waitMs: 15_000,
+    });
+    assert.equal(failedNormal.result.status, 'failed');
+    assert.ok(failedNormal.result.slotId);
+    assert.equal(router.getActiveRunIds().includes(failedNormal.result.runId), false);
+
+    await store.createBot({
+      id: 'agy-post-fail',
+      name: 'Agy Post Fail',
+      agent: 'antigravity',
+      model: 'gemini-4-neon-high',
+      permissionMode: 'full',
+      allowedPeerIds: ['peer-helper'],
+      routingPrompt: 'Post-fail recovery worker',
+    });
+    const recoveredPostFail = await router.hotSwapSlot({
+      slotId: failedNormal.result.slotId,
+      runId: failedNormal.result.runId,
+      newBotId: 'agy-post-fail',
+      revisedTask: 'FINISH_AFTER_TERMINAL_FAIL',
+      waitMs: 15_000,
+    });
+    assert.equal(recoveredPostFail.status, 'completed');
+    const postFailCaptured = JSON.parse(
+      await readFile(path.join(dataDir, 'agy-agy-post-fail.json'), 'utf8'),
+    ) as { prompt: string };
+    assert.match(postFailCaptured.prompt, /TERMINAL_SWAP_CTX/);
+    assert.match(postFailCaptured.prompt, /\[Task Contract\]/);
+    assert.match(postFailCaptured.prompt, /after-fail\/\*\*/);
+  });
 });

@@ -257,5 +257,40 @@ describe('Adapter Shared Helpers', () => {
       }),
       [],
     );
+
+    // pi honors PI_CURSOR_CONTEXT for Cursor-backed models, while warning on non-Cursor or unspecified models.
+    assert.deepEqual(
+      collectPreflightWarnings({
+        agent: 'pi',
+        model: 'cursor/grok-4.7',
+        permissionMode: 'full',
+        contextWindow: '500k',
+        allowedPeerIds: ['bot-357868ec'],
+      }),
+      [],
+    );
+    assert.deepEqual(
+      collectPreflightWarnings({
+        agent: 'pi',
+        model: 'grok-4.7',
+        permissionMode: 'full',
+        contextWindow: '500k',
+      }),
+      [],
+    );
+    const piNonCursorWarnings = collectPreflightWarnings({
+      agent: 'pi',
+      model: 'gemini-app/gemini-neon',
+      permissionMode: 'full',
+      contextWindow: '500k',
+    });
+    assert.equal(piNonCursorWarnings.length, 1);
+    assert.match(piNonCursorWarnings[0], /contextWindow="500k"/);
+    const piNoModelWarnings = collectPreflightWarnings({
+      agent: 'pi',
+      permissionMode: 'full',
+      contextWindow: '500k',
+    });
+    assert.equal(piNoModelWarnings.length, 1);
   });
 });

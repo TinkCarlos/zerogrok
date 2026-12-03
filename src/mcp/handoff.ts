@@ -10,6 +10,7 @@ import {
   type HandoffArtifact,
   type HandoffEnvelope,
   type HandoffStatus,
+  type IsolationMode,
   type RunOutputRef,
 } from '../shared/types.ts';
 import {
@@ -57,11 +58,106 @@ function clampText(raw: string, maxChars: number): string {
   return maxChars <= 3 ? trimmed.slice(0, maxChars) : `${trimmed.slice(0, maxChars - 3)}...`;
 }
 
+export interface TaskContractPromptInput {
+  isolationMode?: IsolationMode;
+  writeScopeGlobs?: readonly string[];
+  forbiddenPatterns?: readonly string[];
+  objectiveGates?: readonly unknown[];
+  requireMcpHandoff?: boolean;
+}
+
+function formatObjectiveGateSummary(gate: unknown, index: number): string {
+  if (!gate || typeof gate !== 'object' || Array.isArray(gate)) {
+    return `gate#${index + 1}`;
+  }
+  const g = gate as Record<string, unknown>;
+  const id = typeof g.id === 'string' && g.id.trim() ? g.id.trim() : `gate#${index + 1}`;
+  const kind = typeof g.kind === 'string' ? g.kind : '';
+  switch (kind) {
+    case 'shell_command': {
+      const cmd = typeof g.cmd === 'string' ? g.cmd : '';
+      const args = Array.isArray(g.args)
+        ? g.args.filter((a): a is string => typeof a === 'string')
+        : [];
+      const fullCmd = [cmd, ...args].filter(Boolean).join(' ');
+      const exitCode = typeof g.expect_exit_code === 'number' ? g.expect_exit_code : 0;
+      return `${id} (shell: \`${fullCmd}\` -> exit ${exitCode})`;
+    }
+    case 'file_exists': {
+      const p = typeof g.path === 'string' ? g.path : '';
+      const minBytes = typeof g.min_bytes === 'number' && g.min_bytes > 0 ? `, >=${g.min_bytes}B` : '';
+      return `${id} (file_exists: ${p}${minBytes})`;
+    }
+    case 'file_contains_regex': {
+      const p = typeof g.path === 'string' ? g.path : '';
+      const pat = typeof g.pattern === 'string' ? g.pattern : '';
+      return `${id} (file_contains_regex: ${p} ~ /${pat}/)`;
+    }
+    case 'diff_non_empty': {
+      const globs = Array.isArray(g.path_globs)
+        ? g.path_globs.filter((s): s is string => typeof s === 'string' && s.length > 0)
+        : [];
+      return globs.length > 0
+        ? `${id} (diff_non_empty in ${globs.join(', ')})`
+        : `${id} (diff_non_empty)`;
+    }
+    case 'no_forbidden_changes':
+      return `${id} (no_forbidden_changes)`;
+    default:
+      return `${id}${kind ? ` (${kind})` : ''}`;
+  }
+}
+
+/**
+ * Builds the non-interactive child execution scope prompt for headless external CLI sessions,
+ * enforcing autonomous reversible choices, base-failure scoping, and explicit git/deploy authorization.
+ */
 export function buildChildExecutionScopePrompt(): string {
   return [
     '[ZeroGrok Child Execution]',
-    'Running inside ZeroGrok child session (ZEROGROK_CHILD_RUN=1). Execute only your assigned role and targeted verification; unless the task explicitly asks for them, skip global startup Lmemory lookups (lmemory_status / lmemory_ask), develop-closed-loop requirements gating / dual-reader review, and automatic multi-round self /code-review. Batch independent read/search calls to minimize round-trips.',
+    'Running inside ZeroGrok child session (ZEROGROK_CHILD_RUN=1). Execute only your assigned role and targeted verification; unless [Task] explicitly asks for them, skip global startup Lmemory lookups (lmemory_status / lmemory_ask), develop-closed-loop requirements gating / dual-reader review, and automatic multi-round self /code-review. Batch independent read/search calls to minimize round-trips.',
+    'Run non-interactively: never invoke user-question tools (such as ask_question); make reversible engineering choices autonomously and state them in summary, and submit status="blocked" with a concrete unblock action only for missing product decisions or unauthorized irreversible operations.',
+    'Report pre-existing unrelated base failures in openIssues in one line without widening scope, and never run git commit, git push, branch switches, or deployments unless explicitly authorized in [Task].',
   ].join('\n');
+}
+
+/**
+ * Renders zerogrokd TaskContract guardrails and objective verification gates into prompt context
+ * so workers see hard write boundaries and acceptance checks upfront; returns undefined when no guardrails apply.
+ */
+export function buildTaskContractPrompt(input: TaskContractPromptInput): string | undefined {
+  const writeGlobs = (input.writeScopeGlobs ?? []).map((g) => g.trim()).filter(Boolean);
+  const forbidden = (input.forbiddenPatterns ?? []).map((p) => p.trim()).filter(Boolean);
+  const gates = input.objectiveGates ?? [];
+  const requireMcp = input.requireMcpHandoff === true;
+
+  if (writeGlobs.length === 0 && forbidden.length === 0 && gates.length === 0 && !requireMcp) {
+    return undefined;
+  }
+
+  const lines = ['[Task Contract]'];
+  if (input.isolationMode) {
+    lines.push(`Isolation mode: ${input.isolationMode}.`);
+  }
+  if (writeGlobs.length > 0) {
+    lines.push(
+      `Allowed write paths (writes outside these globs are rejected at verification): ${writeGlobs.join(', ')}`,
+    );
+  }
+  if (forbidden.length > 0) {
+    lines.push(`Forbidden diff/content patterns: ${forbidden.join(', ')}`);
+  }
+  if (gates.length > 0) {
+    lines.push(
+      `Objective verification gates (must pass before completion): ${gates.map((g, i) => formatObjectiveGateSummary(g, i)).join('; ')}`,
+    );
+  }
+  if (requireMcp) {
+    lines.push(
+      'Strict handoff gate: must submit terminal handoff via MCP tool submit_handoff (text fallback rejected).',
+    );
+  }
+  return lines.join('\n');
 }
 
 export function buildHandoffContractPrompt(mode: 'mcp' | 'text', hasPeerTools: boolean): string {

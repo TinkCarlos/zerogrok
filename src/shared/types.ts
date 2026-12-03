@@ -554,13 +554,25 @@ export const ADAPTER_CAPABILITY_MATRIX: Record<AgentType, AdapterFeatureMatrix> 
   },
 };
 
+/**
+ * Collects static configuration degradation warnings against ADAPTER_CAPABILITY_MATRIX;
+ * exempts pi's Cursor-backed models (`cursor/*` or bare Cursor slugs) where PI_CURSOR_CONTEXT is honored.
+ */
 export function collectPreflightWarnings(
-  bot: Pick<BotConfig, 'agent' | 'permissionMode' | 'contextWindow' | 'reasoningEffort' | 'speedMode' | 'allowedPeerIds'>,
+  bot: Pick<
+    BotConfig,
+    'agent' | 'model' | 'permissionMode' | 'contextWindow' | 'reasoningEffort' | 'speedMode' | 'allowedPeerIds'
+  >,
 ): string[] {
   const matrix = ADAPTER_CAPABILITY_MATRIX[bot.agent];
   if (!matrix) return [];
   const warnings: string[] = [];
-  if (bot.contextWindow?.trim() && !matrix.supportsContextWindow) {
+  const modelTrimmed = bot.model?.trim() ?? '';
+  const piCursorSupportsContext =
+    bot.agent === 'pi' &&
+    Boolean(modelTrimmed) &&
+    (modelTrimmed.startsWith('cursor/') || !modelTrimmed.includes('/'));
+  if (bot.contextWindow?.trim() && !matrix.supportsContextWindow && !piCursorSupportsContext) {
     warnings.push(
       `contextWindow="${bot.contextWindow.trim()}" is not natively supported by ${bot.agent} CLI and will be ignored.`,
     );

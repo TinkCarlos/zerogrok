@@ -2987,4 +2987,60 @@ describe('BotRouter & AdapterRegistry', () => {
     });
     assert.equal(tooManyReads.success, false);
   });
+
+  it('injects text zerogrok-handoff contract on top-level non-chat non-bridge runs while keeping chat clean', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    const capturedContexts = new Map<string, string | undefined>();
+    const baseAgy = createMockAdapter('antigravity');
+    registry.register({
+      ...baseAgy,
+      async execute(bot, req) {
+        capturedContexts.set(bot.id, req.context);
+        return {
+          status: 'completed',
+          output: '```zerogrok-handoff\n{"status":"done","summary":"Reviewed cleanly","artifacts":[],"evidence":["rg -> 0"]}\n```',
+          stderr: '',
+          exitCode: 0,
+          commandPreview: 'agy -p',
+          enforcementNote: `agy:${bot.permissionMode}`,
+        };
+      },
+    });
+    const router = new BotRouter({ store, registry, zerogrokd: false });
+    const planBot = await store.createBot({
+      id: 'agy-plan-solo',
+      name: 'Agy Plan Solo',
+      agent: 'antigravity',
+      permissionMode: 'plan',
+      allowedPeerIds: [],
+      routingPrompt: 'Read-only review',
+    });
+    const fullSoloBot = await store.createBot({
+      id: 'agy-full-solo',
+      name: 'Agy Full Solo',
+      agent: 'antigravity',
+      permissionMode: 'full',
+      allowedPeerIds: [],
+      routingPrompt: 'Tech writing',
+    });
+    const chatBot = await store.createBot({
+      id: 'agy-chat-solo',
+      name: 'Agy Chat Solo',
+      agent: 'antigravity',
+      permissionMode: 'chat',
+      routingPrompt: 'Pure Q&A',
+    });
+
+    const planRes = await router.dispatchBot({ botId: planBot.id, task: 'Review diff', cwd: tmpDir });
+    assert.equal(planRes.result.handoff?.source, 'structured_text');
+    assert.match(capturedContexts.get(planBot.id) ?? '', /\[ZeroGrok Handoff Contract\]/);
+    assert.match(capturedContexts.get(planBot.id) ?? '', /```zerogrok-handoff/);
+
+    await router.dispatchBot({ botId: fullSoloBot.id, task: 'Write README', cwd: tmpDir });
+    assert.match(capturedContexts.get(fullSoloBot.id) ?? '', /\[ZeroGrok Handoff Contract\]/);
+
+    await router.dispatchBot({ botId: chatBot.id, task: 'Say hello', cwd: tmpDir });
+    assert.doesNotMatch(capturedContexts.get(chatBot.id) ?? '', /\[ZeroGrok Handoff Contract\]/);
+  });
 });

@@ -72,6 +72,7 @@ import {
   buildChildExecutionScopePrompt,
   buildFallbackHandoff,
   buildHandoffContractPrompt,
+  buildTaskContractPrompt,
   capPeerWaitPayload,
   compactRunForSummary,
   parseStructuredHandoffText,
@@ -564,9 +565,27 @@ export class BotRouter {
   private readonly rootCoordinatorEvents = new Map<string, CoordinatorTreeEvent[]>();
   private readonly rootCoordinatorWaiters = new Map<string, Set<() => void>>();
   private readonly autoRecoveringSlots = new Set<string>();
+  private readonly slotSwapMeta = new Map<
+    string,
+    { baseContext?: string; requireMcpHandoff?: boolean }
+  >();
   private readonly conversationIndex?: ConversationRunIndex;
   private acceptingRuns = true;
   private shutdownPromise?: Promise<void>;
+
+  private recordSlotSwapMeta(
+    slotId: string,
+    meta: { baseContext?: string; requireMcpHandoff?: boolean },
+  ): void {
+    if (!meta.baseContext && !meta.requireMcpHandoff) return;
+    if (this.slotSwapMeta.has(slotId)) {
+      this.slotSwapMeta.delete(slotId);
+    } else if (this.slotSwapMeta.size >= 500) {
+      const oldest = this.slotSwapMeta.keys().next().value;
+      if (oldest !== undefined) this.slotSwapMeta.delete(oldest);
+    }
+    this.slotSwapMeta.set(slotId, meta);
+  }
 
   constructor(deps: {
     store: BotStore;
@@ -1254,12 +1273,19 @@ export class BotRouter {
 
       let chosenBot: BotConfig | undefined;
       const settings = this.store.getPluginSettings();
+      const slotRequireMcpHandoff = Boolean(this.slotSwapMeta.get(slotId)?.requireMcpHandoff);
       for (const candId of candidateIds) {
         if (triedBotIds.has(candId)) continue;
         const cand = bots.find((b) => b.id === candId && b.enabled);
         if (!cand || !sourceBot) continue;
         if (PERMISSION_RANK[cand.permissionMode] > PERMISSION_RANK[sourceBot.permissionMode]) {
           continue;
+        }
+        if (slotRequireMcpHandoff) {
+          const candAdapter = this.registry.get(cand.agent);
+          if (!candAdapter?.mcpBridgeModes?.includes(cand.permissionMode)) {
+            continue;
+          }
         }
         try {
           this.requireDispatchAccess(candId, sourceRun.callerBotId, bots, settings);
@@ -1577,10 +1603,29 @@ export class BotRouter {
         'TaskContract guardrails/gates require zerogrokd daemon, which is unavailable or disabled.',
       );
     }
+    if (req.requireMcpHandoff === true && !bridgeSupported) {
+      throw new BotRouterError(
+        'invalid_request',
+        `requireMcpHandoff=true is not supported for ${bot.agent}:${bot.permissionMode} (adapter has no MCP bridge in this mode).`,
+      );
+    }
     const isolationMode = useZerogrokd
       ? this.resolveIsolationMode(bot.permissionMode, req.isolationMode)
       : undefined;
     const slotId = useZerogrokd ? (req.slotId?.trim() || `slot-${runId.slice(0, 12)}`) : undefined;
+
+    const contractPrompt = buildTaskContractPrompt({
+      isolationMode,
+      writeScopeGlobs: req.writeScopeGlobs,
+      forbiddenPatterns: req.forbiddenPatterns,
+      objectiveGates: req.objectiveGates,
+      requireMcpHandoff: req.requireMcpHandoff,
+    });
+    const baseContextParts: string[] = [];
+    if (effectiveContext?.trim()) baseContextParts.push(effectiveContext.trim());
+    if (contractPrompt) baseContextParts.push(contractPrompt);
+    const baseContextForSwap =
+      baseContextParts.length > 0 ? baseContextParts.join('\n\n') : undefined;
 
     const childScopePrompt = buildChildExecutionScopePrompt();
     if (bridgeSupported) {
@@ -1605,7 +1650,7 @@ export class BotRouter {
       };
       mcpBridgeSpec = await this.bridge.registerRun(binding, timeoutSec);
       const contextSections: string[] = [];
-      if (effectiveContext?.trim()) contextSections.push(effectiveContext.trim());
+      if (baseContextForSwap) contextSections.push(baseContextForSwap);
       contextSections.push(childScopePrompt);
       contextSections.push(buildMcpBridgeContext(allowedPeers, bot.id, mcpBridgeSpec.allowedToolNames));
       contextSections.push(buildHandoffContractPrompt('mcp', canCallPeers));
@@ -1623,7 +1668,7 @@ export class BotRouter {
         ZEROGROK_CALL_CHAIN: nextChain.join(','),
       };
       const contextSections: string[] = [];
-      if (effectiveContext?.trim()) contextSections.push(effectiveContext.trim());
+      if (baseContextForSwap) contextSections.push(baseContextForSwap);
       contextSections.push(childScopePrompt);
       if (allowedPeers.length > 0) {
         contextSections.push(buildPeerRosterContext(allowedPeers, bot.id, cwd));
@@ -1632,9 +1677,9 @@ export class BotRouter {
       effectiveContext = contextSections.join('\n\n');
     } else {
       const contextSections: string[] = [];
-      if (effectiveContext?.trim()) contextSections.push(effectiveContext.trim());
+      if (baseContextForSwap) contextSections.push(baseContextForSwap);
       contextSections.push(childScopePrompt);
-      if (isPeerCall) {
+      if (isPeerCall || bot.permissionMode !== 'chat') {
         contextSections.push(buildHandoffContractPrompt('text', false));
       }
       effectiveContext = contextSections.join('\n\n');
@@ -1774,8 +1819,14 @@ export class BotRouter {
       done: Promise.resolve(initialRecord),
       ...(slotId ? { slotId, slotEpoch: 1 } : {}),
       ...(isolationMode ? { isolationMode } : {}),
-      ...(req.context ? { baseContextForSwap: req.context } : {}),
+      ...(baseContextForSwap ? { baseContextForSwap } : {}),
     };
+    if (slotId) {
+      this.recordSlotSwapMeta(slotId, {
+        ...(baseContextForSwap ? { baseContext: baseContextForSwap } : {}),
+        ...(req.requireMcpHandoff === true ? { requireMcpHandoff: true } : {}),
+      });
+    }
 
     const queueEventsPersist = (events: readonly RunStreamEvent[]) => {
       if (events.length === 0) return;
@@ -2888,6 +2939,7 @@ export class BotRouter {
       this.rootCoordinatorWaiters.clear();
       this.rootCoordinatorEvents.clear();
       this.autoRecoveringSlots.clear();
+      this.slotSwapMeta.clear();
       await this.bridge.close();
       await this.zerogrokd?.shutdown().catch(() => {});
     }
@@ -2921,6 +2973,7 @@ export class BotRouter {
     this.rootCoordinatorWaiters.clear();
     this.rootCoordinatorEvents.clear();
     this.autoRecoveringSlots.clear();
+    this.slotSwapMeta.clear();
     void this.bridge.close();
     void this.zerogrokd?.shutdown().catch(() => {});
   }
@@ -3743,9 +3796,29 @@ export class BotRouter {
       (targetBot.permissionMode === 'agent' || targetBot.permissionMode === 'full'
         ? targetBot.allowedPeerIds === undefined || allowedPeers.length > 0
         : allowedPeers.length > 0);
+    const slotMeta = this.slotSwapMeta.get(slotId);
     const bridgeSupported = Boolean(targetAdapter.mcpBridgeModes?.includes(targetBot.permissionMode));
+    if (slotMeta?.requireMcpHandoff && !bridgeSupported) {
+      throw new BotRouterError(
+        'invalid_request',
+        `requireMcpHandoff=true on slot "${slotId}" is not supported for ${targetBot.agent}:${targetBot.permissionMode} (adapter has no MCP bridge in this mode).`,
+      );
+    }
+    const peerCliEnabled =
+      !bridgeSupported &&
+      canCallPeers &&
+      (targetBot.permissionMode === 'agent' || targetBot.permissionMode === 'full');
+    const isSwapPeerCall = Boolean(sourceRun.parentRunId || sourceRun.callerBotId || callDepth > 0);
 
-    let effectiveContext = oldEntry?.baseContextForSwap;
+    const baseContext = oldEntry?.baseContextForSwap ?? slotMeta?.baseContext;
+    if (baseContext || slotMeta?.requireMcpHandoff) {
+      this.recordSlotSwapMeta(slotId, {
+        ...(baseContext ? { baseContext } : {}),
+        ...(slotMeta?.requireMcpHandoff ? { requireMcpHandoff: true } : {}),
+      });
+    }
+    let effectiveContext: string;
+    let peerEnv: Record<string, string> | undefined;
     let mcpBridgeSpec: AdapterMcpBridgeSpec | undefined;
     let submitHandoff: ((handoff: HandoffEnvelope) => Promise<void>) | undefined;
     const childScopePrompt = buildChildExecutionScopePrompt();
@@ -3768,15 +3841,39 @@ export class BotRouter {
       };
       mcpBridgeSpec = await this.bridge.registerRun(binding, MAX_BRIDGE_TIMEOUT_SEC);
       const parts: string[] = [];
-      if (effectiveContext?.trim()) parts.push(effectiveContext.trim());
+      if (baseContext?.trim()) parts.push(baseContext.trim());
       parts.push(childScopePrompt);
       parts.push(buildMcpBridgeContext(allowedPeers, targetBot.id, mcpBridgeSpec.allowedToolNames));
       parts.push(buildHandoffContractPrompt('mcp', canCallPeers));
       effectiveContext = parts.join('\n\n');
-    } else if (effectiveContext?.trim()) {
-      effectiveContext = `${effectiveContext.trim()}\n\n${childScopePrompt}`;
+    } else if (peerCliEnabled) {
+      peerEnv = {
+        AGENT_BOTS_DATA_DIR: this.store.dataDir,
+        ZEROGROK_PEER_CLI: resolvePeerCliPath(),
+        ZEROGROK_NODE_BIN: process.execPath,
+        ZEROGROK_PARENT_RUN_ID: newRunId,
+        ZEROGROK_ROOT_RUN_ID: rootRunId,
+        ...(sourceRun.conversationId ? { ZEROGROK_CONVERSATION_ID: sourceRun.conversationId } : {}),
+        ZEROGROK_CALLER_BOT_ID: targetBot.id,
+        ZEROGROK_CALL_DEPTH: String(callDepth),
+        ZEROGROK_CALL_CHAIN: callChain.join(','),
+      };
+      const parts: string[] = [];
+      if (baseContext?.trim()) parts.push(baseContext.trim());
+      parts.push(childScopePrompt);
+      if (allowedPeers.length > 0) {
+        parts.push(buildPeerRosterContext(allowedPeers, targetBot.id, executionCwd));
+      }
+      parts.push(buildHandoffContractPrompt('text', allowedPeers.length > 0));
+      effectiveContext = parts.join('\n\n');
     } else {
-      effectiveContext = childScopePrompt;
+      const parts: string[] = [];
+      if (baseContext?.trim()) parts.push(baseContext.trim());
+      parts.push(childScopePrompt);
+      if (isSwapPeerCall || targetBot.permissionMode !== 'chat') {
+        parts.push(buildHandoffContractPrompt('text', false));
+      }
+      effectiveContext = parts.join('\n\n');
     }
 
     const effectiveBot: BotConfig = { ...targetBot };
@@ -3820,6 +3917,7 @@ export class BotRouter {
           args: wrapped.args,
           env: {
             ZEROGROK_CHILD_RUN: '1',
+            ...(peerEnv ?? {}),
             ...(inv.env ?? {}),
           },
           ...(inv.stdin !== undefined ? { stdinPrompt: inv.stdin } : {}),
@@ -3932,7 +4030,7 @@ export class BotRouter {
       slotEpoch: swapResp.fencing.epoch,
       daemonRunId: swapResp.newRunId,
       isolationMode,
-      ...(effectiveContext ? { baseContextForSwap: effectiveContext } : {}),
+      ...(baseContext ? { baseContextForSwap: baseContext } : {}),
     };
 
     const queueEvents = (events: readonly RunStreamEvent[]) => {

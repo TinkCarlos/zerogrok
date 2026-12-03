@@ -324,4 +324,46 @@ describe('Handoff envelope & output spillover', () => {
     );
     assert.ok(eighteenUuidNodes.results.every((r) => r.handoff?.summary.startsWith('节点摘要-')));
   });
+
+  it('builds non-interactive child scope prompt and renders TaskContract guardrails only when present', async () => {
+    const { buildChildExecutionScopePrompt, buildTaskContractPrompt } = await import(
+      '../../../src/mcp/handoff.ts'
+    );
+    const childScope = buildChildExecutionScopePrompt();
+    assert.ok(childScope.startsWith('[ZeroGrok Child Execution]\n'));
+    assert.match(childScope, /never invoke user-question tools \(such as ask_question\)/);
+    assert.match(childScope, /Report pre-existing unrelated base failures in openIssues/);
+    assert.match(childScope, /never run git commit, git push, branch switches, or deployments/);
+
+    assert.equal(buildTaskContractPrompt({ isolationMode: 'cow' }), undefined);
+    assert.equal(
+      buildTaskContractPrompt({ writeScopeGlobs: ['  '], forbiddenPatterns: [], objectiveGates: [] }),
+      undefined,
+    );
+
+    const rendered = buildTaskContractPrompt({
+      isolationMode: 'cow',
+      writeScopeGlobs: ['src/mcp/**', 'tests/unit/**'],
+      forbiddenPatterns: ['console\\.log'],
+      requireMcpHandoff: true,
+      objectiveGates: [
+        { kind: 'shell_command', id: 'typecheck', cmd: 'npm', args: ['run', 'typecheck'], expect_exit_code: 0 },
+        { kind: 'file_exists', id: 'manifest', path: 'dist/build-manifest.json', min_bytes: 10 },
+        { kind: 'file_contains_regex', id: 'hdr', path: 'README.md', pattern: '^# ZeroGrok' },
+        { kind: 'diff_non_empty', id: 'touched', path_globs: ['src/**'] },
+        { kind: 'no_forbidden_changes', id: 'clean' },
+      ],
+    });
+    assert.ok(rendered);
+    assert.ok(rendered.startsWith('[Task Contract]\n'));
+    assert.match(rendered, /Isolation mode: cow\./);
+    assert.match(rendered, /src\/mcp\/\*\*, tests\/unit\/\*\*/);
+    assert.match(rendered, /Forbidden diff\/content patterns: console\\\.log/);
+    assert.match(rendered, /typecheck \(shell: `npm run typecheck` -> exit 0\)/);
+    assert.match(rendered, /manifest \(file_exists: dist\/build-manifest\.json, >=10B\)/);
+    assert.match(rendered, /hdr \(file_contains_regex: README\.md ~ \/\^# ZeroGrok\/\)/);
+    assert.match(rendered, /touched \(diff_non_empty in src\/\*\*\)/);
+    assert.match(rendered, /clean \(no_forbidden_changes\)/);
+    assert.match(rendered, /submit_handoff/);
+  });
 });

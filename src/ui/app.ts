@@ -3302,6 +3302,7 @@ export async function mountManagerApp(
         .filter(Boolean);
       const warnings = collectPreflightWarnings({
         agent: form.agent,
+        model: form.model || undefined,
         permissionMode: form.permissionMode,
         contextWindow: form.contextWindow || undefined,
         reasoningEffort: form.reasoningEffort || undefined,
@@ -3581,6 +3582,7 @@ export async function mountManagerApp(
     modelInput.addEventListener('input', () => {
       form.model = modelInput.value;
       syncFormVariantFromModel(catalog, form);
+      syncFormPreflight();
     });
     modelInput.addEventListener('change', () => {
       form.model = modelInput.value;
