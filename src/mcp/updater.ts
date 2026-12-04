@@ -332,7 +332,7 @@ export class PluginUpdater {
     this.pluginRoot = path.resolve(options.pluginRoot);
     const manifest = readInstalledManifest(this.pluginRoot);
     this.packageName = options.packageName ?? (manifest.name === 'antigravity-agent-bots' ? 'zerogrok' : manifest.name) ?? 'zerogrok';
-    this.currentVersion = options.currentVersion ?? manifest.version ?? '0.1.4';
+    this.currentVersion = options.currentVersion ?? manifest.version ?? '0.1.5';
     this.registryUrl = (options.registryUrl ?? process.env.ZEROGROK_NPM_REGISTRY?.trim() ?? DEFAULT_REGISTRY_URL).replace(/\/+$/, '');
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.getActiveRunCount = options.getActiveRunCount;

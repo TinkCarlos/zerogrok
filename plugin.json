@@ -1,8 +1,8 @@
 {
   "name": "zerogrok",
   "displayName": "ZeroGrok",
-  "version": "0.1.4",
-  "description": "ZeroGrok: orchestrate external coding agent CLIs (codex, pi, cursor, opencode, antigravity, acp) with isolated CoW sandboxes, 0-token contract gates, bypass slot hot-swap, and a live multi-agent cockpit.",
+  "version": "0.1.5",
+  "description": "ZeroGrok: orchestrate external coding agent CLIs (codex, pi, cursor, opencode, claude, antigravity, acp) with isolated CoW sandboxes, 0-token contract gates, bypass slot hot-swap, and a live multi-agent cockpit.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the ZeroGrok manager to configure external agent bots",

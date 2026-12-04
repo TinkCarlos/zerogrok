@@ -1815,6 +1815,14 @@ export async function mountManagerApp(
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
+  function formatLocalTimestamp(iso: string): string {
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return iso.slice(0, 19).replace('T', ' ');
+    const d = new Date(ms);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${formatClockTime(ms)}`;
+  }
+
   async function loadHealth(): Promise<void> {
     if (healthInFlight) return healthInFlight;
     state.healthRefreshing = true;
@@ -10393,7 +10401,7 @@ export async function mountManagerApp(
         : null,
       el('div', { className: 'update-meta-line' }, [
         el('span', {}, [s.lastCheckedLabel]),
-        el('strong', {}, [updateStatus?.checkedAt ? updateStatus.checkedAt.slice(0, 19).replace('T', ' ') : s.neverChecked]),
+        el('strong', {}, [updateStatus?.checkedAt ? formatLocalTimestamp(updateStatus.checkedAt) : s.neverChecked]),
       ]),
       el('div', { className: 'update-meta-line' }, [
         el('span', {}, [s.phaseLabels[phase] ?? phase]),
@@ -10624,7 +10632,7 @@ export async function mountManagerApp(
       createBrandIcon(doc),
       el('h1', { className: 'app-title' }, [t.appTitle]),
       displayVersion
-        ? el('span', { className: 'app-version', 'data-role': 'app-version' }, [`v${displayVersion}`])
+        ? el('span', { className: 'app-version', 'data-role': 'app-version', title: `ZeroGrok v${displayVersion}` }, [`v${displayVersion}`])
         : null,
     ]);
 
@@ -11324,7 +11332,7 @@ function autoBoot(): void {
   }
 
   const isStandaloneWindow = typeof window.parent !== 'undefined' && window.parent === window;
-  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.4' }, {});
+  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.5' }, {});
   void mountManagerApp(root, app, { standalone: isStandaloneWindow });
 }
 
