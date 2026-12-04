@@ -9078,4 +9078,263 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       bridge.onteardown?.({} as never, {} as never);
     }
   });
+
+  it('auto hot-swaps UI on background uiBuildId change when idle, defers while modal open, and reloads even when restartRequired', async () => {
+    const g = globalThis as { __ZEROGROK_HOT_SWAP__?: Record<string, unknown> };
+    delete g.__ZEROGROK_HOT_SWAP__;
+
+    const makeDom = (initialBuildId: string, onScriptAppend: (text: string) => void) => {
+      const doc = new FakeDocument();
+      const head = doc.createElement('head');
+      const body = doc.createElement('body');
+      const meta = doc.createElement('meta');
+      meta.setAttribute('name', 'zerogrok-ui-build');
+      meta.setAttribute('content', initialBuildId);
+      const styleEl = doc.createElement('style');
+      styleEl.textContent = 'body{color:v1}';
+      head.appendChild(meta);
+      head.appendChild(styleEl);
+      const origCreate = doc.createElement.bind(doc);
+      const docWithDom = Object.assign(doc, {
+        head,
+        body,
+        querySelector(sel: string) {
+          if (sel === 'meta[name="zerogrok-ui-build"]') return meta;
+          if (sel === 'style') return styleEl;
+          return null;
+        },
+        removeEventListener() {},
+        createElement(tag: string) {
+          return origCreate(tag);
+        },
+      });
+      const origAppend = body.appendChild.bind(body);
+      body.appendChild = (child: FakeElement | FakeTextNode) => {
+        const out = origAppend(child);
+        if (child instanceof FakeElement && child.tagName === 'SCRIPT') {
+          onScriptAppend(child.textContent);
+        }
+        return out;
+      };
+      return { doc: docWithDom, meta, styleEl };
+    };
+
+    const newHtml = `<!doctype html><html><head><meta name="zerogrok-ui-build" content="ui-v2"><style>body{color:v2}</style></head><body><main id="app"></main><script>/* __ZEROGROK_HOT_SWAP__ */</script></body></html>`;
+
+    let serverUiBuildId = 'ui-v1';
+    let pluginVersion = '0.1.2';
+    let mountedSecond: Awaited<ReturnType<typeof mountManagerApp>> | undefined;
+    let swapChunksRead = 0;
+    let reloadCalls = 0;
+    let root!: FakeElement;
+    const env = makeDom('ui-v1', () => {
+      const payload = g.__ZEROGROK_HOT_SWAP__ as {
+        bridge: McpAppBridge;
+        view: 'bots' | 'runs' | 'health' | 'live';
+        locale: 'en' | 'zh';
+        banner?: { kind: 'info' | 'warn' | 'error'; text: unknown };
+      };
+      delete g.__ZEROGROK_HOT_SWAP__;
+      void mountManagerApp(root as unknown as HTMLElement, payload.bridge, {
+        initialView: payload.view,
+        initialLocale: payload.locale,
+        alreadyConnected: true,
+        initialBanner: payload.banner as never,
+      }).then((m) => {
+        mountedSecond = m;
+      });
+    });
+    root = env.doc.createElement('div');
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ locale: 'zh-CN' }),
+      getHostCapabilities: () => ({}),
+      callServerTool: async (params) => {
+        if (params.name === 'bots_list') {
+          return jsonRes({
+            bots: [],
+            pluginEnabled: true,
+            buildId: serverUiBuildId === 'ui-v2' ? 'b2' : 'b1',
+            uiBuildId: serverUiBuildId,
+            pluginVersion,
+          });
+        }
+        if (params.name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (params.name === 'bots_run_history') return jsonRes({ runs: [] });
+        if (params.name === 'bots_read_ui_chunk') {
+          swapChunksRead += 1;
+          return jsonRes({ uiBuildId: 'ui-v2', chunkIndex: 0, totalChunks: 1, chunk: newHtml });
+        }
+        if (params.name === 'bots_install_update') {
+          return jsonRes({
+            packageName: 'zerogrok',
+            currentVersion: '0.1.3',
+            updateAvailable: false,
+            autoUpdate: true,
+            phase: 'restart_required',
+            reloadRequired: true,
+            restartRequired: true,
+          });
+        }
+        if (params.name === 'bots_reload') {
+          reloadCalls += 1;
+          return jsonRes({ reloaded: true, buildId: 'b2', uiBuildId: 'ui-v1', cancelledRunsCount: 0 });
+        }
+        return jsonRes({});
+      },
+    };
+
+    const controller = await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
+    await flushMicrotasks();
+
+    // Open Settings modal -> background uiBuildId change defers hot-swap without interrupting modal
+    root.querySelector('[data-action="open-settings"]')!.click();
+    await flushMicrotasks();
+    serverUiBuildId = 'ui-v2';
+    pluginVersion = '0.1.3';
+    await controller.refreshAll();
+    assert.equal(swapChunksRead, 0, 'Does not hot-swap while settings modal is open');
+
+    // Close settings -> deferred hot-swap resumes automatically on monotonic ui-v1 -> ui-v2 transition
+    root.querySelector('[data-action="close-settings"]')!.click();
+    await waitFor(() => Boolean(mountedSecond) && env.meta.getAttribute('content') === 'ui-v2', 'Auto hot-swapped UI immediately after closing deferred modal');
+    assert.equal(swapChunksRead, 1);
+    assert.equal(env.styleEl.textContent, 'body{color:v2}');
+    assert.match(root.textContent, /自动热更新至 v0\.1\.3/);
+
+    // TOCTOU guard: if modal opens while chunk fetch is in flight, hot-swap aborts cleanly without mutating DOM, then retries when closed
+    let chunkGate: (() => void) | undefined;
+    let toctouSwaps = 0;
+    let toctouEnv!: ReturnType<typeof makeDom>;
+    let toctouRoot!: FakeElement;
+    let toctouMountedSecond: Awaited<ReturnType<typeof mountManagerApp>> | undefined;
+    let toctouUiBuildId = 'ui-v1';
+    toctouEnv = makeDom('ui-v1', () => {
+      const payload = g.__ZEROGROK_HOT_SWAP__ as {
+        bridge: McpAppBridge;
+        view: 'bots' | 'runs' | 'health' | 'live';
+        locale: 'en' | 'zh';
+        banner?: { kind: 'info' | 'warn' | 'error'; text: unknown };
+      };
+      delete g.__ZEROGROK_HOT_SWAP__;
+      void mountManagerApp(toctouRoot as unknown as HTMLElement, payload.bridge, {
+        initialView: payload.view,
+        initialLocale: payload.locale,
+        alreadyConnected: true,
+        initialBanner: payload.banner as never,
+      }).then((m) => {
+        toctouMountedSecond = m;
+      });
+    });
+    toctouRoot = toctouEnv.doc.createElement('div');
+    const toctouBridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ locale: 'zh-CN' }),
+      getHostCapabilities: () => ({}),
+      callServerTool: async (params) => {
+        if (params.name === 'bots_list') {
+          return jsonRes({ bots: [], pluginEnabled: true, buildId: 'b1', uiBuildId: toctouUiBuildId, pluginVersion: '0.1.3' });
+        }
+        if (params.name === 'bots_read_ui_chunk') {
+          toctouSwaps += 1;
+          if (toctouSwaps === 1) {
+            await new Promise<void>((resolve) => { chunkGate = resolve; });
+          }
+          return jsonRes({ uiBuildId: 'ui-v2', chunkIndex: 0, totalChunks: 1, chunk: newHtml });
+        }
+        if (params.name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (params.name === 'bots_run_history') return jsonRes({ runs: [] });
+        return jsonRes({});
+      },
+    };
+    const toctouController = await mountManagerApp(toctouRoot as unknown as HTMLElement, toctouBridge, { initialView: 'bots', initialLocale: 'zh' });
+    await flushMicrotasks();
+    toctouUiBuildId = 'ui-v2';
+    await toctouController.refreshAll();
+    assert.equal(toctouSwaps, 1);
+    // Open settings while first chunk fetch is still pending, then let chunk resolve
+    toctouRoot.querySelector('[data-action="open-settings"]')!.click();
+    await flushMicrotasks();
+    chunkGate!();
+    await flushMicrotasks();
+    assert.equal(toctouMountedSecond, undefined, 'Does not dispose or mount over open modal after async chunk resolves');
+    assert.equal(toctouEnv.meta.getAttribute('content'), 'ui-v1');
+    // Closing modal triggers retry and completes swap
+    toctouRoot.querySelector('[data-action="close-settings"]')!.click();
+    await waitFor(() => Boolean(toctouMountedSecond) && toctouEnv.meta.getAttribute('content') === 'ui-v2', 'Retries and completes hot-swap after mid-flight deferral');
+    assert.equal(toctouSwaps, 2);
+
+    // Manual install with restartRequired=true calls bots_reload immediately and keeps restartRequiredHint visible in Settings
+    let restartReloaded = false;
+    const bridgeInstall: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ locale: 'zh-CN' }),
+      getHostCapabilities: () => ({}),
+      callServerTool: async (params) => {
+        if (params.name === 'bots_list') {
+          return jsonRes({
+            bots: [],
+            pluginEnabled: true,
+            buildId: restartReloaded ? 'b2' : 'b1',
+            uiBuildId: 'ui-v1',
+            pluginVersion: restartReloaded ? '0.1.3' : '0.1.2',
+            updateStatus: restartReloaded
+              ? {
+                  packageName: 'zerogrok',
+                  currentVersion: '0.1.3',
+                  updateAvailable: false,
+                  autoUpdate: true,
+                  phase: 'restart_required',
+                  reloadRequired: false,
+                  restartRequired: true,
+                }
+              : {
+                  packageName: 'zerogrok',
+                  currentVersion: '0.1.2',
+                  latestVersion: '0.1.3',
+                  updateAvailable: true,
+                  autoUpdate: true,
+                  phase: 'available',
+                },
+          });
+        }
+        if (params.name === 'bots_install_update') {
+          return jsonRes({
+            packageName: 'zerogrok',
+            currentVersion: '0.1.3',
+            updateAvailable: false,
+            autoUpdate: true,
+            phase: 'restart_required',
+            reloadRequired: true,
+            restartRequired: true,
+          });
+        }
+        if (params.name === 'bots_reload') {
+          reloadCalls += 1;
+          restartReloaded = true;
+          return jsonRes({ reloaded: true, buildId: 'b2', uiBuildId: 'ui-v1', cancelledRunsCount: 0 });
+        }
+        if (params.name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (params.name === 'bots_run_history') return jsonRes({ runs: [] });
+        return jsonRes({});
+      },
+    };
+    const root2 = new FakeDocument().createElement('div');
+    await mountManagerApp(root2 as unknown as HTMLElement, bridgeInstall, { initialView: 'bots', initialLocale: 'zh' });
+    await flushMicrotasks();
+    root2.querySelector('[data-action="open-settings"]')!.click();
+    await flushMicrotasks();
+    root2.querySelector('[data-action="install-update"]')!.click();
+    await waitFor(() => reloadCalls === 1, 'install-update calls bots_reload even when restartRequired is true');
+    root2.querySelector('[data-action="open-settings"]')!.click();
+    await flushMicrotasks();
+    assert.match(
+      root2.querySelector('[data-role="update-status-card"]')?.textContent ?? '',
+      /新版界面与运行时已可热重载直接使用.*下次刷新或重启 Antigravity MCP 服务时生效/,
+    );
+
+    bridge.onteardown?.({} as never, {} as never);
+    toctouBridge.onteardown?.({} as never, {} as never);
+    bridgeInstall.onteardown?.({} as never, {} as never);
+  });
 });

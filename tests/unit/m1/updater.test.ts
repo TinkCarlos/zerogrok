@@ -200,4 +200,65 @@ describe('PluginUpdater (npm auto-update)', () => {
     assert.equal(res.phase, 'error');
     assert.match(res.error ?? '', /symlink/i);
   });
+
+  it('invokes onAutoUpdateApplied only on applied/restart_required and preserves initialRestartRequired', async () => {
+    const pluginRoot = path.join(tmpDir, 'installed');
+    await createSamplePluginDir(pluginRoot, '0.1.0');
+
+    const pkgSrcRoot = path.join(tmpDir, 'pkg-cb/package');
+    await createSamplePluginDir(pkgSrcRoot, '0.2.0', 'console.log("server v1");\n', 'export const v = 2;\n');
+    const tgzPath = path.join(tmpDir, 'cb.tgz');
+    execFileSync('tar', ['-czf', tgzPath, '-C', path.join(tmpDir, 'pkg-cb'), 'package']);
+    const tgzBytes = await readFile(tgzPath);
+    const sha512 = `sha512-${crypto.createHash('sha512').update(tgzBytes).digest('base64')}`;
+
+    let activeRuns = 1;
+    const appliedEvents: Array<{ phase: string; currentVersion: string; restartRequired?: boolean }> = [];
+    const fetchImpl: typeof fetch = async (url) => {
+      if (String(url).endsWith('/latest')) {
+        return new Response(JSON.stringify({
+          version: '0.2.0',
+          dist: { tarball: 'https://registry.npmjs.org/zerogrok/-/zerogrok-0.2.0.tgz', integrity: sha512 },
+        }), { status: 200 });
+      }
+      return new Response(tgzBytes, { status: 200 });
+    };
+
+    const updater = new PluginUpdater({
+      pluginRoot,
+      registryUrl: 'https://registry.npmjs.org',
+      fetchImpl,
+      getActiveRunCount: () => activeRuns,
+      getAutoUpdateEnabled: () => true,
+      initialRestartRequired: true,
+      onAutoUpdateApplied: (status) => {
+        appliedEvents.push({
+          phase: status.phase,
+          currentVersion: status.currentVersion,
+          restartRequired: status.restartRequired,
+        });
+      },
+    });
+    assert.equal(updater.getStatus().phase, 'idle');
+    assert.equal(updater.getStatus().restartRequired, true);
+
+    // Blocked by active runs -> staged, must not invoke onAutoUpdateApplied yet
+    const staged = await updater.triggerAutoUpdateIfEnabled();
+    assert.equal(staged?.phase, 'staged');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(appliedEvents.length, 0);
+
+    // Once idle -> applies update and invokes onAutoUpdateApplied asynchronously
+    activeRuns = 0;
+    const applied = await updater.triggerAutoUpdateIfEnabled();
+    assert.equal(applied?.phase, 'applied');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(appliedEvents, [{ phase: 'applied', currentVersion: '0.2.0', restartRequired: false }]);
+
+    // Already up to date -> does not invoke callback again
+    const upToDate = await updater.triggerAutoUpdateIfEnabled();
+    assert.equal(upToDate?.phase, 'up_to_date');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(appliedEvents.length, 1);
+  });
 });

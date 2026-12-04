@@ -127,6 +127,8 @@ export interface PluginUpdaterOptions {
   getAutoUpdateEnabled: () => boolean;
   pollIntervalMs?: number;
   initialDelayMs?: number;
+  initialRestartRequired?: boolean;
+  onAutoUpdateApplied?: (status: PluginUpdateStatus) => void | Promise<void>;
 }
 
 function readInstalledManifest(pluginRoot: string): { name?: string; version?: string } {
@@ -304,6 +306,7 @@ export class PluginUpdater {
   private readonly getAutoUpdateEnabled: () => boolean;
   private readonly pollIntervalMs: number;
   private readonly initialDelayMs: number;
+  private readonly onAutoUpdateApplied?: (status: PluginUpdateStatus) => void | Promise<void>;
 
   private currentVersion: string;
   private latestVersion?: string;
@@ -329,13 +332,17 @@ export class PluginUpdater {
     this.pluginRoot = path.resolve(options.pluginRoot);
     const manifest = readInstalledManifest(this.pluginRoot);
     this.packageName = options.packageName ?? (manifest.name === 'antigravity-agent-bots' ? 'zerogrok' : manifest.name) ?? 'zerogrok';
-    this.currentVersion = options.currentVersion ?? manifest.version ?? '0.1.3';
+    this.currentVersion = options.currentVersion ?? manifest.version ?? '0.1.4';
     this.registryUrl = (options.registryUrl ?? process.env.ZEROGROK_NPM_REGISTRY?.trim() ?? DEFAULT_REGISTRY_URL).replace(/\/+$/, '');
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.getActiveRunCount = options.getActiveRunCount;
     this.getAutoUpdateEnabled = options.getAutoUpdateEnabled;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.initialDelayMs = options.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS;
+    this.onAutoUpdateApplied = options.onAutoUpdateApplied;
+    if (options.initialRestartRequired) {
+      this.restartRequired = true;
+    }
   }
 
   getStatus(): PluginUpdateStatus {
@@ -547,7 +554,18 @@ export class PluginUpdater {
     const status = await this.checkForUpdate();
     if (this.disposed || !this.getAutoUpdateEnabled()) return status;
     if (status.updateAvailable) {
-      return this.downloadAndInstallUpdate({ forceWhileBusy: false });
+      const applied = await this.downloadAndInstallUpdate({ forceWhileBusy: false });
+      if (
+        !this.disposed &&
+        (applied.phase === 'applied' || applied.phase === 'restart_required') &&
+        this.onAutoUpdateApplied
+      ) {
+        const cb = this.onAutoUpdateApplied;
+        queueMicrotask(() => {
+          void Promise.resolve(cb(applied)).catch(() => {});
+        });
+      }
+      return applied;
     }
     return status;
   }

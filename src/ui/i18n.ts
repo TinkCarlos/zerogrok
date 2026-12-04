@@ -46,6 +46,7 @@ export interface UiMessages {
   reloadFailedBanner: (detail: string) => string;
   legacyMcpStatusBanner: string;
   uiBuildMismatchBanner: (serverUiBuildId: string) => string;
+  uiAutoUpdatedBanner: (version?: string) => string;
   langSwitchAriaLabel: string;
   langLabelEn: string;
   langLabelZh: string;
@@ -677,6 +678,8 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
     reloadFailedBanner: (detail) => `Reload failed: ${detail}`,
     legacyMcpStatusBanner: 'This panel is connected to a stale MCP tool cache (the Enable ZeroGrok switch pauses dispatches and cannot restart the host process). Click Refresh in Antigravity MCP Servers, or under Plugins → ZeroGrok turn the host plugin off and back on once, then click Refresh here; after activation, use Reload to update without restarting.',
     uiBuildMismatchBanner: (serverUiBuildId) => `A newer ZeroGrok UI (${serverUiBuildId}) is active on the server. Close and reopen this panel to load the updated UI.`,
+    uiAutoUpdatedBanner: (version) =>
+      version ? `ZeroGrok updated to v${version} and reloaded automatically.` : 'ZeroGrok updated and reloaded automatically.',
     langSwitchAriaLabel: 'Language',
     langLabelEn: 'EN',
     langLabelZh: '中文',
@@ -1114,7 +1117,7 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
         error: 'Update error',
       },
       activeBlockingHint: (count) => `${count} active run(s) blocked auto-apply. Finish runs or click Install Now.`,
-      restartRequiredHint: 'Server shell or hooks changed; reload/restart Antigravity MCP server to activate all changes.',
+      restartRequiredHint: 'UI & runtime hot-reload immediately; shell or hook changes take effect after refreshing/restarting the Antigravity MCP server.',
       concurrencyTitle: 'Concurrency Limits',
       maxPerBotLabel: 'Per-Bot Limit (1-5)',
       maxGlobalLabel: 'Global Limit (1-50)',
@@ -1167,6 +1170,8 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
     reloadFailedBanner: (detail) => `重载失败：${detail}`,
     legacyMcpStatusBanner: '当前面板仍连着升级前的旧版 MCP 工具缓存（右上角「启用 ZeroGrok」用于暂停派单，无法重启宿主进程）。请在 Antigravity 的「MCP Servers → Manage MCP Servers」点击 Refresh，或在「插件 → ZeroGrok」用宿主开关关闭再开启一次；完成后点面板「刷新」即可恢复，后续更新直接用「重新加载」无需重启。',
     uiBuildMismatchBanner: (serverUiBuildId) => `服务端已加载新版界面（${serverUiBuildId}），请关闭并重新打开此面板以更新界面。`,
+    uiAutoUpdatedBanner: (version) =>
+      version ? `ZeroGrok 已自动热更新至 v${version} 并生效。` : 'ZeroGrok 已自动热更新并生效。',
     langSwitchAriaLabel: '切换语言',
     langLabelEn: 'EN',
     langLabelZh: '中文',
@@ -1630,7 +1635,7 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
         error: '更新失败',
       },
       activeBlockingHint: (count) => `当前有 ${count} 个任务运行中，已暂缓覆盖；可等待完成或手动立即应用。`,
-      restartRequiredHint: '本次更新包含服务端壳层或 Hook 变更，需刷新或重启 Antigravity MCP 服务。',
+      restartRequiredHint: '新版界面与运行时已可热重载直接使用；因含服务端壳层或 Hook 变更，该部分将在下次刷新或重启 Antigravity MCP 服务时生效。',
       concurrencyTitle: '并发上限',
       maxPerBotLabel: '单 Bot 并发 (1-5)',
       maxGlobalLabel: '全局总并发 (1-50)',

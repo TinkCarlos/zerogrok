@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import http from 'node:http';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
@@ -15,6 +20,7 @@ import {
   type CallToolResult,
 } from '@modelcontextprotocol/sdk/types.js';
 import { INLINE_CARD_RESOURCE_URI, UI_RESOURCE_URI, buildManifest, fingerprintUi, withUiBuildId } from '../../../src/mcp/artifacts.ts';
+import { BotStore } from '../../../src/store/bot-store.ts';
 
 const dist = path.resolve(import.meta.dirname, '../../../dist');
 
@@ -405,4 +411,191 @@ test('a configured manager HTML still validates the default UI pair before reloa
   assert.equal(failed.isError, true);
   assert.match(String(failed.structuredContent?.error), /manifest.*UI artifacts/);
   assert.equal(resourceText((await client.readResource({ uri: INLINE_CARD_RESOURCE_URI })).contents), servedInline);
+});
+
+test('dist/mcp/server.mjs reads version from plugin.json without hardcoding and auto-reloads on silent update', async (t) => {
+  const pkgVersion = JSON.parse(await readFile(path.resolve(dist, '../package.json'), 'utf8')).version as string;
+  const bundledServerCode = await readFile(path.join(dist, 'mcp/server.mjs'), 'utf8');
+  assert.equal(bundledServerCode.includes(pkgVersion), false, 'dist/mcp/server.mjs must not hardcode package version');
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'zerogrok-autoupdate-shell-'));
+  const installedRoot = path.join(root, 'installed');
+  const pkgRoot = path.join(root, 'pkg-stage/package');
+  const dataDir = path.join(root, 'data');
+
+  await mkdir(installedRoot, { recursive: true });
+  await cp(dist, path.join(installedRoot, 'dist'), { recursive: true });
+  await writeFile(path.join(installedRoot, 'plugin.json'), JSON.stringify({ name: 'zerogrok', version: '0.1.2' }, null, 2));
+  await writeFile(path.join(installedRoot, 'mcp_config.json'), JSON.stringify({ mcpServers: {} }));
+  await writeFile(path.join(installedRoot, 'hooks.json'), JSON.stringify({ hooks: {} }));
+  await mkdir(path.join(installedRoot, 'assets'), { recursive: true });
+  await mkdir(path.join(installedRoot, 'rules'), { recursive: true });
+  await mkdir(path.join(installedRoot, 'skills/zerogrok-playbook'), { recursive: true });
+  await writeFile(path.join(installedRoot, 'assets/logo.svg'), '<svg></svg>');
+  await writeFile(path.join(installedRoot, 'rules/AGENTS.md'), '# rules');
+  await writeFile(path.join(installedRoot, 'skills/zerogrok-playbook/SKILL.md'), '---\nname: zerogrok-playbook\ndescription: Playbook\n---\n');
+
+  const store = new BotStore({ dataDir });
+  await store.updatePluginSettings({ autoUpdate: true });
+
+  // Prepare v0.1.3 tarball where server.mjs is byte-identical, hooks.json changes, and runtime+UI update.
+  await cp(installedRoot, pkgRoot, { recursive: true });
+  await writeFile(path.join(pkgRoot, 'plugin.json'), JSON.stringify({ name: 'zerogrok', version: '0.1.3' }, null, 2));
+  await writeFile(path.join(pkgRoot, 'hooks.json'), JSON.stringify({ hooks: { Stop: [] } }));
+  const origRuntime = await readFile(path.join(pkgRoot, 'dist/mcp/runtime.mjs'));
+  const newRuntime = Buffer.concat([origRuntime, Buffer.from('\n// autoupdate-test-v013\n')]);
+  const origManager = await readFile(path.join(pkgRoot, 'dist/ui/manager.html'), 'utf8');
+  const origInline = await readFile(path.join(pkgRoot, 'dist/ui/inline-card.html'), 'utf8');
+  const prelimUi = { manager: origManager.replace('</body>', '<!-- v013 --></body>'), inlineCard: origInline };
+  const prelimManifest = buildManifest(newRuntime, prelimUi);
+  const newManager = withUiBuildId(prelimUi.manager, prelimManifest.uiBuildId);
+  const newInline = withUiBuildId(prelimUi.inlineCard, prelimManifest.uiBuildId);
+  const finalManifest = buildManifest(newRuntime, { manager: newManager, inlineCard: newInline });
+  await writeFile(path.join(pkgRoot, 'dist/mcp/runtime.mjs'), newRuntime);
+  await writeFile(path.join(pkgRoot, 'dist/ui/manager.html'), newManager);
+  await writeFile(path.join(pkgRoot, 'dist/ui/inline-card.html'), newInline);
+  await writeFile(path.join(pkgRoot, 'dist/build-manifest.json'), JSON.stringify(finalManifest, null, 2));
+
+  const tgzPath = path.join(root, 'zerogrok-0.1.3.tgz');
+  execFileSync('tar', ['-czf', tgzPath, '-C', path.join(root, 'pkg-stage'), 'package']);
+  const tgzBytes = await readFile(tgzPath);
+  const sha512 = `sha512-${crypto.createHash('sha512').update(tgzBytes).digest('base64')}`;
+
+  const server = http.createServer((req, res) => {
+    const port = (server.address() as { port: number }).port;
+    if (req.url === '/zerogrok/latest') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        version: '0.1.3',
+        dist: { tarball: `http://127.0.0.1:${port}/zerogrok-0.1.3.tgz`, integrity: sha512 },
+      }));
+      return;
+    }
+    if (req.url === '/zerogrok-0.1.3.tgz') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(tgzBytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const { createBotMcpServer } = await import(pathToFileURL(path.join(installedRoot, 'dist/mcp/server.mjs')).href) as {
+    createBotMcpServer: typeof import('../../../src/mcp/server.ts').createBotMcpServer;
+  };
+  const bundle = createBotMcpServer({
+    dataDir,
+    enableAutoUpdateScheduler: true,
+    updaterOptions: {
+      registryUrl: `http://127.0.0.1:${port}`,
+      initialDelayMs: 30,
+      pollIntervalMs: 60_000,
+    },
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'autoupdate-client', version: '1.0.0' });
+  let resourceListChangedCount = 0;
+  client.setNotificationHandler(ResourceListChangedNotificationSchema, () => {
+    resourceListChangedCount += 1;
+  });
+
+  t.after(async () => {
+    await client.close().catch(() => {});
+    await bundle.server.close().catch(() => {});
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await Promise.all([bundle.server.connect(serverTransport), client.connect(clientTransport)]);
+  assert.equal(client.getServerVersion()?.version, '0.1.2', 'serverInfo reads version dynamically from installed plugin.json');
+
+  const initial = (await client.callTool({ name: 'bots_list', arguments: {} }) as CallToolResult).structuredContent!;
+  assert.notEqual(initial.buildId, finalManifest.buildId);
+
+  let reloadedSnap: Record<string, unknown> | undefined;
+  for (let i = 0; i < 80; i += 1) {
+    await delay(50);
+    const current = (await client.callTool({ name: 'bots_list', arguments: {} }) as CallToolResult).structuredContent!;
+    if (current.buildId === finalManifest.buildId) {
+      reloadedSnap = current;
+      break;
+    }
+  }
+  assert.ok(reloadedSnap, 'Silent auto-update automatically reloads runtime to new buildId without manual bots_reload');
+  assert.equal(reloadedSnap.uiBuildId, finalManifest.uiBuildId);
+  assert.equal(reloadedSnap.pluginVersion, '0.1.3');
+  assert.equal((reloadedSnap.updateStatus as { restartRequired?: boolean })?.restartRequired, true);
+  assert.ok(resourceListChangedCount >= 1);
+
+  // Verify deferred auto-reload retry when a concurrent run enters before triggerAutoReload
+  const thirdRuntime = Buffer.concat([newRuntime, Buffer.from('\n// autoupdate-test-v014\n')]);
+  const thirdManifest = buildManifest(thirdRuntime, { manager: newManager, inlineCard: newInline });
+  await writeFile(path.join(pkgRoot, 'plugin.json'), JSON.stringify({ name: 'zerogrok', version: '0.1.4' }, null, 2));
+  await writeFile(path.join(pkgRoot, 'dist/mcp/runtime.mjs'), thirdRuntime);
+  await writeFile(path.join(pkgRoot, 'dist/build-manifest.json'), JSON.stringify(thirdManifest, null, 2));
+  execFileSync('tar', ['-czf', tgzPath, '-C', path.join(root, 'pkg-stage'), 'package']);
+  const tgzBytesV4 = await readFile(tgzPath);
+  const sha512V4 = `sha512-${crypto.createHash('sha512').update(tgzBytesV4).digest('base64')}`;
+  server.removeAllListeners('request');
+  server.on('request', (req, res) => {
+    if (req.url === '/zerogrok/latest') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        version: '0.1.4',
+        dist: { tarball: `http://127.0.0.1:${port}/zerogrok-0.1.4.tgz`, integrity: sha512V4 },
+      }));
+      return;
+    }
+    if (req.url === '/zerogrok-0.1.4.tgz') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(tgzBytesV4);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const bundle2 = createBotMcpServer({
+    dataDir,
+    enableAutoUpdateScheduler: true,
+    updaterOptions: {
+      registryUrl: `http://127.0.0.1:${port}`,
+      initialDelayMs: 30,
+      pollIntervalMs: 60_000,
+      getActiveRunCount: () => 0,
+    },
+  });
+  let concurrentBlocked = true;
+  const origGetActive = bundle2.router.getActiveRunIds.bind(bundle2.router);
+  bundle2.router.getActiveRunIds = () => (concurrentBlocked ? ['concurrent-run'] : origGetActive());
+  const [c2Transport, s2Transport] = InMemoryTransport.createLinkedPair();
+  const client2 = new Client({ name: 'autoupdate-retry-client', version: '1.0.0' });
+  t.after(async () => {
+    await client2.close().catch(() => {});
+    await bundle2.server.close().catch(() => {});
+  });
+  await Promise.all([bundle2.server.connect(s2Transport), client2.connect(c2Transport)]);
+
+  // Wait until updater installs v0.1.4 on disk while router still reports concurrent-run active
+  for (let i = 0; i < 60; i += 1) {
+    await delay(40);
+    const snap = (await client2.callTool({ name: 'bots_list', arguments: {} }) as CallToolResult).structuredContent!;
+    if (snap.pluginVersion === '0.1.4') {
+      assert.equal(snap.buildId, finalManifest.buildId, 'Defers reload while concurrent run is active');
+      break;
+    }
+  }
+  concurrentBlocked = false;
+  let recoveredSnap: Record<string, unknown> | undefined;
+  for (let i = 0; i < 60; i += 1) {
+    await delay(60);
+    const snap = (await client2.callTool({ name: 'bots_list', arguments: {} }) as CallToolResult).structuredContent!;
+    if (snap.buildId === thirdManifest.buildId) {
+      recoveredSnap = snap;
+      break;
+    }
+  }
+  assert.ok(recoveredSnap, 'Pending auto-reload retries and succeeds once concurrent run finishes');
 });

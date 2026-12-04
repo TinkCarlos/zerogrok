@@ -27,6 +27,7 @@ import {
   assertBuildManifest, buildManifest, fingerprintUi, hashArtifact, INLINE_CARD_RESOURCE_URI, RUNTIME_ABI_VERSION, UI_RESOURCE_URI, withUiBuildId,
   type RuntimeUi,
 } from './artifacts.ts';
+import type { PluginUpdateStatus } from '../shared/types.ts';
 import type { BotMcpServerOptions, BotRuntime } from './runtime.ts';
 import { jsonToolResult } from './tool-results.ts';
 
@@ -38,12 +39,25 @@ const moduleDir = path.dirname(realpathSync(fileURLToPath(import.meta.url)));
 const bundled = path.extname(fileURLToPath(import.meta.url)) === '.mjs';
 const runtimePath = path.join(moduleDir, bundled ? 'runtime.mjs' : '../../dist/mcp/runtime.mjs');
 const distDir = path.resolve(path.dirname(runtimePath), '..');
+const pluginRoot = path.resolve(distDir, '..');
 const manifestPath = path.join(distDir, 'build-manifest.json');
 const defaultManager = path.join(distDir, 'ui/manager.html');
 const defaultInlineCard = path.join(distDir, 'ui/inline-card.html');
 const importRevisions = new Map<string, number>();
 const HTML_FALLBACK = '<!doctype html><html lang="en"><title>ZeroGrok</title><p>UI bundle unavailable.</p></html>';
-const SERVER_INFO = { name: 'zerogrok', version: '0.1.3' };
+
+function readPluginVersion(): string {
+  try {
+    const raw = readFileSync(path.join(pluginRoot, 'plugin.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fall back when running in a minimal directory without plugin.json.
+  }
+  return '0.0.0';
+}
 
 const RELOAD_TOOL: Tool = {
   name: 'bots_reload',
@@ -174,8 +188,32 @@ async function loadCandidate(options: BotMcpServerOptions) {
   }
 }
 
-function createShell(initial: BotRuntime, initialUi: RuntimeUi, options: BotMcpServerOptions) {
-  const server = new McpServer(SERVER_INFO, {
+interface ShellAutoReloadState {
+  pendingRestartRequired: boolean;
+  pendingAutoReload: boolean;
+  retryTimer?: ReturnType<typeof setTimeout>;
+  triggerAutoReload?: (status?: Partial<PluginUpdateStatus>) => void;
+}
+
+function withShellRuntimeOptions(options: BotMcpServerOptions, state: ShellAutoReloadState): BotMcpServerOptions {
+  return {
+    ...options,
+    ...(state.pendingRestartRequired ? { initialRestartRequired: true } : {}),
+    onAutoUpdateApplied: (status) => {
+      if (status.restartRequired) state.pendingRestartRequired = true;
+      options.onAutoUpdateApplied?.(status);
+      state.triggerAutoReload?.(status);
+    },
+  };
+}
+
+function createShell(
+  initial: BotRuntime,
+  initialUi: RuntimeUi,
+  options: BotMcpServerOptions,
+  shellState: ShellAutoReloadState = { pendingRestartRequired: Boolean(options.initialRestartRequired), pendingAutoReload: false },
+) {
+  const server = new McpServer({ name: 'zerogrok', version: readPluginVersion() }, {
     capabilities: {
       tools: { listChanged: true },
       resources: { listChanged: true, subscribe: true },
@@ -191,7 +229,10 @@ function createShell(initial: BotRuntime, initialUi: RuntimeUi, options: BotMcpS
 
   async function reload() {
     try {
-      const candidate = await loadCandidate(options);
+      if (currentRuntime.updater?.getStatus().restartRequired) {
+        shellState.pendingRestartRequired = true;
+      }
+      const candidate = await loadCandidate(withShellRuntimeOptions(options, shellState));
       const previous = currentRuntime;
       const previousUi = currentUi;
       try {
@@ -257,6 +298,37 @@ function createShell(initial: BotRuntime, initialUi: RuntimeUi, options: BotMcpS
     }
   }
 
+  const scheduleAutoReloadRetry = () => {
+    if (closed || !shellState.pendingAutoReload || shellState.retryTimer) return;
+    shellState.retryTimer = setTimeout(() => {
+      shellState.retryTimer = undefined;
+      if (shellState.pendingAutoReload) {
+        shellState.triggerAutoReload?.();
+      }
+    }, 500);
+    shellState.retryTimer.unref?.();
+  };
+
+  shellState.triggerAutoReload = (status) => {
+    if (status?.restartRequired) {
+      shellState.pendingRestartRequired = true;
+    }
+    shellState.pendingAutoReload = true;
+    if (closed) return;
+    if (reloading || switching || currentRuntime.router.getActiveRunIds().length > 0) {
+      scheduleAutoReloadRetry();
+      return;
+    }
+    shellState.pendingAutoReload = false;
+    reloading ??= reload().finally(() => {
+      reloading = undefined;
+      if (!closed && shellState.pendingAutoReload) {
+        scheduleAutoReloadRetry();
+      }
+    });
+    void reloading.catch(() => {});
+  };
+
   async function runtimeSnapshot() {
     if (switching) await switching;
     return currentRuntime;
@@ -295,6 +367,11 @@ function createShell(initial: BotRuntime, initialUi: RuntimeUi, options: BotMcpS
   let disposePromise: Promise<unknown> | undefined;
   const disposeCurrent = () => {
     closed = true;
+    shellState.pendingAutoReload = false;
+    if (shellState.retryTimer) {
+      clearTimeout(shellState.retryTimer);
+      shellState.retryTimer = undefined;
+    }
     subscriptions.clear();
     disposePromise ??= (switching ?? Promise.resolve())
       .then(
@@ -345,9 +422,13 @@ export function createBotMcpServer(options: BotMcpServerOptions = {}): BotMcpSer
   const requireRuntime = createRequire(import.meta.url);
   const { createBotRuntime } = requireRuntime(bundled ? runtimePath : './runtime.ts') as typeof import('./runtime.ts');
   const buildId = bundled ? hashArtifact(readFileSync(runtimePath)) : 'source';
+  const shellState: ShellAutoReloadState = {
+    pendingRestartRequired: Boolean(options.initialRestartRequired),
+    pendingAutoReload: false,
+  };
   return createShell(createBotRuntime({
-    ...options, ui, buildId, uiBuildId, loadedAt: new Date().toISOString(),
-  }), ui, options);
+    ...withShellRuntimeOptions(options, shellState), ui, buildId, uiBuildId, loadedAt: new Date().toISOString(),
+  }), ui, options, shellState);
 }
 
 function shouldEnableOverviewBridge(options: BotMcpServerOptions): boolean {
@@ -366,8 +447,9 @@ if (process.argv[1] && existsSync(process.argv[1]) &&
     const cliOptions: BotMcpServerOptions = {
       overviewBridge: shouldEnableOverviewBridge({}),
     };
-    const initial = await loadCandidate(cliOptions);
-    const { server } = createShell(initial.runtime, initial.ui, cliOptions);
+    const shellState: ShellAutoReloadState = { pendingRestartRequired: false, pendingAutoReload: false };
+    const initial = await loadCandidate(withShellRuntimeOptions(cliOptions, shellState));
+    const { server } = createShell(initial.runtime, initial.ui, cliOptions, shellState);
     let shuttingDown = false;
     const handleSignal = () => {
       if (shuttingDown) return;

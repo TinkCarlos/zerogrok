@@ -1314,6 +1314,9 @@ export async function mountManagerApp(
   let bannerTimerTarget: ManagerState['banner'] = undefined;
   let bannerPaused = false;
   let dismissedUiUpdateBuildId: string | undefined;
+  let pendingAutoHotSwapBuildId: string | undefined;
+  let autoHotSwapAttemptedBuildId: string | undefined;
+  let autoHotSwapInFlight = false;
   let lastHostContext: HostContext | undefined;
   let botFormDialog: HTMLDialogElement | null = null;
   let settingsDialog: HTMLDialogElement | null = null;
@@ -1403,10 +1406,61 @@ export async function mountManagerApp(
   }
 
   function resolvePluginVersion(): string | undefined {
-    const raw = (state.updateStatus?.currentVersion ?? state.pluginVersion ?? getBuildAppVersion())?.trim();
-    if (!raw) return undefined;
-    const normalized = raw.replace(/^v/i, '');
-    return normalized || undefined;
+    for (const candidate of [state.updateStatus?.currentVersion, state.pluginVersion, getBuildAppVersion()]) {
+      const raw = candidate?.trim();
+      if (!raw) continue;
+      const normalized = raw.replace(/^v/i, '');
+      if (normalized) return normalized;
+    }
+    return undefined;
+  }
+
+  function canAutoHotSwap(): boolean {
+    return (
+      !tornDown &&
+      !controlsBusy() &&
+      !state.updateBusy &&
+      !state.form &&
+      !state.test &&
+      !state.settingsOpen &&
+      !state.confirmDeleteId &&
+      !hotSwapOpenForRunId
+    );
+  }
+
+  function scheduleAutoUiHotSwap(targetUiBuildId: string): void {
+    if (!frameUiBuildId || targetUiBuildId === frameUiBuildId) return;
+    pendingAutoHotSwapBuildId = targetUiBuildId;
+    if (autoHotSwapInFlight || autoHotSwapAttemptedBuildId === targetUiBuildId || !canAutoHotSwap()) {
+      return;
+    }
+    autoHotSwapAttemptedBuildId = targetUiBuildId;
+    autoHotSwapInFlight = true;
+    void tryHotSwapUi(
+      targetUiBuildId,
+      {
+        kind: 'info',
+        text: (t) => t.uiAutoUpdatedBanner(resolvePluginVersion()),
+      },
+      canAutoHotSwap,
+    )
+      .then((swapped) => {
+        if (swapped || tornDown) {
+          if (pendingAutoHotSwapBuildId === targetUiBuildId) {
+            pendingAutoHotSwapBuildId = undefined;
+          }
+        } else if (!canAutoHotSwap()) {
+          // Deferred while chunk fetch was in flight (e.g. modal opened); retry once idle.
+          if (autoHotSwapAttemptedBuildId === targetUiBuildId) {
+            autoHotSwapAttemptedBuildId = undefined;
+          }
+        } else if (pendingAutoHotSwapBuildId === targetUiBuildId) {
+          pendingAutoHotSwapBuildId = undefined;
+        }
+      })
+      .finally(() => {
+        autoHotSwapInFlight = false;
+      });
   }
 
   async function setLocale(next: UiLocale): Promise<void> {
@@ -1561,6 +1615,7 @@ export async function mountManagerApp(
       if (historyBuildId !== undefined) historyCapability = undefined;
       historyBuildId = data.buildId;
     }
+    const prevUiBuildId = state.uiBuildId;
     if (typeof data.uiBuildId === 'string') state.uiBuildId = data.uiBuildId;
     applyServerLocale(data.locale);
     if (!state.userThemeSet) {
@@ -1578,6 +1633,14 @@ export async function mountManagerApp(
     if (data.updateStatus) state.updateStatus = data.updateStatus;
     if (data.onboarding) {
       applyOnboardingStatus(data.onboarding);
+    }
+    if (
+      typeof data.uiBuildId === 'string' &&
+      frameUiBuildId &&
+      frameUiBuildId !== data.uiBuildId &&
+      ((prevUiBuildId !== undefined && prevUiBuildId !== data.uiBuildId) || pendingAutoHotSwapBuildId === data.uiBuildId)
+    ) {
+      scheduleAutoUiHotSwap(data.uiBuildId);
     }
   }
 
@@ -1832,6 +1895,7 @@ export async function mountManagerApp(
     const prevStatusLoaded = state.pluginStatusLoaded;
     const prevPluginEnabled = state.pluginEnabled;
     const prevSettingsError = state.settingsError;
+    const prevUiBuildId = state.uiBuildId;
     const prevBotsSig = JSON.stringify(state.bots);
     let task!: Promise<void>;
     task = (async () => {
@@ -1842,6 +1906,7 @@ export async function mountManagerApp(
           state.pluginStatusLoaded !== prevStatusLoaded ||
           state.pluginEnabled !== prevPluginEnabled ||
           state.settingsError !== prevSettingsError ||
+          state.uiBuildId !== prevUiBuildId ||
           JSON.stringify(state.bots) !== prevBotsSig;
         if (changed) render();
       } catch {
@@ -2713,7 +2778,11 @@ export async function mountManagerApp(
     (bannerTimer as { unref?: () => void } | undefined)?.unref?.();
   }
 
-  async function tryHotSwapUi(expectedBuildId: string, successBanner: NonNullable<ManagerState['banner']>): Promise<boolean> {
+  async function tryHotSwapUi(
+    expectedBuildId: string,
+    successBanner: NonNullable<ManagerState['banner']>,
+    canCommit?: () => boolean,
+  ): Promise<boolean> {
     if (!doc.head || !doc.body || typeof doc.querySelector !== 'function' || typeof doc.createElement !== 'function') {
       return false;
     }
@@ -2739,7 +2808,7 @@ export async function mountManagerApp(
         chunks.push(next.chunk);
       }
       const assets = extractHotSwapAssets(chunks.join(''), expectedBuildId);
-      if (!assets) return false;
+      if (!assets || tornDown || (canCommit && !canCommit())) return false;
 
       const metaEl = doc.querySelector('meta[name="zerogrok-ui-build"]');
       const prevBuildContent = metaEl?.getAttribute('content') ?? null;
@@ -2821,6 +2890,7 @@ export async function mountManagerApp(
       if (frameUiBuildId && result.uiBuildId && frameUiBuildId !== result.uiBuildId) {
         const swapped = await tryHotSwapUi(result.uiBuildId, successBanner);
         if (swapped) return;
+        autoHotSwapAttemptedBuildId = result.uiBuildId;
       }
       const refreshed = await Promise.allSettled([
         loadBots(), loadHealth(), loadRuns(),
@@ -3107,7 +3177,7 @@ export async function mountManagerApp(
       const status = await callTool<PluginUpdateStatus>('bots_install_update', { forceWhileBusy });
       state.updateStatus = status;
       state.pluginVersion = status.currentVersion;
-      if (status.reloadRequired && !status.restartRequired) {
+      if (status.reloadRequired) {
         state.settingsOpen = false;
         state.updateBusy = false;
         await handleReload();
@@ -10289,7 +10359,7 @@ export async function mountManagerApp(
       ]);
       installBtn.addEventListener('click', () => { void handleInstallUpdate(isStaged); });
       updateActions.push(installBtn);
-    } else if (updateStatus?.reloadRequired && !updateStatus?.restartRequired) {
+    } else if (updateStatus?.reloadRequired) {
       const reloadUpdateBtn = el('button', {
         type: 'button',
         className: 'btn btn-sm btn-primary',
@@ -10517,6 +10587,9 @@ export async function mountManagerApp(
     lastConfirmDeleteId = state.confirmDeleteId;
     lastBannerRef = state.banner;
     syncBannerTimer();
+    if (pendingAutoHotSwapBuildId) {
+      scheduleAutoUiHotSwap(pendingAutoHotSwapBuildId);
+    }
 
     const t = getMessages(state.locale);
     const agentSummaries = getAgentSummaries(state.locale);
@@ -11251,7 +11324,7 @@ function autoBoot(): void {
   }
 
   const isStandaloneWindow = typeof window.parent !== 'undefined' && window.parent === window;
-  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.3' }, {});
+  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.4' }, {});
   void mountManagerApp(root, app, { standalone: isStandaloneWindow });
 }
 

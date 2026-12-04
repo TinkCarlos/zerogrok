@@ -33,6 +33,7 @@ import {
   type BotRunRecord,
   type DiagnosticsIssue,
   type DiagnosticsReport,
+  type PluginUpdateStatus,
 } from '../shared/types.ts';
 import {
   CONVERSATION_CANCEL_SIGNAL_PREFIX,
@@ -96,6 +97,8 @@ export interface BotMcpServerOptions {
   updater?: PluginUpdater;
   updaterOptions?: Partial<PluginUpdaterOptions>;
   enableAutoUpdateScheduler?: boolean;
+  initialRestartRequired?: boolean;
+  onAutoUpdateApplied?: (status: PluginUpdateStatus) => void | Promise<void>;
   enableOnboarding?: boolean;
   onboardingInstaller?: OnboardingInstallRunner;
   getHostConversation?: () => HostConversationSnapshot | undefined;
@@ -201,7 +204,7 @@ export function createBotRuntime(options: RuntimeOptions) {
   const router = new BotRouter({ store, registry, runner: options.runner, conversationIndex });
   const server = new McpServer({
     name: 'zerogrok',
-    version: '0.1.3',
+    version: '0.1.4',
   });
 
   // Keep the SDK's tool validation and MCP App metadata while letting stdio own the connection.
@@ -221,6 +224,8 @@ export function createBotRuntime(options: RuntimeOptions) {
     pluginRoot,
     getActiveRunCount: () => router.getActiveRunIds().length,
     getAutoUpdateEnabled: () => Boolean(store.getPluginSettings().autoUpdate),
+    initialRestartRequired: options.initialRestartRequired,
+    onAutoUpdateApplied: options.onAutoUpdateApplied,
     ...options.updaterOptions,
   });
   if (options.enableAutoUpdateScheduler ?? runtimeBundled) {
@@ -1690,6 +1695,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     store,
     registry,
     router,
+    updater,
     buildId,
     uiBuildId,
     loadedAt,
