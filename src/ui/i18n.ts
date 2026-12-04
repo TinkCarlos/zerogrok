@@ -135,6 +135,22 @@ export interface UiMessages {
   errAllowedPeersSelf: string;
   formExtraArgsLabel: string;
   formExtraArgsPlaceholder: string;
+  formExtraModelsLabel: string;
+  formExtraModelsHint: (maxExtra: number) => string;
+  formAddExtraModelButton: string;
+  formRemoveExtraModelAria: (index: number) => string;
+  formExtraModelAgentLabel: string;
+  formExtraModelIdLabel: string;
+  formExtraModelEffortLabel: string;
+  formExtraModelContextLabel: string;
+  formExtraModelSpeedLabel: string;
+  errDuplicateExtraModel: (label: string) => string;
+  botMultiModelBadge: (extraCount: number) => string;
+  botMetaExtraModels: (labels: string[]) => string;
+  testMultiModelLabel: string;
+  liveSkipMergeBadge: string;
+  liveDiffPatchLabel: string;
+  liveChangedFilesLabel: (count: number) => string;
   formRoutingLabel: string;
   formRoutingPlaceholder: string;
   formSystemPromptLabel: string;
@@ -191,7 +207,6 @@ export interface UiMessages {
     otherProjectsIdle: string;
     abnormal: string;
     treeStripLabel: string;
-    treeNodeCount: (count: number) => string;
     cancelActiveTreeButton: string;
     cancelAllRunsButton: (count: number) => string;
     graph: string;
@@ -244,10 +259,10 @@ export interface UiMessages {
     stepUnitCall: string;
     toolsLabel: (kinds: number, calls: number) => string;
     toolsAllOk: string;
+    toolsNoErrors: string;
     toolsRunningNote: string;
     toolsNone: string;
     toolsErrorCount: (errors: number) => string;
-    allAgentsTab: string;
     modeAllLabel: string;
     modeDialogueLabel: string;
     autoFollowOn: string;
@@ -706,6 +721,23 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
     errAllowedPeersSelf: 'Allowed peer IDs cannot include the bot itself.',
     formExtraArgsLabel: 'Extra CLI Args (optional)',
     formExtraArgsPlaceholder: 'e.g. --verbose --thinking low',
+    formExtraModelsLabel: 'Additional Models (Important-Task Same-Task Fan-Out)',
+    formExtraModelsHint: (maxExtra) =>
+      `Normal tasks always run the primary model only. Up to ${maxExtra} extra cross-engine models can be configured for high-stakes same-task fan-out (different models on different tasks are strictly blocked).`,
+    formAddExtraModelButton: '+ Add Model',
+    formRemoveExtraModelAria: (index) => `Remove additional model #${index}`,
+    formExtraModelAgentLabel: 'Engine',
+    formExtraModelIdLabel: 'Model ID',
+    formExtraModelEffortLabel: 'Reasoning',
+    formExtraModelContextLabel: 'Context',
+    formExtraModelSpeedLabel: 'Speed',
+    errDuplicateExtraModel: (label) => `Duplicate model configuration (${label}) is not allowed.`,
+    botMultiModelBadge: (extraCount) => `+${extraCount} models`,
+    botMetaExtraModels: (labels) => `Extra models: ${labels.join(', ')}`,
+    testMultiModelLabel: 'Important-task multi-model same-task test (fan out all configured models)',
+    liveSkipMergeBadge: 'No Auto-Merge (Diff)',
+    liveDiffPatchLabel: 'Isolated Diff Patch',
+    liveChangedFilesLabel: (count) => `Changed Files (${count})`,
     formRoutingLabel: 'Routing / Trigger Prompt *',
     formRoutingPlaceholder: 'Describe when Antigravity should auto-route tasks to this bot and how to format them.',
     formSystemPromptLabel: 'External Agent System Prompt (optional)',
@@ -767,7 +799,6 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
       otherProjectsIdle: 'Other projects idle',
       abnormal: 'Abnormal',
       treeStripLabel: 'Project trees',
-      treeNodeCount: (count) => `${count} nodes`,
       cancelActiveTreeButton: 'Stop tree',
       cancelAllRunsButton: (count) => `Stop all (${count})`,
       graph: 'Collaboration flow',
@@ -820,10 +851,10 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
       stepUnitCall: 'calls',
       toolsLabel: (kinds, calls) => `Tools (${kinds} · ${calls} calls)`,
       toolsAllOk: 'All succeeded',
+      toolsNoErrors: 'No tool errors',
       toolsRunningNote: 'Tool running',
       toolsNone: 'No tool calls yet',
       toolsErrorCount: (errors) => `${errors} failed`,
-      allAgentsTab: 'All Agents',
       modeAllLabel: 'Dialogue + Think + Tools',
       modeDialogueLabel: 'Dialogue only',
       autoFollowOn: 'Auto-scroll · ON',
@@ -1151,6 +1182,23 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
     errAllowedPeersSelf: '允许协作的 Peer ID 列表不能包含 Bot 自身。',
     formExtraArgsLabel: '附加 CLI 参数（可选）',
     formExtraArgsPlaceholder: '例如：--verbose --thinking low',
+    formExtraModelsLabel: '附加模型（仅重要任务同任务多模型并发）',
+    formExtraModelsHint: (maxExtra) =>
+      `常规任务默认仅使用主模型单实例；最多可追加 ${maxExtra} 个跨引擎模型用于重要任务的同任务并发对比（严格禁止用不同模型并发执行不同任务）。`,
+    formAddExtraModelButton: '+ 添加模型',
+    formRemoveExtraModelAria: (index) => `移除第 ${index} 个附加模型`,
+    formExtraModelAgentLabel: 'CLI 引擎',
+    formExtraModelIdLabel: '模型 ID',
+    formExtraModelEffortLabel: '思考强度',
+    formExtraModelContextLabel: '上下文',
+    formExtraModelSpeedLabel: '速度模式',
+    errDuplicateExtraModel: (label) => `存在重复的模型配置（${label}），请保持每个模型方案唯一。`,
+    botMultiModelBadge: (extraCount) => `+${extraCount} 模型`,
+    botMetaExtraModels: (labels) => `附加模型：${labels.join('、')}`,
+    testMultiModelLabel: '重要任务多模型同任务并发测试（同时启动全部已配置模型）',
+    liveSkipMergeBadge: '未自动合并（仅对比）',
+    liveDiffPatchLabel: '隔离改动补丁',
+    liveChangedFilesLabel: (count) => `改动文件（${count} 个）`,
     formRoutingLabel: '自动路由 / 触发提示词 *',
     formRoutingPlaceholder: '说明 Antigravity 应在什么场景自动调度此 Bot，以及如何组织任务内容。',
     formSystemPromptLabel: '外部 Agent 系统提示词（可选）',
@@ -1212,7 +1260,6 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
       otherProjectsIdle: '其他项目空闲',
       abnormal: '异常',
       treeStripLabel: '项目任务树',
-      treeNodeCount: (count) => `${count} 节点`,
       cancelActiveTreeButton: '停止当前树',
       cancelAllRunsButton: (count) => `停止全部 (${count})`,
       graph: '协作流程图',
@@ -1268,10 +1315,10 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
       stepUnitCall: '次调用',
       toolsLabel: (kinds, calls) => `已调用工具（${kinds} 类 · 共 ${calls} 次）`,
       toolsAllOk: '全部成功',
+      toolsNoErrors: '工具无报错',
       toolsRunningNote: '工具运行中',
       toolsNone: '暂无工具调用',
       toolsErrorCount: (errors) => `${errors} 次异常`,
-      allAgentsTab: '全部 Agent 对话流',
       modeAllLabel: '对话 + 思考 + 工具',
       modeDialogueLabel: '仅看对话',
       autoFollowOn: '自动滚动 · 开启',

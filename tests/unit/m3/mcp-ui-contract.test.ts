@@ -545,4 +545,35 @@ describe('M3 MCP UI Resource, Symlink Resolution & Run Payload Cap', () => {
       await server.close();
     }
   });
+
+  it('returns live disk pluginEnabled on bots_run_history across external settings updates without changing get_bot_runs', async () => {
+    const { store, server } = createBotMcpServer({
+      dataDir: tmpDir,
+      registry: new AdapterRegistry(),
+      htmlPath: path.join(REPO_ROOT, 'dist/ui/manager.html'),
+    });
+
+    const client = new Client({ name: 'm3-history-plugin-sync-test', version: '1.0.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      const initialHistory = await client.callTool({ name: 'bots_run_history', arguments: { limit: 5 } });
+      assert.equal(initialHistory.isError, undefined);
+      assert.equal((initialHistory.structuredContent as { pluginEnabled?: boolean }).pluginEnabled, true);
+
+      await store.setPluginEnabled(false);
+
+      const updatedHistory = await client.callTool({ name: 'bots_run_history', arguments: { limit: 5 } });
+      assert.equal(updatedHistory.isError, undefined);
+      assert.equal((updatedHistory.structuredContent as { pluginEnabled?: boolean }).pluginEnabled, false);
+
+      const modelRuns = await client.callTool({ name: 'get_bot_runs', arguments: { limit: 5 } });
+      assert.equal(modelRuns.isError, undefined);
+      assert.equal((modelRuns.structuredContent as { pluginEnabled?: unknown }).pluginEnabled, undefined);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });

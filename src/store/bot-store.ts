@@ -5,7 +5,13 @@ import path from 'node:path';
 import { getDirectoryIdentity, resolveProjectPath } from '../shared/project-path.ts';
 import { deadRunPatch, isProcessAlive, STALE_NO_PID_MS } from '../shared/run-liveness.ts';
 import { compareRunTime, groupRunsByRoot, resolveTreeProject, UNATTRIBUTED_PROJECT } from '../shared/run-projects.ts';
-import { readPluginSettings, resolveEffectivePluginSettings } from '../shared/plugin-data.ts';
+import {
+  CONVERSATION_CANCEL_SIGNAL_PREFIX,
+  CONVERSATION_TITLES_CACHE_FILE,
+  conversationHookStateFileName,
+  readPluginSettings,
+  resolveEffectivePluginSettings,
+} from '../shared/plugin-data.ts';
 import {
   AGENT_TYPES,
   DEFAULT_MAX_CONCURRENT_GLOBAL,
@@ -19,6 +25,7 @@ import {
   MIN_RUNS_RETAINED,
   UI_LOCALES,
   UI_THEMES,
+  modelProfileKey,
   type AgentOptionsCatalog,
   type AgentType,
   type BotConfig,
@@ -34,6 +41,7 @@ import {
 import { sanitizeTelemetry } from '../mcp/telemetry.ts';
 import {
   BOT_ID_REGEX,
+  BotConfigSchema,
   BotCreateSchema,
   BotUpdateSchema,
   normalizeBotRecord,
@@ -62,8 +70,16 @@ export interface AuxiliaryGcReport {
   remainingBytes: number;
 }
 
+export type RunAdmissionErrorCode = 'busy' | 'multi_model_task_mismatch';
+
 export class RunAdmissionError extends Error {
-  readonly code = 'busy';
+  readonly code: RunAdmissionErrorCode;
+
+  constructor(message: string, code?: RunAdmissionErrorCode) {
+    super(message);
+    this.code =
+      code ?? (message.startsWith('multi_model_task_mismatch:') ? 'multi_model_task_mismatch' : 'busy');
+  }
 }
 
 function concurrencyLimit(value: string | undefined, fallback: number): number {
@@ -100,6 +116,17 @@ function syncBlockingAncestors(record: BotRunRecord, active: BotRunRecord[]): Se
   return ancestors;
 }
 
+function deriveRunModelProfileKey(run: Pick<BotRunRecord, 'agent' | 'modelProfileKey' | 'telemetry'>): string {
+  return (
+    run.modelProfileKey ||
+    modelProfileKey({
+      agent: run.agent,
+      model: run.telemetry?.requestedModel,
+      reasoningEffort: run.telemetry?.requestedReasoningEffort,
+    })
+  );
+}
+
 function busyReason(record: BotRunRecord, active: BotRunRecord[], settings?: PluginSettings): string | undefined {
   if (canWrite(record)) {
     const cwd = record.canonicalCwd;
@@ -121,7 +148,29 @@ function busyReason(record: BotRunRecord, active: BotRunRecord[], settings?: Plu
     effective?.maxConcurrentPerBot ?? MAX_CONCURRENT_RUNS_PER_BOT,
   );
   const botLimit = Math.min(MAX_CONCURRENT_RUNS_PER_BOT, rawBotLimit);
-  const botRuns = active.filter((run) => run.botId === record.botId);
+  const botRuns = active.filter(
+    (run) =>
+      run.botId === record.botId &&
+      !(record.slotId && run.slotId === record.slotId && record.fromRunIds?.includes(run.runId)),
+  );
+  const recordProfileKey = deriveRunModelProfileKey(record);
+  const mismatch = botRuns.find((run) => {
+    const otherProfileKey = deriveRunModelProfileKey(run);
+    if (otherProfileKey === recordProfileKey) return false;
+    const sameMultiModelGroup = Boolean(
+      record.multiModelGroupId &&
+        run.multiModelGroupId &&
+        record.multiModelGroupId === run.multiModelGroupId &&
+        record.multiModelTaskHash &&
+        run.multiModelTaskHash &&
+        record.multiModelTaskHash === run.multiModelTaskHash,
+    );
+    return !sameMultiModelGroup;
+  });
+  if (mismatch) {
+    const otherProfileKey = deriveRunModelProfileKey(mismatch);
+    return `multi_model_task_mismatch: Bot "${record.botId}" cannot run different models (${otherProfileKey} vs ${recordProfileKey}) on different tasks concurrently. Occupied by ${describeRun(mismatch)}.`;
+  }
   if (botRuns.length >= botLimit) {
     return `bot_limit: ${record.botId} has ${botRuns.length}/${botLimit} active runs (max ${MAX_CONCURRENT_RUNS_PER_BOT} concurrent instances per agent). Occupied by ${describeOccupancy(botRuns)}.`;
   }
@@ -709,6 +758,7 @@ export class BotStore {
         ...(parsed.contextWindow ? { contextWindow: parsed.contextWindow } : {}),
         ...(parsed.reasoningEffort ? { reasoningEffort: parsed.reasoningEffort } : {}),
         ...(parsed.speedMode ? { speedMode: parsed.speedMode } : {}),
+        ...(parsed.extraModels?.length ? { extraModels: parsed.extraModels } : {}),
         routingPrompt: parsed.routingPrompt,
         ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
         permissionMode: parsed.permissionMode,
@@ -771,6 +821,10 @@ export class BotStore {
         if (parsed.speedMode === null || parsed.speedMode === '') delete next.speedMode;
         else next.speedMode = parsed.speedMode;
       }
+      if (parsed.extraModels !== undefined) {
+        if (parsed.extraModels === null || parsed.extraModels.length === 0) delete next.extraModels;
+        else next.extraModels = parsed.extraModels;
+      }
       if (parsed.systemPrompt !== undefined) {
         if (parsed.systemPrompt === null || parsed.systemPrompt === '') delete next.systemPrompt;
         else next.systemPrompt = parsed.systemPrompt;
@@ -796,9 +850,10 @@ export class BotStore {
         else next.fallbackBotIds = parsed.fallbackBotIds;
       }
 
-      bots[idx] = next;
+      const validated = BotConfigSchema.parse(next);
+      bots[idx] = validated;
       await this.saveBotsInternal(bots);
-      return next;
+      return validated;
     });
   }
 
@@ -832,57 +887,126 @@ export class BotStore {
     });
   }
 
+  async checkRunAdmission(
+    record: BotRunRecord,
+    checkAdmission?: (bots: BotConfig[], settings: PluginSettings) => void,
+  ): Promise<void> {
+    await this.enqueueWrite(async () => {
+      const runs = await this.loadRunsInternal();
+      const settings = this.getPluginSettings();
+      if (checkAdmission) checkAdmission(await this.loadBotsInternal(), settings);
+      if (record.status !== 'running') return;
+
+      const nowMs = Date.now();
+      const active: BotRunRecord[] = [];
+      let reconciled = false;
+      for (const [index, run] of runs.entries()) {
+        if (run.status !== 'running') continue;
+        if (isProcessAlive(run.pid ?? run.ownerPid)) {
+          active.push(run);
+          continue;
+        }
+        if (run.pid !== undefined && isProcessAlive(run.ownerPid)) continue;
+        if (
+          run.pid === undefined &&
+          run.ownerPid === undefined &&
+          nowMs - Date.parse(run.startedAt) <= STALE_NO_PID_MS
+        ) {
+          continue;
+        }
+        runs[index] = { ...run, ...deadRunPatch(run, nowMs) };
+        reconciled = true;
+      }
+
+      const canonicalCwd = normalizeCwd(record.cwd);
+      const attributed = { ...record, canonicalCwd, cwdIdentity: getDirectoryIdentity(canonicalCwd) };
+      const reason = busyReason(attributed, active, settings);
+      if (reason) {
+        if (reconciled) await this.saveRunsInternal(runs);
+        throw new RunAdmissionError(reason);
+      }
+      if (reconciled) {
+        await this.saveRunsInternal(runs);
+      }
+    });
+  }
+
   async appendRun(
     record: BotRunRecord,
     checkAdmission?: (bots: BotConfig[], settings: PluginSettings) => void,
   ): Promise<BotRunRecord> {
+    const [saved] = await this.appendRunsAtomic([record], checkAdmission);
+    return saved;
+  }
+
+  async appendRunsAtomic(
+    records: readonly BotRunRecord[],
+    checkAdmission?: (bots: BotConfig[], settings: PluginSettings) => void,
+  ): Promise<BotRunRecord[]> {
+    if (records.length === 0) return [];
     return this.enqueueWrite(async () => {
       const runs = await this.loadRunsInternal();
       const settings = this.getPluginSettings();
       if (checkAdmission) checkAdmission(await this.loadBotsInternal(), settings);
-      const existing = runs.find((run) => run.runId === record.runId);
-      if (existing && existing.status !== 'running') return existing;
-      let attributed = record;
-      if (!existing && record.status === 'running') {
-        // Reserve the slot and its cwd under the same lock that publishes the new run.
-        const canonicalCwd = normalizeCwd(record.cwd);
-        attributed = { ...record, canonicalCwd, cwdIdentity: getDirectoryIdentity(canonicalCwd) };
-        const nowMs = Date.now();
-        const active: BotRunRecord[] = [];
-        let reconciled = false;
-        for (const [index, run] of runs.entries()) {
-          if (run.status !== 'running') continue;
-          if (isProcessAlive(run.pid ?? run.ownerPid)) {
-            active.push(run);
-            continue;
+
+      const nowMs = Date.now();
+      const active: BotRunRecord[] = [];
+      let reconciled = false;
+      for (const [index, run] of runs.entries()) {
+        if (run.status !== 'running') continue;
+        if (isProcessAlive(run.pid ?? run.ownerPid)) {
+          active.push(run);
+          continue;
+        }
+        // A live owner may still save the result of a CLI that has already exited.
+        if (run.pid !== undefined && isProcessAlive(run.ownerPid)) continue;
+        if (
+          run.pid === undefined &&
+          run.ownerPid === undefined &&
+          nowMs - Date.parse(run.startedAt) <= STALE_NO_PID_MS
+        ) {
+          continue;
+        }
+        runs[index] = { ...run, ...deadRunPatch(run, nowMs) };
+        reconciled = true;
+      }
+
+      const admittedActive: BotRunRecord[] = [...active];
+      const results: BotRunRecord[] = [];
+      for (const record of records) {
+        const existing = runs.find((run) => run.runId === record.runId);
+        if (existing && existing.status !== 'running') {
+          results.push(existing);
+          continue;
+        }
+        let attributed = record;
+        if (!existing && record.status === 'running') {
+          const canonicalCwd = normalizeCwd(record.cwd);
+          attributed = { ...record, canonicalCwd, cwdIdentity: getDirectoryIdentity(canonicalCwd) };
+          const reason = busyReason(attributed, admittedActive, settings);
+          if (reason) {
+            if (reconciled) await this.saveRunsInternal(runs);
+            throw new RunAdmissionError(reason);
           }
-          // A live owner may still save the result of a CLI that has already exited.
-          if (run.pid !== undefined && isProcessAlive(run.ownerPid)) continue;
-          if (run.pid === undefined && run.ownerPid === undefined &&
-              nowMs - Date.parse(run.startedAt) <= STALE_NO_PID_MS) continue;
-          runs[index] = { ...run, ...deadRunPatch(run, nowMs) };
-          reconciled = true;
+          admittedActive.push(attributed);
         }
-        const reason = busyReason(attributed, active, settings);
-        if (reason) {
-          if (reconciled) await this.saveRunsInternal(runs);
-          throw new RunAdmissionError(reason);
+        if (record.parentRunId) {
+          const rootId = record.rootRunId ?? record.parentRunId;
+          const tree = groupRunsByRoot(runs).get(rootId) ?? [record];
+          const projectId = resolveTreeProject(rootId, tree, resolveProjectPath);
+          attributed = {
+            ...attributed,
+            projectId: projectId === UNATTRIBUTED_PROJECT ? undefined : projectId,
+            projectUnattributed: projectId === UNATTRIBUTED_PROJECT ? true : undefined,
+          };
         }
+        results.push(this.sanitizeRun(attributed));
       }
-      if (record.parentRunId) {
-        const rootId = record.rootRunId ?? record.parentRunId;
-        const tree = groupRunsByRoot(runs).get(rootId) ?? [record];
-        const projectId = resolveTreeProject(rootId, tree, resolveProjectPath);
-        attributed = {
-          ...attributed,
-          projectId: projectId === UNATTRIBUTED_PROJECT ? undefined : projectId,
-          projectUnattributed: projectId === UNATTRIBUTED_PROJECT ? true : undefined,
-        };
-      }
-      const sanitized = this.sanitizeRun(attributed);
-      const next = [sanitized, ...runs.filter((r) => r.runId !== sanitized.runId)];
+
+      const replacedIds = new Set(results.map((r) => r.runId));
+      const next = [...[...results].reverse(), ...runs.filter((r) => !replacedIds.has(r.runId))];
       await this.saveRunsInternal(next);
-      return sanitized;
+      return results;
     });
   }
 
@@ -897,10 +1021,14 @@ export class BotStore {
       if (idx === -1) return undefined;
       const current = runs[idx];
       if (current.status !== 'running') {
-        if (!current.supersededByRunId && patch.supersededByRunId) {
+        const nextSuperseded = !current.supersededByRunId ? patch.supersededByRunId : undefined;
+        const nextParent =
+          patch.parentRunId && patch.parentRunId !== current.parentRunId ? patch.parentRunId : undefined;
+        if (nextSuperseded || nextParent) {
           const updated = this.sanitizeRun({
             ...current,
-            supersededByRunId: patch.supersededByRunId,
+            ...(nextSuperseded ? { supersededByRunId: nextSuperseded } : {}),
+            ...(nextParent ? { parentRunId: nextParent } : {}),
             runId,
           });
           runs[idx] = updated;
@@ -944,6 +1072,10 @@ export class BotStore {
     const dryRun = Boolean(opts?.dryRun);
     const runs = await this.loadRunsInternal();
     const retainedRunIds = new Set(runs.map((run) => run.runId));
+    const retainedHookStates = new Set([
+      CONVERSATION_TITLES_CACHE_FILE,
+      ...runs.flatMap((run) => (run.conversationId?.trim() ? [conversationHookStateFileName(run.conversationId.trim())] : [])),
+    ]);
     const nowMs = Date.now();
 
     const report: AuxiliaryGcReport = {
@@ -1007,9 +1139,11 @@ export class BotStore {
           continue;
         }
         const ageMs = nowMs - fileInfo.mtimeMs;
-        const shouldRemove = entry.name.endsWith('.tmp')
+        const isEphemeralHookFile =
+          entry.name.endsWith('.tmp') || entry.name.startsWith(CONVERSATION_CANCEL_SIGNAL_PREFIX);
+        const shouldRemove = isEphemeralHookFile
           ? ageMs > STALE_TMP_MAX_AGE_MS
-          : ageMs > hookStateMaxAgeMs;
+          : ageMs > hookStateMaxAgeMs && !retainedHookStates.has(entry.name);
         if (shouldRemove) {
           if (!dryRun) {
             try {

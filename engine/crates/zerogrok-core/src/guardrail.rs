@@ -7,11 +7,11 @@ use crate::sandbox::{capture_manifest_incremental, FileSnapshotMeta};
 use globset::GlobSet;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::watch;
-use zerogrok_proto::{GuardrailTrip, SideEffectClass, TaskContract};
+use zerogrok_proto::{fnv1a_64, GuardrailTrip, SideEffectClass, TaskContract};
 
 type PidStartStamp = (u64, u64);
 
@@ -599,24 +599,38 @@ impl DualLivenessWatchdog {
     }
 }
 
-/// Checks sandbox directory diffs (additions, modifications, symlinks, AND deletions) against `TaskContract` scope allowlists at 0 tokens.
-pub fn check_scope_violation(
+/// Checks sandbox directory diffs (additions, modifications, symlinks, AND deletions) against `TaskContract` scope allowlists at 0 tokens,
+/// returning any trip together with an FNV-1a digest of current mutated paths so silent file writes keep the liveness watchdog alive.
+pub fn check_scope_violation_with_activity(
     sandbox_dir: &Path,
     base_manifest: &BTreeMap<PathBuf, FileSnapshotMeta>,
     contract: &TaskContract,
     allow_set: Option<&GlobSet>,
     forbid_set: Option<&GlobSet>,
-) -> Option<GuardrailTrip> {
+) -> (Option<GuardrailTrip>, u64) {
     let cur = match capture_manifest_incremental(sandbox_dir, Some(base_manifest), true) {
         Ok(m) => m,
         Err(e) => {
-            return Some(GuardrailTrip::ForbiddenPattern {
-                detail: format!("sandbox manifest scan error: {e}"),
-            });
+            return (
+                Some(GuardrailTrip::ForbiddenPattern {
+                    detail: format!("sandbox manifest scan error: {e}"),
+                }),
+                0,
+            );
         }
     };
 
     let mut mutated_paths: Vec<PathBuf> = Vec::new();
+    let mut activity_hash: u64 = 0xcbf29ce484222325;
+    let hash_entry = |acc: u64, tag: u8, rel: &Path, meta: Option<&FileSnapshotMeta>| -> u64 {
+        let mut h = (acc ^ (tag as u64)).wrapping_mul(0x100000001b3);
+        h ^= fnv1a_64(&rel.to_string_lossy());
+        if let Some(m) = meta {
+            h = h.wrapping_mul(0x100000001b3) ^ m.size;
+            h = h.wrapping_mul(0x100000001b3) ^ (m.mtime_ns as u64);
+        }
+        h.wrapping_mul(0x100000001b3)
+    };
     for (rel, cur_meta) in &cur {
         let changed = match base_manifest.get(rel) {
             None => true,
@@ -624,43 +638,154 @@ pub fn check_scope_violation(
         };
         if changed {
             mutated_paths.push(rel.clone());
+            activity_hash = hash_entry(activity_hash, 1, rel, Some(cur_meta));
         }
     }
     // Also catch unauthorized deletions mid-flight!
     for rel in base_manifest.keys() {
         if !cur.contains_key(rel) {
             mutated_paths.push(rel.clone());
+            activity_hash = hash_entry(activity_hash, 2, rel, None);
         }
     }
+    let activity_sig = if mutated_paths.is_empty() { 0 } else { activity_hash | 1 };
 
     for rel in mutated_paths {
         let rel_s = rel.to_string_lossy().to_string();
         if contract.side_effect_class == SideEffectClass::ReadOnly {
-            return Some(GuardrailTrip::ScopeViolation {
-                path: rel_s,
-                rule: "ReadOnly contract forbids all writes/deletes".into(),
-            });
+            return (
+                Some(GuardrailTrip::ScopeViolation {
+                    path: rel_s,
+                    rule: "ReadOnly contract forbids all writes/deletes".into(),
+                }),
+                activity_sig,
+            );
         }
         if let Some(fs) = forbid_set {
             if fs.is_match(&rel_s) {
-                return Some(GuardrailTrip::ScopeViolation {
-                    path: rel_s,
-                    rule: "matched forbiddenPatterns".into(),
-                });
+                return (
+                    Some(GuardrailTrip::ScopeViolation {
+                        path: rel_s,
+                        rule: "matched forbiddenPatterns".into(),
+                    }),
+                    activity_sig,
+                );
             }
         }
         if !contract.write_scope_globs.is_empty() {
             if let Some(aset) = allow_set {
                 if !aset.is_match(&rel_s) {
-                    return Some(GuardrailTrip::ScopeViolation {
-                        path: rel_s,
-                        rule: "outside writeScopeGlobs".into(),
-                    });
+                    return (
+                        Some(GuardrailTrip::ScopeViolation {
+                            path: rel_s,
+                            rule: "outside writeScopeGlobs".into(),
+                        }),
+                        activity_sig,
+                    );
                 }
             }
         }
     }
-    None
+    (None, activity_sig)
+}
+
+pub fn check_scope_violation(
+    sandbox_dir: &Path,
+    base_manifest: &BTreeMap<PathBuf, FileSnapshotMeta>,
+    contract: &TaskContract,
+    allow_set: Option<&GlobSet>,
+    forbid_set: Option<&GlobSet>,
+) -> Option<GuardrailTrip> {
+    check_scope_violation_with_activity(sandbox_dir, base_manifest, contract, allow_set, forbid_set).0
+}
+
+/// Probes Antigravity (`agy`) local SQLite conversation / transcript files for live thinking writes.
+pub fn probe_agy_conversation_sig(home_dir: &Path, conversation_id: &str) -> Option<u64> {
+    if !crate::native_bin::is_valid_session_id(conversation_id) {
+        return None;
+    }
+    let cli_root = home_dir.join(".gemini").join("antigravity-cli");
+    let conv_dir = cli_root.join("conversations");
+    let candidates = [
+        conv_dir.join(format!("{conversation_id}.db")),
+        conv_dir.join(format!("{conversation_id}.db-wal")),
+        cli_root
+            .join("brain")
+            .join(conversation_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    ];
+    let mut found = false;
+    let mut sig: u64 = 0xcbf29ce484222325;
+    for (idx, p) in candidates.iter().enumerate() {
+        sig ^= (idx as u64) + 1;
+        if let Ok(meta) = std::fs::metadata(p) {
+            found = true;
+            let len = meta.len();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            sig = (sig.wrapping_mul(0x100000001b3)) ^ len;
+            sig = (sig.wrapping_mul(0x100000001b3)) ^ mtime_ns;
+        }
+        sig = sig.wrapping_mul(0x100000001b3);
+    }
+    if found {
+        Some(sig | 1)
+    } else {
+        None
+    }
+}
+
+/// Bounded file-modification fingerprint for `IsolationMode::Shared` workspaces without a CoW sentinel.
+pub fn probe_workspace_write_sig(dir: &Path, max_entries: usize) -> u64 {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut visited = 0usize;
+    let mut sig: u64 = 0xcbf29ce484222325;
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        let mut names: Vec<_> = entries.flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        for entry in names {
+            if visited >= max_entries {
+                return sig;
+            }
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if matches!(name_s.as_ref(), ".git" | "node_modules" | "target") {
+                continue;
+            }
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            visited += 1;
+            if let Ok(meta) = entry.metadata() {
+                let len = meta.len();
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let rel = p.strip_prefix(dir).unwrap_or(&p);
+                sig ^= fnv1a_64(&rel.to_string_lossy());
+                sig = sig.wrapping_mul(0x100000001b3) ^ len;
+                sig = sig.wrapping_mul(0x100000001b3) ^ mtime_ns;
+            }
+        }
+    }
+    sig
 }
 
 /// Spawns an asynchronous 0-token scope sentinel loop inside the worker's isolated CoW sandbox.
@@ -669,6 +794,7 @@ pub fn spawn_scope_sentinel(
     base_manifest: BTreeMap<PathBuf, FileSnapshotMeta>,
     contract: TaskContract,
     trip_tx: watch::Sender<Option<GuardrailTrip>>,
+    activity_sig: Option<Arc<AtomicU64>>,
 ) -> tokio::task::JoinHandle<()> {
     let allow_res = compile_globs(&contract.write_scope_globs);
     let forbid_res = compile_globs(&contract.forbidden_patterns);
@@ -696,8 +822,8 @@ pub fn spawn_scope_sentinel(
             let ctr = shared_contract.clone();
             let aset = allow_set.clone();
             let fset = forbid_set.clone();
-            let violation = tokio::task::spawn_blocking(move || {
-                check_scope_violation(
+            let (violation, sig) = tokio::task::spawn_blocking(move || {
+                check_scope_violation_with_activity(
                     &s_dir,
                     &base,
                     &ctr,
@@ -706,9 +832,11 @@ pub fn spawn_scope_sentinel(
                 )
             })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or((None, 0));
 
+            if let Some(ref counter) = activity_sig {
+                counter.store(sig, Ordering::Relaxed);
+            }
             if let Some(trip) = violation {
                 let _ = trip_tx.send(Some(trip));
                 break;

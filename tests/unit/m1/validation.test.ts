@@ -157,4 +157,75 @@ describe('validation & data dir resolution', () => {
     assert.ok(!out.includes('\uFFFD'));
     assert.ok(out.endsWith('...'));
   });
+
+  it('validates FailureReportSchema on BotRunRecordSchema', async () => {
+    const { BotRunRecordSchema, FailureReportSchema } = await import('../../../src/shared/validation.ts');
+    const fr = FailureReportSchema.parse({
+      category: 'semantic_stall',
+      reason: 'guardrail tripped: SemanticStall',
+      recoverable: true,
+      attemptEpoch: 1,
+      maxEpochs: 4,
+      stepsCompleted: 3,
+      toolCallsTotal: 9,
+      touchedFiles: ['src/mcp/router.ts'],
+      recentActions: ['tool_end:edit_file: src/mcp/router.ts'],
+      recommendedAction: 'hot_swap_same_bot',
+    });
+    assert.equal(fr.category, 'semantic_stall');
+
+    const parsedRun = BotRunRecordSchema.parse({
+      runId: 'run-with-fr',
+      botId: 'bot-dev',
+      botName: 'Dev',
+      agent: 'antigravity',
+      permissionMode: 'full',
+      cwd: '/tmp/proj',
+      task: 'Fix bug',
+      status: 'failed',
+      exitCode: 1,
+      output: 'failed output',
+      commandPreview: 'agy',
+      startedAt: '2026-12-03T00:00:00.000Z',
+      failureReport: fr,
+    });
+    assert.equal(parsedRun.failureReport?.category, 'semantic_stall');
+  });
+
+  it('matches model selectors in two phases: exact profile key/display label before fuzzy shorthands', async () => {
+    const { formatModelProfileLabel, matchBotModelSelectors, modelProfileKey } = await import(
+      '../../../src/shared/types.ts'
+    );
+    const bot = {
+      id: 'reviewer',
+      name: 'Reviewer',
+      agent: 'codex' as const,
+      model: 'gpt-5',
+      permissionMode: 'plan' as const,
+      routingPrompt: 'Review',
+      enabled: true,
+      extraModels: [
+        { agent: 'codex' as const, model: 'gpt-5', reasoningEffort: 'high' },
+        { agent: 'codex' as const },
+        { agent: 'codex' as const, model: 'gpt-6.1-terra', reasoningEffort: 'xhigh' },
+      ],
+      createdAt: '2026-12-04T00:00:00.000Z',
+      updatedAt: '2026-12-04T00:00:00.000Z',
+    };
+
+    // Exact key "codex:gpt-5" and display label "codex/gpt-5" must resolve uniquely even when codex:gpt-5[effort=high] coexists
+    const picked = matchBotModelSelectors(bot, [
+      'codex:gpt-5',
+      'codex/default',
+      formatModelProfileLabel(bot.extraModels[2]),
+    ]);
+    assert.deepEqual(
+      picked.map((p) => modelProfileKey(p)),
+      ['codex:gpt-5', 'codex:default', 'codex:gpt-6.1-terra[effort=xhigh]'],
+    );
+    assert.equal(modelProfileKey(matchBotModelSelectors(bot, ['codex/gpt-5'])[0]), 'codex:gpt-5');
+
+    // Genuinely ambiguous fuzzy shorthand ("gpt-5") still throws in Phase 2
+    assert.throws(() => matchBotModelSelectors(bot, ['gpt-5', 'codex/default']), /ambiguous/i);
+  });
 });

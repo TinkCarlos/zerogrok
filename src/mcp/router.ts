@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,21 +15,31 @@ import {
 import {
   AGENT_TYPES,
   PERMISSION_MODES,
+  applyModelProfile,
   collectPreflightWarnings,
+  formatModelProfileLabel,
+  matchBotModelSelectors,
+  modelProfileKey,
+  primaryModelProfile,
+  resolveBotModelProfiles,
   type AdapterMcpBridgeSpec,
   type AgentOptionsCatalog,
   type AgentType,
   type BotConfig,
   type BotDispatchResult,
+  type BotModelProfile,
   type BotRunRecord,
   type BotRunStatus,
   type CancelRunResult,
   type CoordinatorTreeEvent,
+  type FailureReport,
   type HandoffEnvelope,
   type HealthStatus,
   type HotSwapSlotResult,
   type IsolationMode,
   type MergeStatus,
+  type MultiModelDispatchResult,
+  type MultiModelRunItem,
   type PermissionCapability,
   type PermissionMode,
   type PluginSettings,
@@ -47,6 +57,7 @@ import {
   DEFAULT_TIMEOUT_MS,
   MAX_ALLOWED_PEER_CALL_DEPTH,
   MAX_BRIDGE_TIMEOUT_SEC,
+  MAX_HANDOFF_ARTIFACT_ITEMS,
   MAX_PEER_CONTEXT_CHARS,
   MAX_SYNC_WAIT_MS,
   MIN_SYNC_WAIT_MS,
@@ -54,11 +65,13 @@ import {
   isValidTimeoutMs,
   truncateUtf8,
 } from '../shared/validation.ts';
+import { readConversationWorkspace } from '../shared/plugin-data.ts';
 import { getDirectoryIdentity, resolveProjectPath } from '../shared/project-path.ts';
 import { deadRunPatch, isProcessAlive, STALE_NO_PID_MS } from '../shared/run-liveness.ts';
 import {
   ALL_PROJECTS,
   UNATTRIBUTED_PROJECT,
+  conversationGroupId,
   groupRunsByConversationOrRoot,
   groupRunsByRoot,
   parseConversationGroupId,
@@ -70,22 +83,28 @@ import { BotStore, RunAdmissionError } from '../store/bot-store.ts';
 import {
   PEER_RESULT_MAX_BYTES,
   buildChildExecutionScopePrompt,
+  buildFailureReport,
   buildFallbackHandoff,
   buildHandoffContractPrompt,
+  buildPriorAttemptRecoveryContext,
   buildTaskContractPrompt,
   capPeerWaitPayload,
   compactRunForSummary,
+  isSameBotRecoverableCategory,
   parseStructuredHandoffText,
   persistRunOutput,
   readFullRunOutput,
   readRunOutputSlice,
   recoverEmptyParentHandoff,
+  stripPriorAttemptRecoveryContext,
+  type RecoveryLinkedChildSummary,
 } from './handoff.ts';
 import {
   LocalPeerMcpBridge,
   type BridgeRunBinding,
   type PeerCallBridgeResult,
   type PeerDispatchBridgeResult,
+  type PeerHotSwapBridgeResult,
   type PeerWaitBridgeResult,
   type PeerWaitItemResult,
 } from './peer-bridge.ts';
@@ -105,6 +124,7 @@ export { isProcessAlive } from '../shared/run-liveness.ts';
 
 export const MAX_MCP_OUTPUT_BYTES = 900 * 1024;
 const LIVE_PERSIST_INTERVAL_MS = 5_000;
+const DAEMON_IDLE_FALLBACK_GRACE_MS = 15_000;
 const MAX_PROGRESS_CHARS = 240;
 const MAX_STDERR_TAIL_CHARS = 2_048;
 // 16 MiB line limit aligned with zerogrokd ByteLineScanner (eliminates 64 KiB silent drops).
@@ -128,6 +148,7 @@ const INHERITED_PEER_ENV_KEYS = [
 
 export type BotRouterErrorCode =
   | 'busy'
+  | 'multi_model_task_mismatch'
   | 'active_children_pending'
   | 'parent_run_inactive'
   | 'plugin_disabled'
@@ -145,6 +166,7 @@ export type BotRouterErrorCode =
   | 'run_not_found'
   | 'run_still_running'
   | 'hot_swap_failed'
+  | 'peer_hot_swap_forbidden'
   | 'zerogrokd_required'
   | 'invalid_request';
 
@@ -194,11 +216,38 @@ export interface DispatchRequest {
   dependsOnSlots?: string[];
   supervision?: 'one_for_one' | 'rest_for_one';
   maxEpochs?: number;
+  modelProfile?: BotModelProfile;
+  multiModelGroupId?: string;
+  multiModelTaskHash?: string;
+  skipMerge?: boolean;
+  preAdmittedRecord?: BotRunRecord;
 }
 
 export interface DispatchResponse {
   isError: boolean;
   result: BotDispatchResult;
+}
+
+function probeAgySessionDbSig(homeDir: string, conversationId: string): string | undefined {
+  if (!/^[a-zA-Z0-9._-]{4,128}$/.test(conversationId)) return undefined;
+  const cliRoot = path.join(homeDir, '.gemini', 'antigravity-cli');
+  const candidates = [
+    path.join(cliRoot, 'conversations', `${conversationId}.db`),
+    path.join(cliRoot, 'conversations', `${conversationId}.db-wal`),
+    path.join(cliRoot, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
+  ];
+  let found = false;
+  const parts: string[] = [];
+  for (const filePath of candidates) {
+    try {
+      const st = statSync(filePath);
+      found = true;
+      parts.push(`${st.mtimeMs}:${st.size}`);
+    } catch {
+      parts.push('0');
+    }
+  }
+  return found ? parts.join('|') : undefined;
 }
 
 function clipProgressText(text: string, maxChars = MAX_PROGRESS_CHARS): string {
@@ -385,13 +434,14 @@ interface ActiveRunEntry {
   pid?: number;
   lastProgress?: string;
   recentStderr?: string;
+  flushStderr?: () => Promise<void>;
   telemetry: RunTelemetryAccumulator;
   eventWriteChain: Promise<void>;
   submittedHandoff?: HandoffEnvelope;
   finishing?: true;
   controller: AbortController;
   cancellationWarning?: string;
-  cancel: (reason: 'caller' | 'shutdown' | 'reload') => boolean;
+  cancel: (reason: 'caller' | 'shutdown' | 'reload', cascade?: boolean) => boolean;
   done: Promise<BotRunRecord>;
   slotId?: string;
   slotEpoch?: number;
@@ -403,6 +453,11 @@ interface ActiveRunEntry {
   daemonTelemetry?: RunTelemetry;
   daemonWaitAbort?: AbortController;
   baseContextForSwap?: string;
+  diffPatchPath?: string;
+  changedFiles?: string[];
+  modelProfileKey?: string;
+  multiModelGroupId?: string;
+  multiModelTaskHash?: string;
 }
 
 function resolveMaxPeerCallDepth(): number {
@@ -461,14 +516,17 @@ function buildMcpBridgeContext(
   ];
   if (allowedToolNames.includes('peer_call')) {
     lines.push(
-      'Use peer_dispatch + peer_wait for non-blocking parallel delegation (continue local work while peers run, then call peer_wait before submit_handoff), peer_call / peer_batch for synchronous calls, and peer_read to inspect full logs. For complex or splittable independent tasks, you may launch multiple concurrent instances of the same permitted bot (up to 5 active instances per bot). Omit timeoutMs unless a strict deadline is required (0 = unlimited default with 300s idle-stall watchdog).',
+      'Use peer_dispatch + peer_wait for non-blocking parallel delegation (continue local work while peers run, then call peer_wait before submit_handoff), peer_call / peer_batch for synchronous calls, peer_read to inspect full logs, and peer_hot_swap to retry/replace a failed child run with failureReport context (after engine 1x silent retry; revise task or swap fallback peer on repeated/non-recoverable failure). For complex or splittable independent subtasks, you may launch multiple concurrent instances of the same permitted bot with its primary model (up to 5 active instances per bot). Multi-model rule: normal tasks MUST run single-model (default); ONLY for important tasks (e.g. high-stakes review/audit) pass multiModel=true (or models=[...]) on ONE call to fan out multiple configured models of the same bot on the EXACT SAME task — never launch different models of the same bot on different tasks. Omit timeoutMs unless a strict deadline is required (0 = unlimited default with 300s idle-stall watchdog).',
     );
     if (peers.length > 0) {
       lines.push('Permitted peers:');
       const sorted = [...peers].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       for (const peer of sorted) {
         const promptSnippet = peer.routingPrompt.replace(/\s+/g, ' ').trim().slice(0, 80);
-        lines.push(`- ${peer.id} | ${peer.name} (${peer.agent}:${peer.permissionMode}) | ${promptSnippet}`);
+        const extraNote = peer.extraModels?.length
+          ? ` | models: ${resolveBotModelProfiles(peer).map(formatModelProfileLabel).join(', ')}`
+          : '';
+        lines.push(`- ${peer.id} | ${peer.name} (${peer.agent}:${peer.permissionMode})${extraNote} | ${promptSnippet}`);
       }
     }
   }
@@ -485,17 +543,189 @@ function buildPeerRosterContext(
     '[ZeroGrok Peer Bots]',
     `Running as "${callerBotId}". Call peers directly via shell instead of re-dispatching through Antigravity:`,
     '- List: "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" list',
-    `- Call: "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" call --bot <id> --cwd ${JSON.stringify(cwd)} --task "<task>" [--from-run <runId>]`,
+    `- Call (sync): "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" call --bot <id> --cwd ${JSON.stringify(cwd)} --task "<task>" [--from-run <runId>]`,
+    `- Dispatch (async): "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" dispatch --bot <id> --cwd ${JSON.stringify(cwd)} --task "<task>" [--from-run <runId>]`,
+    '- Wait (async): "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" wait [--run-id <runId>] [--mode all|any] [--wait-ms <ms>]',
     '- Batch: "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" batch --spec-file <path> [--cwd <dir>]',
+    '- Hot-Swap (recover failed child keeping progress & sandbox): "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" hot-swap --run-id <failedRunId> [--bot <fallbackId>] [--task "<revised>"] --progress-summary "<summary>" [--inherit-sandbox true|false]',
     '- Detail: "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" read --run-id <runId> [--offset 0 --limit 4000]',
-    'For complex or splittable independent tasks, you may launch multiple concurrent instances of the same permitted bot (up to 5 active instances per bot).',
+    'If a peer call fails or times out (after the engine 1x silent retry), inspect its failureReport (progress, touchedFiles, reason) and run `hot-swap` with a concise `--progress-summary` (keeping CoW sandbox edits and downstream links) or re-dispatch with `--from-run <failedRunId>` rather than dropping the subtask.',
+    'For complex or splittable independent tasks, you may launch multiple concurrent instances of the same permitted bot with its primary model (up to 5 active instances per bot). Multi-model rule: normal tasks MUST stay single-model; ONLY for important tasks pass --multi-model (or --model <sel>) on ONE call to fan out multiple models of the same bot on the EXACT SAME task — never run different models of the same bot on different tasks.',
     'Available peers:',
   ];
   for (const peer of sorted) {
     const promptSnippet = peer.routingPrompt.replace(/\s+/g, ' ').trim().slice(0, 80);
-    lines.push(`- ${peer.id} | ${peer.name} (${peer.agent}:${peer.permissionMode}) | ${promptSnippet}`);
+    const extraNote = peer.extraModels?.length
+      ? ` | models: ${resolveBotModelProfiles(peer).map(formatModelProfileLabel).join(', ')}`
+      : '';
+    lines.push(`- ${peer.id} | ${peer.name} (${peer.agent}:${peer.permissionMode})${extraNote} | ${promptSnippet}`);
   }
   return lines.join('\n');
+}
+
+function resolveCanonicalCwd(cwd: string): string {
+  try {
+    return realpathSync(cwd);
+  } catch {
+    return path.resolve(cwd);
+  }
+}
+
+export function computeMultiModelTaskHash(
+  cwd: string,
+  task: string,
+  context?: string,
+  fromRunIds?: readonly string[],
+): string {
+  const canonical = resolveCanonicalCwd(cwd);
+  const sortedFrom = Array.from(
+    new Set((fromRunIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  ).sort();
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify([canonical, task.trim(), (context ?? '').trim(), sortedFrom]))
+    .digest('hex');
+}
+
+function resolveProfileForRun(
+  bot: BotConfig,
+  sourceRun: Pick<BotRunRecord, 'agent' | 'modelProfileKey' | 'telemetry'>,
+): BotModelProfile {
+  const configured = resolveBotModelProfiles(bot);
+  if (sourceRun.modelProfileKey) {
+    const exact = configured.find((p) => modelProfileKey(p) === sourceRun.modelProfileKey);
+    if (exact) return exact;
+  }
+  const reqModel = sourceRun.telemetry?.requestedModel?.trim();
+  const reqEffort = sourceRun.telemetry?.requestedReasoningEffort?.trim();
+  const byMeta = configured.find(
+    (p) =>
+      p.agent === sourceRun.agent &&
+      (p.model?.trim() || undefined) === (reqModel || undefined) &&
+      (p.reasoningEffort?.trim() || undefined) === (reqEffort || undefined),
+  );
+  if (byMeta) return byMeta;
+  return {
+    agent: sourceRun.agent,
+    ...(reqModel ? { model: reqModel } : {}),
+    ...(reqEffort ? { reasoningEffort: reqEffort } : {}),
+  };
+}
+
+function capPeerCallMultiModelPayload(result: PeerCallBridgeResult, maxBytes: number): PeerCallBridgeResult {
+  const sizeOf = (v: PeerCallBridgeResult) => Buffer.byteLength(JSON.stringify(v), 'utf8');
+  if (sizeOf(result) <= maxBytes || !result.runs) return result;
+  let runs = result.runs.map((item) => ({
+    ...item,
+    ...(item.handoff
+      ? {
+          handoff: {
+            ...item.handoff,
+            summary: truncateUtf8(item.handoff.summary, 900),
+            evidence: item.handoff.evidence.slice(0, 3).map((e) => truncateUtf8(e, 140)),
+            artifacts: item.handoff.artifacts.slice(0, 4),
+            ...(item.handoff.openIssues ? { openIssues: item.handoff.openIssues.slice(0, 2) } : {}),
+          },
+        }
+      : {}),
+    ...(item.error ? { error: truncateUtf8(item.error, 240) } : {}),
+    ...(item.changedFiles ? { changedFiles: item.changedFiles.slice(0, 12) } : {}),
+  }));
+  let candidate: PeerCallBridgeResult = { ...result, runs };
+  if (sizeOf(candidate) <= maxBytes) return candidate;
+
+  for (const summaryCap of [400, 180, 80]) {
+    runs = runs.map((item) => ({
+      ...item,
+      ...(item.handoff
+        ? {
+            handoff: {
+              ...item.handoff,
+              summary: truncateUtf8(item.handoff.summary, summaryCap),
+              evidence: [],
+              artifacts: item.handoff.artifacts.slice(0, 2),
+              openIssues: undefined,
+            },
+          }
+        : {}),
+      failureReport: undefined,
+      changedFiles: undefined,
+    }));
+    candidate = { ...candidate, runs };
+    if (sizeOf(candidate) <= maxBytes) return candidate;
+  }
+
+  // Stage 2: strip artifact notes, clamp unblock/error, drop artifacts/outputRef, and shrink summaries strictly under maxBytes.
+  runs = runs.map((item) => ({
+    ...item,
+    ...(item.handoff
+      ? {
+          handoff: {
+            ...item.handoff,
+            artifacts: item.handoff.artifacts.map(({ path: p, kind }) => ({ path: p, kind })),
+          },
+        }
+      : {}),
+  }));
+  candidate = { ...candidate, runs };
+  if (sizeOf(candidate) <= maxBytes) return candidate;
+
+  runs = runs.map((item) => ({
+    ...item,
+    ...(item.handoff
+      ? {
+          handoff: {
+            ...item.handoff,
+            ...(item.handoff.unblock ? { unblock: truncateUtf8(item.handoff.unblock, 120) } : {}),
+          },
+        }
+      : {}),
+    ...(item.error ? { error: truncateUtf8(item.error, 120) } : {}),
+  }));
+  candidate = { ...candidate, runs };
+  if (sizeOf(candidate) <= maxBytes) return candidate;
+
+  runs = runs.map((item) => ({
+    ...item,
+    ...(item.handoff ? { handoff: { ...item.handoff, artifacts: [] } } : {}),
+  }));
+  candidate = { ...candidate, runs };
+  if (sizeOf(candidate) <= maxBytes) return candidate;
+
+  runs = runs.map((item) => {
+    const next = { ...item };
+    delete next.outputRef;
+    return next;
+  });
+  candidate = { ...candidate, runs };
+  if (sizeOf(candidate) <= maxBytes) return candidate;
+
+  for (const [sumCap, msgCap] of [
+    [40, 48],
+    [20, 0],
+  ] as const) {
+    runs = runs.map((item) => {
+      const next = { ...item };
+      if (msgCap === 0) {
+        delete next.error;
+      } else if (next.error) {
+        next.error = truncateUtf8(next.error, msgCap);
+      }
+      if (next.handoff) {
+        next.handoff = {
+          ...next.handoff,
+          summary: truncateUtf8(next.handoff.summary, sumCap),
+          ...(msgCap === 0 ? { unblock: undefined } : next.handoff.unblock ? { unblock: truncateUtf8(next.handoff.unblock, msgCap) } : {}),
+        };
+      }
+      return next;
+    });
+    candidate = { ...candidate, runs };
+    if (sizeOf(candidate) <= maxBytes) return candidate;
+  }
+
+  runs = runs.map(({ handoff: _h, error: _e, outputRef: _o, failureReport: _f, changedFiles: _c, ...minimal }) => minimal);
+  return { ...candidate, runs };
 }
 
 function unregisteredHealth(agent: AgentType): HealthStatus {
@@ -540,7 +770,39 @@ const NON_RECOVERABLE_FAILURE_KEYWORDS = [
   'stale_fencing_token',
   'exhausted maxepochs',
   'runtime_reloading',
+  'scopeviolation',
+  'scope_violation',
+  'forbiddenpattern',
+  'forbidden_pattern',
 ] as const;
+
+async function killProcessGroupWithEscalation(pid: number, graceMs = 400): Promise<void> {
+  if (pid <= 1 || pid === process.pid || !isProcessAlive(pid)) return;
+  const sendSig = (sig: NodeJS.Signals) => {
+    try {
+      if (process.platform !== 'win32') process.kill(-pid, sig);
+      else process.kill(pid, sig);
+    } catch {
+      try {
+        process.kill(pid, sig);
+      } catch {
+        // Process may have exited between check and signal.
+      }
+    }
+  };
+  sendSig('SIGTERM');
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) return;
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, 40);
+      t.unref();
+    });
+  }
+  if (isProcessAlive(pid)) {
+    sendSig('SIGKILL');
+  }
+}
 
 export class BotRouter {
   private readonly store: BotStore;
@@ -551,6 +813,7 @@ export class BotRouter {
   private readonly idleWatchdogTickMs: number;
   private readonly idleSleepJumpThresholdMs: number;
   private readonly idlePostWakeGraceMs: number;
+  private readonly daemonIdleFallbackGraceMs: number;
   private readonly now: () => number;
   private readonly optionsCache = new Map<AgentType, AgentOptionsCatalog>();
   private readonly optionsInFlight = new Map<AgentType, Promise<AgentOptionsCatalog>>();
@@ -565,19 +828,54 @@ export class BotRouter {
   private readonly rootCoordinatorEvents = new Map<string, CoordinatorTreeEvent[]>();
   private readonly rootCoordinatorWaiters = new Map<string, Set<() => void>>();
   private readonly autoRecoveringSlots = new Set<string>();
+  private readonly autoRetriedSameBotSlots = new Set<string>();
   private readonly slotSwapMeta = new Map<
     string,
-    { baseContext?: string; requireMcpHandoff?: boolean }
+    { baseContext?: string; requireMcpHandoff?: boolean; skipMerge?: boolean }
   >();
   private readonly conversationIndex?: ConversationRunIndex;
+  private readonly conversationCancelEpochs = new Map<string, number>();
   private acceptingRuns = true;
   private shutdownPromise?: Promise<void>;
 
+  private cancelActiveDescendants(
+    rootParentRunId: string,
+    reason: 'caller' | 'shutdown' | 'reload',
+  ): void {
+    const descendantIds = new Set<string>([rootParentRunId]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const candidate of this.activeRuns.values()) {
+        if (!descendantIds.has(candidate.runId) && candidate.parentRunId && descendantIds.has(candidate.parentRunId)) {
+          descendantIds.add(candidate.runId);
+          grew = true;
+        }
+      }
+    }
+    descendantIds.delete(rootParentRunId);
+    for (const descId of descendantIds) {
+      const desc = this.activeRuns.get(descId);
+      if (desc && !desc.controller.signal.aborted) {
+        desc.cancel(reason, true);
+      }
+    }
+  }
+
+  private async readRunEventItems(runId: string, limit: number): Promise<RunStreamEvent[]> {
+    try {
+      const res = await readRunEvents(this.store.dataDir, runId, { limit });
+      return res.events;
+    } catch {
+      return [];
+    }
+  }
+
   private recordSlotSwapMeta(
     slotId: string,
-    meta: { baseContext?: string; requireMcpHandoff?: boolean },
+    meta: { baseContext?: string; requireMcpHandoff?: boolean; skipMerge?: boolean },
   ): void {
-    if (!meta.baseContext && !meta.requireMcpHandoff) return;
+    if (!meta.baseContext && !meta.requireMcpHandoff && !meta.skipMerge) return;
     if (this.slotSwapMeta.has(slotId)) {
       this.slotSwapMeta.delete(slotId);
     } else if (this.slotSwapMeta.size >= 500) {
@@ -596,6 +894,7 @@ export class BotRouter {
     idleWatchdogTickMs?: number;
     idleSleepJumpThresholdMs?: number;
     idlePostWakeGraceMs?: number;
+    daemonIdleFallbackGraceMs?: number;
     now?: () => number;
     zerogrokd?: ZerogrokdClient | false;
     zerogrokdBin?: string;
@@ -614,6 +913,7 @@ export class BotRouter {
       deps.idleSleepJumpThresholdMs ?? DEFAULT_IDLE_SLEEP_JUMP_THRESHOLD_MS,
     );
     this.idlePostWakeGraceMs = Math.max(10, deps.idlePostWakeGraceMs ?? DEFAULT_IDLE_POST_WAKE_GRACE_MS);
+    this.daemonIdleFallbackGraceMs = Math.max(0, deps.daemonIdleFallbackGraceMs ?? DAEMON_IDLE_FALLBACK_GRACE_MS);
     this.now = deps.now ?? Date.now;
     if (deps.zerogrokd instanceof ZerogrokdClient) {
       this.zerogrokd = deps.zerogrokd;
@@ -640,6 +940,13 @@ export class BotRouter {
           id: b.id,
           name: b.name,
           agent: b.agent,
+          ...(b.model ? { model: b.model } : {}),
+          ...(b.extraModels?.length
+            ? {
+                extraModels: b.extraModels.map((m) => formatModelProfileLabel(m)),
+                modelCount: 1 + b.extraModels.length,
+              }
+            : {}),
           permissionMode: b.permissionMode,
           whenToUse: b.routingPrompt.replace(/\s+/g, ' ').trim().slice(0, 80),
           inCallChain: chain.has(b.id),
@@ -656,6 +963,111 @@ export class BotRouter {
 
         const targetCwd = peerReq.cwd?.trim() || binding.cwd;
         const nextDepth = binding.callDepth + 1;
+        if (peerReq.multiModel === false && peerReq.models !== undefined) {
+          throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
+        }
+        if (peerReq.multiModel || peerReq.models !== undefined) {
+          const multi = await this.dispatchBotMultiModel({
+            botId: peerReq.botId,
+            task: peerReq.task,
+            cwd: targetCwd,
+            context: peerReq.context,
+            fromRunIds: peerReq.fromRunIds,
+            timeoutMs: peerReq.timeoutMs,
+            idleTimeoutMs: peerReq.idleTimeoutMs,
+            waitMs: MAX_SYNC_WAIT_MS,
+            signal,
+            parentRunId: binding.runId,
+            syncPeerCall: true,
+            requireActiveBridgeParent: true,
+            rootRunId: binding.rootRunId,
+            ...(binding.conversationId ? { conversationId: binding.conversationId } : {}),
+            callerBotId: binding.botId,
+            callDepth: nextDepth,
+            callChain: binding.callChain,
+            multiModel: peerReq.multiModel,
+            models: peerReq.models,
+          });
+          const settledItems = await Promise.all(
+            multi.result.runs.map(async (item) => {
+              let finalRec: BotRunRecord | undefined;
+              let trackedRunId = item.runId;
+              if (item.status === 'running') {
+                let current = await this.waitForRun(trackedRunId, MAX_SYNC_WAIT_MS, signal);
+                while (current && !signal.aborted) {
+                  if (current.supersededByRunId) {
+                    const latest = await this.resolveLatestEpochRun(current.runId);
+                    if (latest && latest.runId !== current.runId) {
+                      trackedRunId = latest.runId;
+                      current = await this.enrichRun(latest);
+                      continue;
+                    }
+                  }
+                  if (current.status !== 'running' && !this.activeRuns.get(current.runId)?.hotSwapping) {
+                    break;
+                  }
+                  current = await this.waitForRun(trackedRunId, MAX_SYNC_WAIT_MS, signal);
+                }
+                if (signal.aborted && (!current || current.status === 'running')) {
+                  this.activeRuns.get(trackedRunId)?.cancel('caller');
+                  current = await this.waitForRun(trackedRunId, 2_000).catch(() => current);
+                }
+                finalRec = current;
+              }
+              const r = finalRec;
+              const rawError = r?.error ?? item.error;
+              return {
+                runId: r?.runId ?? item.runId,
+                agent: r?.agent ?? item.agent,
+                ...(item.model ? { model: item.model } : {}),
+                modelProfileKey: r?.modelProfileKey ?? item.modelProfileKey,
+                status: r?.status ?? item.status,
+                durationMs: r?.durationMs ?? item.durationMs,
+                ...((r?.handoff ?? item.handoff) ? { handoff: r?.handoff ?? item.handoff } : {}),
+                ...((r?.failureReport ?? item.failureReport)
+                  ? { failureReport: r?.failureReport ?? item.failureReport }
+                  : {}),
+                ...((r?.outputRef ?? item.outputRef) ? { outputRef: r?.outputRef ?? item.outputRef } : {}),
+                ...((r?.mergeStatus ?? item.mergeStatus) ? { mergeStatus: r?.mergeStatus ?? item.mergeStatus } : {}),
+                ...((r?.diffPatchPath ?? item.diffPatchPath)
+                  ? { diffPatchPath: r?.diffPatchPath ?? item.diffPatchPath }
+                  : {}),
+                ...((r?.changedFiles ?? item.changedFiles)
+                  ? { changedFiles: r?.changedFiles ?? item.changedFiles }
+                  : {}),
+                ...(rawError ? { error: truncateUtf8(rawError, 600) } : {}),
+              };
+            }),
+          );
+          const allDone = settledItems.every((r) => r.status === 'completed');
+          const allDenied = settledItems.every((r) => r.status === 'denied');
+          const allTimedOut = settledItems.every((r) => r.status === 'timeout');
+          const allCancelled = settledItems.every((r) => r.status === 'cancelled');
+          const overallStatus: BotRunStatus = allDone
+            ? 'completed'
+            : allDenied
+              ? 'denied'
+              : allTimedOut
+                ? 'timeout'
+                : allCancelled
+                  ? 'cancelled'
+                  : 'failed';
+          const totalDurationMs = settledItems.reduce((acc, r) => Math.max(acc, r.durationMs), 0);
+          return capPeerCallMultiModelPayload(
+            {
+              runId: settledItems[0]?.runId ?? '',
+              botId: multi.result.botId,
+              status: overallStatus,
+              durationMs: totalDurationMs,
+              multiModel: true,
+              multiModelGroupId: multi.result.multiModelGroupId,
+              runIds: settledItems.map((r) => r.runId),
+              runs: settledItems,
+            },
+            PEER_RESULT_MAX_BYTES,
+          );
+        }
+
         const dispatchRes = await this.dispatchBot({
           botId: peerReq.botId,
           task: peerReq.task,
@@ -706,7 +1118,10 @@ export class BotRouter {
         const status = finalRec?.status ?? dispatchRes.result.status;
         const durationMs = finalRec?.durationMs ?? dispatchRes.result.durationMs;
         const handoff = finalRec?.handoff ?? dispatchRes.result.handoff;
+        const failureReport = finalRec?.failureReport ?? dispatchRes.result.failureReport;
         const outputRef = finalRec?.outputRef ?? dispatchRes.result.outputRef;
+        const slotId = finalRec?.slotId ?? dispatchRes.result.slotId;
+        const slotEpoch = finalRec?.slotEpoch ?? dispatchRes.result.slotEpoch;
         const rawError = finalRec?.error ?? dispatchRes.result.error;
         const error = rawError ? truncateUtf8(rawError, 600) : undefined;
         return {
@@ -716,7 +1131,10 @@ export class BotRouter {
           durationMs,
           ...(resolvedRunId !== dispatchRes.result.runId ? { recoveredFromRunId: dispatchRes.result.runId } : {}),
           ...(handoff ? { handoff } : {}),
+          ...(failureReport ? { failureReport } : {}),
           ...(outputRef ? { outputRef } : {}),
+          ...(slotId ? { slotId } : {}),
+          ...(slotEpoch !== undefined ? { slotEpoch } : {}),
           ...(error ? { error } : {}),
         };
       },
@@ -730,6 +1148,50 @@ export class BotRouter {
         }
         const targetCwd = peerReq.cwd?.trim() || binding.cwd;
         const nextDepth = binding.callDepth + 1;
+        if (peerReq.multiModel === false && peerReq.models !== undefined) {
+          throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
+        }
+        if (peerReq.multiModel || peerReq.models !== undefined) {
+          const { result: multi } = await this.dispatchBotMultiModel({
+            botId: peerReq.botId,
+            task: peerReq.task,
+            cwd: targetCwd,
+            context: peerReq.context,
+            fromRunIds: peerReq.fromRunIds,
+            timeoutMs: peerReq.timeoutMs,
+            idleTimeoutMs: peerReq.idleTimeoutMs,
+            waitMs: 0,
+            parentRunId: binding.runId,
+            requireActiveBridgeParent: true,
+            rootRunId: binding.rootRunId,
+            ...(binding.conversationId ? { conversationId: binding.conversationId } : {}),
+            callerBotId: binding.botId,
+            callDepth: nextDepth,
+            callChain: binding.callChain,
+            multiModel: peerReq.multiModel,
+            models: peerReq.models,
+          });
+          const startedAt = new Date().toISOString();
+          return {
+            runId: multi.runIds[0] ?? '',
+            botId: multi.botId,
+            agent: multi.runs[0]?.agent ?? 'antigravity',
+            permissionMode: multi.permissionMode,
+            status: multi.status,
+            startedAt,
+            multiModel: true,
+            multiModelGroupId: multi.multiModelGroupId,
+            runIds: multi.runIds,
+            runs: multi.runs.map((r) => ({
+              runId: r.runId,
+              agent: r.agent,
+              ...(r.model ? { model: r.model } : {}),
+              modelProfileKey: r.modelProfileKey,
+              status: r.status,
+              startedAt,
+            })),
+          };
+        }
         const { result } = await this.dispatchBot({
           botId: peerReq.botId,
           task: peerReq.task,
@@ -934,11 +1396,19 @@ export class BotRouter {
           return {
             runId: r.runId,
             botId: r.botId,
+            agent: r.agent,
+            ...(r.modelProfileKey ? { modelProfileKey: r.modelProfileKey } : {}),
             status: r.status,
             durationMs: r.durationMs ?? 0,
             ...recovered,
             ...(r.handoff ? { handoff: r.handoff } : {}),
+            ...(r.failureReport ? { failureReport: r.failureReport } : {}),
             ...(r.outputRef ? { outputRef: r.outputRef } : {}),
+            ...(r.slotId ? { slotId: r.slotId } : {}),
+            ...(r.slotEpoch !== undefined ? { slotEpoch: r.slotEpoch } : {}),
+            ...(r.mergeStatus ? { mergeStatus: r.mergeStatus } : {}),
+            ...(r.diffPatchPath ? { diffPatchPath: r.diffPatchPath } : {}),
+            ...(r.changedFiles ? { changedFiles: r.changedFiles } : {}),
             ...(r.error ? { error: truncateUtf8(r.error, 600) } : {}),
           };
         });
@@ -979,6 +1449,102 @@ export class BotRouter {
             .catch(() => undefined);
         }
         return slice;
+      },
+      hotSwapPeer: async (binding, swapReq, signal): Promise<PeerHotSwapBridgeResult> => {
+        const callerEntry = this.activeRuns.get(binding.runId);
+        if (!callerEntry || callerEntry.supersededByRunId || callerEntry.finishing) {
+          throw new BotRouterError(
+            'parent_run_inactive',
+            `Caller run "${binding.runId}" is no longer active; cannot hot-swap peers.`,
+          );
+        }
+        let sourceRun: BotRunRecord | undefined;
+        if (swapReq.runId?.trim()) {
+          sourceRun = await this.resolveLatestEpochRun(swapReq.runId.trim());
+        } else if (swapReq.slotId?.trim()) {
+          const all = await this.store.listRuns({ limit: 200 });
+          const cleanSlot = swapReq.slotId.trim();
+          const matched =
+            all.find((r) => r.slotId === cleanSlot && !r.supersededByRunId) ??
+            all.find((r) => r.slotId === cleanSlot);
+          if (matched) {
+            sourceRun = await this.resolveLatestEpochRun(matched.runId);
+          }
+        }
+        if (!sourceRun) {
+          throw new BotRouterError(
+            'run_not_found',
+            `Target run or slot "${swapReq.runId ?? swapReq.slotId ?? ''}" was not found.`,
+          );
+        }
+        if (sourceRun.runId === binding.runId) {
+          throw new BotRouterError('peer_hot_swap_forbidden', 'Cannot hot-swap your own run.');
+        }
+        const targetRoot = sourceRun.rootRunId ?? sourceRun.runId;
+        if (targetRoot !== binding.rootRunId || sourceRun.parentRunId !== binding.runId) {
+          throw new BotRouterError(
+            'peer_hot_swap_forbidden',
+            `Run "${sourceRun.runId}" is not a direct child of caller "${binding.runId}" within the active call tree.`,
+          );
+        }
+        const resolvedSwapSlot =
+          swapReq.slotId !== undefined ? swapReq.slotId.trim() : undefined;
+        if (resolvedSwapSlot !== undefined && resolvedSwapSlot !== sourceRun.slotId) {
+          throw new BotRouterError(
+            'invalid_request',
+            `slotId "${resolvedSwapSlot}" does not match run "${sourceRun.runId}" slot "${sourceRun.slotId ?? 'none'}".`,
+          );
+        }
+        const targetBotId = swapReq.newBotId?.trim() || sourceRun.botId;
+        if (binding.callChain.includes(targetBotId)) {
+          throw new BotRouterError(
+            'peer_cycle_detected',
+            `Peer call cycle detected: "${targetBotId}" is already in active call chain (${binding.callChain.join(' -> ')}).`,
+          );
+        }
+        const { bot: targetBot } = await this.validateDispatchAccess(targetBotId, binding.botId);
+        if (PERMISSION_RANK[targetBot.permissionMode] > PERMISSION_RANK[sourceRun.permissionMode]) {
+          throw new BotRouterError(
+            'peer_hot_swap_forbidden',
+            `Cannot escalate permission from "${sourceRun.permissionMode}" to "${targetBot.permissionMode}" via peer_hot_swap.`,
+          );
+        }
+
+        const waitMs = swapReq.waitMs ?? MAX_SYNC_WAIT_MS;
+        const swapRes = await this.hotSwapSlot({
+          slotId: sourceRun.slotId,
+          runId: sourceRun.runId,
+          newBotId: targetBot.id,
+          revisedTask: swapReq.revisedTask,
+          progressSummary: swapReq.progressSummary,
+          inheritPriorSandbox: swapReq.inheritPriorSandbox,
+          reason: swapReq.reason ?? 'peer_hot_swap',
+          callerCallChain: binding.callChain,
+          waitMs,
+          signal,
+        });
+        const newRun = await this.store.getRun(swapRes.newRunId).catch(() => undefined);
+        return {
+          slotId: swapRes.slotId,
+          epoch: swapRes.epoch,
+          oldRunId: swapRes.oldRunId,
+          newRunId: swapRes.newRunId,
+          botId: swapRes.botId,
+          botName: swapRes.botName,
+          status: newRun?.status ?? swapRes.status,
+          ...(newRun?.durationMs !== undefined ? { durationMs: newRun.durationMs } : {}),
+          ...(newRun?.handoff ? { handoff: newRun.handoff } : {}),
+          ...((newRun?.failureReport ?? swapRes.failureReport)
+            ? { failureReport: newRun?.failureReport ?? swapRes.failureReport }
+            : {}),
+          ...(newRun?.outputRef ? { outputRef: newRun.outputRef } : {}),
+          ...(newRun?.error ? { error: truncateUtf8(newRun.error, 600) } : {}),
+          ...(swapRes.inheritedPriorSandbox !== undefined
+            ? { inheritedPriorSandbox: swapRes.inheritedPriorSandbox }
+            : {}),
+          ...(swapRes.inheritedChangedFiles ? { inheritedChangedFiles: swapRes.inheritedChangedFiles } : {}),
+          ...(swapRes.relinkedChildRunIds ? { relinkedChildRunIds: swapRes.relinkedChildRunIds } : {}),
+        };
       },
     });
   }
@@ -1079,8 +1645,13 @@ export class BotRouter {
     };
 
     const failedTargets = new Set<ActiveRunEntry>();
-    const autoRecoverCandidates: Array<{ target: ActiveRunEntry; ev: ZerogrokdCoordinatorEvent }> = [];
+    const autoRecoverCandidates: Array<{
+      target: ActiveRunEntry;
+      ev: ZerogrokdCoordinatorEvent;
+      coordEvent?: CoordinatorTreeEvent;
+    }> = [];
     const pendingDeliverables: Array<{ coordEvent: CoordinatorTreeEvent; target?: ActiveRunEntry }> = [];
+    const pendingFailedEvents: Array<{ coordEvent: CoordinatorTreeEvent; target?: ActiveRunEntry }> = [];
     let hasNewMilestone = false;
 
     for (const ev of events) {
@@ -1112,11 +1683,28 @@ export class BotRouter {
           .catch(() => {});
       }
 
+      let willTryRecover = false;
+      if (
+        ev.eventType === 'SlotAttemptFailed' &&
+        target &&
+        target.daemonRunId === ev.runId &&
+        !target.supersededByRunId &&
+        !target.hotSwapping
+      ) {
+        willTryRecover = Boolean(
+          target.slotId &&
+            !this.autoRecoveringSlots.has(target.slotId) &&
+            this.isAutoRecoverableFailure(ev),
+        );
+      }
+
+      let createdCoordEvent: CoordinatorTreeEvent | undefined;
       if (COORDINATOR_WAKEUP_EVENT_TYPES.has(ev.eventType)) {
         const storedMatch = target ? undefined : await lookupStoredByDaemonId(ev.runId);
         const payloadObj =
           ev.payload && typeof ev.payload === 'object' ? (ev.payload as Record<string, unknown>) : undefined;
         const epoch = typeof payloadObj?.epoch === 'number' ? payloadObj.epoch : undefined;
+        const maxEpochs = typeof payloadObj?.maxEpochs === 'number' ? payloadObj.maxEpochs : undefined;
         const handoff =
           ev.eventType === 'DeliverableReady' &&
           payloadObj?.handoff &&
@@ -1133,6 +1721,20 @@ export class BotRouter {
           storedMatch?.botName ??
           target?.botId ??
           ev.botId;
+        let liveFailureReport = storedMatch?.failureReport;
+        if (!liveFailureReport && (ev.eventType === 'SlotAttemptFailed' || ev.eventType === 'EscalationRequired') && target) {
+          const recentEvs = await this.readRunEventItems(target.runId, 100);
+          liveFailureReport = buildFailureReport({
+            status: 'failed',
+            errorText: ev.summary,
+            stderr: target.recentStderr,
+            telemetry: target.daemonTelemetry ?? target.telemetry.snapshot(),
+            events: recentEvs,
+            lastProgress: target.lastProgress,
+            attemptEpoch: epoch ?? target.slotEpoch,
+            maxEpochs,
+          });
+        }
         const coordEvent: CoordinatorTreeEvent = {
           eventId: ev.eventId,
           eventType: ev.eventType,
@@ -1146,13 +1748,17 @@ export class BotRouter {
           isError: isErr,
           ...(epoch !== undefined ? { epoch } : {}),
           ...(handoff ? { handoff } : {}),
+          ...(liveFailureReport ? { failureReport: liveFailureReport } : {}),
         };
+        createdCoordEvent = coordEvent;
         if (ev.eventType === 'DeliverableReady') {
           pendingDeliverables.push({
             coordEvent,
             ...(target && target.daemonRunId === ev.runId ? { target } : {}),
           });
-        } else if (this.recordCoordinatorEvent(rootRunId, coordEvent)) {
+        } else if (!willTryRecover && (ev.eventType === 'SlotAttemptFailed' || ev.eventType === 'EscalationRequired') && target && target.daemonRunId === ev.runId) {
+          pendingFailedEvents.push({ coordEvent, target });
+        } else if (!willTryRecover && this.recordCoordinatorEvent(rootRunId, coordEvent)) {
           hasNewMilestone = true;
         }
       }
@@ -1164,15 +1770,10 @@ export class BotRouter {
         !target.supersededByRunId &&
         !target.hotSwapping
       ) {
-        const canTryRecover = Boolean(
-          target.slotId &&
-            !this.autoRecoveringSlots.has(target.slotId) &&
-            this.isAutoRecoverableFailure(ev),
-        );
-        if (canTryRecover && target.slotId) {
+        if (willTryRecover && target.slotId) {
           this.autoRecoveringSlots.add(target.slotId);
           target.hotSwapping = true;
-          autoRecoverCandidates.push({ target, ev });
+          autoRecoverCandidates.push({ target, ev, coordEvent: createdCoordEvent });
         } else {
           failedTargets.add(target);
         }
@@ -1185,8 +1786,37 @@ export class BotRouter {
         target.daemonWaitAbort?.abort();
       }
     }
-    for (const { target, ev } of autoRecoverCandidates) {
-      void this.tryAutoRecoverSlot(target, ev);
+    for (const { target, ev, coordEvent } of autoRecoverCandidates) {
+      void this.tryAutoRecoverSlot(target, ev, coordEvent);
+    }
+    if (pendingFailedEvents.length > 0) {
+      const resolvedFailedByRunId = new Map<string, BotRunRecord>();
+      await Promise.all(
+        pendingFailedEvents
+          .map((item) => item.target)
+          .filter((t): t is ActiveRunEntry => Boolean(t))
+          .map(async (t) => {
+            const doneRec = await Promise.race([
+              t.done.catch(() => undefined),
+              new Promise<undefined>((resolve) => {
+                const timer = setTimeout(() => resolve(undefined), 1_500);
+                timer.unref();
+              }),
+            ]);
+            if (doneRec) resolvedFailedByRunId.set(t.runId, doneRec);
+          }),
+      );
+      for (const { coordEvent } of pendingFailedEvents) {
+        const resolved =
+          resolvedFailedByRunId.get(coordEvent.runId) ??
+          (await this.store.getRun(coordEvent.runId).catch(() => undefined));
+        if (resolved?.failureReport) {
+          coordEvent.failureReport = resolved.failureReport;
+        }
+        if (this.recordCoordinatorEvent(rootRunId, coordEvent)) {
+          hasNewMilestone = true;
+        }
+      }
     }
     if (pendingDeliverables.length > 0) {
       const resolvedByRunId = new Map<string, BotRunRecord>();
@@ -1236,26 +1866,73 @@ export class BotRouter {
     return !NON_RECOVERABLE_FAILURE_KEYWORDS.some((kw) => lower.includes(kw));
   }
 
-  private async tryAutoRecoverSlot(target: ActiveRunEntry, _ev: ZerogrokdCoordinatorEvent): Promise<void> {
+  private recordAutoRetriedSameBotSlot(slotId: string): void {
+    if (this.autoRetriedSameBotSlots.has(slotId)) {
+      this.autoRetriedSameBotSlots.delete(slotId);
+    } else if (this.autoRetriedSameBotSlots.size >= 500) {
+      const oldest = this.autoRetriedSameBotSlots.keys().next().value;
+      if (oldest !== undefined) this.autoRetriedSameBotSlots.delete(oldest);
+    }
+    this.autoRetriedSameBotSlots.add(slotId);
+  }
+
+  private async tryAutoRecoverSlot(
+    target: ActiveRunEntry,
+    ev: ZerogrokdCoordinatorEvent,
+    coordEvent?: CoordinatorTreeEvent,
+  ): Promise<void> {
     const slotId = target.slotId;
     const rootRunId = target.rootRunId ?? target.runId;
-    if (!slotId) {
+    const finishWithoutRecover = async () => {
       target.hotSwapping = false;
-      target.daemonWaitAbort?.abort();
+      if (!target.supersededByRunId) {
+        target.daemonWaitAbort?.abort();
+      }
+      const doneRec = await Promise.race([
+        target.done.catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          const t = setTimeout(() => resolve(undefined), 1_500);
+          t.unref();
+        }),
+      ]);
+      if (coordEvent) {
+        if (doneRec?.failureReport) {
+          coordEvent.failureReport = doneRec.failureReport;
+        }
+        this.recordCoordinatorEvent(rootRunId, coordEvent);
+      }
       this.notifyCoordinatorWaiters(rootRunId);
+    };
+    if (!slotId) {
+      await finishWithoutRecover();
       return;
     }
+    const convId = target.conversationId?.trim();
+    const cancelEpochAtStart = convId ? (this.conversationCancelEpochs.get(convId) ?? 0) : 0;
+    const isCancelledMidRecover = () =>
+      target.controller.signal.aborted ||
+      Boolean(convId && (this.conversationCancelEpochs.get(convId) ?? 0) !== cancelEpochAtStart);
     try {
-      if (!this.acceptingRuns || target.supersededByRunId) {
+      if (!this.acceptingRuns || target.supersededByRunId || isCancelledMidRecover()) {
         if (!target.supersededByRunId) target.hotSwapping = false;
         return;
       }
-      const [sourceRun, bots, allRuns] = await Promise.all([
+      await target.flushStderr?.().catch(() => {});
+      if (!target.recentStderr) {
+        await new Promise((r) => setTimeout(r, 30));
+        await target.flushStderr?.().catch(() => {});
+      }
+      const [sourceRun, bots, allRuns, recentEvs] = await Promise.all([
         this.store.getRun(target.runId),
         this.store.listBots(),
         this.store.listRuns({ limit: 200 }),
+        this.readRunEventItems(target.runId, 150),
       ]);
-      if (!this.acceptingRuns || !sourceRun || sourceRun.supersededByRunId || target.supersededByRunId) {
+      const sourceConvId = convId || sourceRun?.conversationId?.trim();
+      const cancelledNow =
+        isCancelledMidRecover() ||
+        Boolean(sourceConvId && !convId && (this.conversationCancelEpochs.get(sourceConvId) ?? 0) > 0);
+      if (!this.acceptingRuns || !sourceRun || sourceRun.supersededByRunId || target.supersededByRunId || cancelledNow) {
         if (!target.supersededByRunId) target.hotSwapping = false;
         return;
       }
@@ -1265,6 +1942,27 @@ export class BotRouter {
       const triedBotIds = new Set(slotRuns.map((r) => r.botId));
       triedBotIds.add(sourceRun.botId);
 
+      const payloadObj =
+        ev.payload && typeof ev.payload === 'object' ? (ev.payload as Record<string, unknown>) : undefined;
+      const attemptEpoch =
+        typeof payloadObj?.epoch === 'number' ? payloadObj.epoch : (sourceRun.slotEpoch ?? target.slotEpoch ?? 1);
+      const maxEpochs = typeof payloadObj?.maxEpochs === 'number' ? payloadObj.maxEpochs : undefined;
+
+      const liveFailureReport = buildFailureReport({
+        status: 'failed',
+        errorText: ev.summary,
+        stderr: target.recentStderr,
+        rawOutput: sourceRun.output,
+        telemetry: target.daemonTelemetry ?? target.telemetry.snapshot(),
+        events: recentEvs,
+        lastProgress: target.lastProgress,
+        attemptEpoch,
+        maxEpochs,
+      });
+      if (coordEvent) {
+        coordEvent.failureReport = liveFailureReport;
+      }
+
       const sourceBot = bots.find((b) => b.id === sourceRun.botId);
       const initialEpochBot = slotRuns[0] ? bots.find((b) => b.id === slotRuns[0].botId) : undefined;
       const candidateIds = Array.from(
@@ -1272,6 +1970,7 @@ export class BotRouter {
       );
 
       let chosenBot: BotConfig | undefined;
+      let swapReason = 'auto_recover_fallback';
       const settings = this.store.getPluginSettings();
       const slotRequireMcpHandoff = Boolean(this.slotSwapMeta.get(slotId)?.requireMcpHandoff);
       for (const candId of candidateIds) {
@@ -1296,12 +1995,34 @@ export class BotRouter {
         break;
       }
 
-      if (!chosenBot) {
-        target.hotSwapping = false;
-        if (!target.supersededByRunId) {
-          target.daemonWaitAbort?.abort();
+      // Option B: When no explicit fallbackBotIds were configured, attempt strictly 1x silent same-bot
+      // epoch+1 recovery on epoch 1 if the failure category is same-bot recoverable; never override
+      // explicit fallbackBotIds when all fallbacks were rejected by permission/security guards.
+      if (
+        !chosenBot &&
+        candidateIds.length === 0 &&
+        slotRuns.length === 1 &&
+        attemptEpoch === 1 &&
+        !this.autoRetriedSameBotSlots.has(slotId) &&
+        isSameBotRecoverableCategory(liveFailureReport.category) &&
+        sourceBot?.enabled
+      ) {
+        try {
+          this.requireDispatchAccess(sourceBot.id, sourceRun.callerBotId, bots, settings);
+          this.recordAutoRetriedSameBotSlot(slotId);
+          chosenBot = sourceBot;
+          swapReason = 'auto_recover_same_bot';
+        } catch {
+          // Access blocked; do not auto-retry.
         }
-        this.notifyCoordinatorWaiters(rootRunId);
+      }
+
+      if (!chosenBot || isCancelledMidRecover()) {
+        if (isCancelledMidRecover()) {
+          if (!target.supersededByRunId) target.hotSwapping = false;
+          return;
+        }
+        await finishWithoutRecover();
         return;
       }
 
@@ -1309,16 +2030,16 @@ export class BotRouter {
         slotId,
         runId: target.runId,
         newBotId: chosenBot.id,
-        reason: 'auto_recover_fallback',
+        reason: swapReason,
+        priorFailureReport: liveFailureReport,
         waitMs: 0,
       });
-      this.notifyCoordinatorWaiters(rootRunId);
-    } catch {
-      target.hotSwapping = false;
-      if (!target.supersededByRunId) {
-        target.daemonWaitAbort?.abort();
+      if (coordEvent) {
+        this.recordCoordinatorEvent(rootRunId, coordEvent);
       }
       this.notifyCoordinatorWaiters(rootRunId);
+    } catch {
+      await finishWithoutRecover();
     } finally {
       this.autoRecoveringSlots.delete(slotId);
     }
@@ -1366,13 +2087,13 @@ export class BotRouter {
     };
   }
 
-  private async resolveLatestEpochRun(runId: string): Promise<BotRunRecord | undefined> {
+  async resolveLatestEpochRun(runId: string): Promise<BotRunRecord | undefined> {
     let current = await this.store.getRun(runId);
     if (!current) return undefined;
     const visited = new Set<string>([current.runId]);
-    for (let hop = 0; hop < 16 && current.supersededByRunId; hop += 1) {
-      const nextId = current.supersededByRunId;
-      if (visited.has(nextId)) break;
+    for (let hop = 0; hop < 16; hop += 1) {
+      const nextId = current.supersededByRunId ?? this.activeRuns.get(current.runId)?.supersededByRunId;
+      if (!nextId || visited.has(nextId)) break;
       visited.add(nextId);
       const next = await this.store.getRun(nextId);
       if (!next) break;
@@ -1444,9 +2165,410 @@ export class BotRouter {
     return this.startDispatch(req, release).finally(release);
   }
 
-  private async startDispatch(req: DispatchRequest, releaseAdmission: () => void): Promise<DispatchResponse> {
+  async dispatchBotMultiModel(
+    req: DispatchRequest & { multiModel?: boolean; models?: string[] },
+  ): Promise<{ isError: boolean; result: MultiModelDispatchResult }> {
+    if (req.multiModel === false && req.models !== undefined) {
+      throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
+    }
     const callerBotId = req.callerBotId?.trim() || undefined;
-    const { bot, bots: allBots } = await this.validateDispatchAccess(req.botId, callerBotId);
+    const { bot } = await this.validateDispatchAccess(req.botId, callerBotId);
+    const selectedProfiles: BotModelProfile[] = (() => {
+      if (req.models !== undefined) {
+        try {
+          return matchBotModelSelectors(bot, req.models);
+        } catch (err) {
+          throw new BotRouterError('invalid_request', err instanceof Error ? err.message : String(err));
+        }
+      }
+      return resolveBotModelProfiles(bot);
+    })();
+    if (selectedProfiles.length < 2) {
+      throw new BotRouterError(
+        'invalid_request',
+        `Multi-model execution requires at least 2 distinct configured models on bot "${bot.id}". Configure extraModels first, or omit multiModel for normal single-model execution.`,
+      );
+    }
+
+    const parentRunId = req.parentRunId?.trim() || undefined;
+    const requireActiveParent = () => {
+      if (!req.requireActiveBridgeParent) return;
+      const parent = parentRunId ? this.activeRuns.get(parentRunId) : undefined;
+      if (!parent || parent.finishing || parent.controller.signal.aborted) {
+        throw new BotRouterError('parent_run_inactive', 'The parent run is no longer able to start peer tasks.');
+      }
+    };
+    const callDepth = req.callDepth ?? 0;
+    const maxCallDepth = resolveMaxPeerCallDepth();
+    if (!Number.isInteger(callDepth) || callDepth < 0 || callDepth > maxCallDepth) {
+      throw new BotRouterError(
+        'peer_depth_exceeded',
+        `Peer call depth ${callDepth} exceeds maximum allowed depth (${maxCallDepth})`,
+      );
+    }
+    const callChain = Array.from(new Set((req.callChain ?? []).map((id) => id.trim()).filter(Boolean)));
+    if (callerBotId && !callChain.includes(callerBotId)) callChain.push(callerBotId);
+    if (callChain.includes(bot.id)) {
+      throw new BotRouterError('peer_cycle_detected', `Peer call cycle detected: ${[...callChain, bot.id].join(' -> ')}`);
+    }
+    const isPeerCall = Boolean(parentRunId || callerBotId || callDepth > 0);
+    if (isPeerCall && req.context && req.context.length > MAX_PEER_CONTEXT_CHARS) {
+      throw new BotRouterError(
+        'context_too_large',
+        `Peer context length ${req.context.length} exceeds ${MAX_PEER_CONTEXT_CHARS} chars; pass --from-run <runId> or file paths instead.`,
+      );
+    }
+
+    const cwd = req.cwd?.trim() ? path.resolve(req.cwd.trim()) : process.cwd();
+    try {
+      const info = await stat(cwd);
+      if (!info.isDirectory()) {
+        throw new BotRouterError('invalid_cwd', `Working directory "${cwd}" is not a directory`);
+      }
+    } catch (err) {
+      if (err instanceof BotRouterError) throw err;
+      throw new BotRouterError('invalid_cwd', `Working directory "${cwd}" does not exist`);
+    }
+
+    const effectiveTimeoutMs = req.timeoutMs ?? bot.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (!isValidTimeoutMs(effectiveTimeoutMs)) {
+      throw new BotRouterError('invalid_timeout', 'timeoutMs must be 0 (unlimited) or an integer between 1000 and 3600000');
+    }
+    const effectiveIdleTimeoutMs = req.idleTimeoutMs ?? bot.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    if (!isValidTimeoutMs(effectiveIdleTimeoutMs)) {
+      throw new BotRouterError('invalid_timeout', 'idleTimeoutMs must be 0 (disabled) or an integer between 1000 and 3600000');
+    }
+    const effectiveWaitMs = req.waitMs ?? DEFAULT_SYNC_WAIT_MS;
+    if (!Number.isInteger(effectiveWaitMs) || effectiveWaitMs < MIN_SYNC_WAIT_MS || effectiveWaitMs > MAX_SYNC_WAIT_MS) {
+      throw new BotRouterError('invalid_timeout', `waitMs must be an integer between ${MIN_SYNC_WAIT_MS} and ${MAX_SYNC_WAIT_MS}`);
+    }
+    if (!this.acceptingRuns) {
+      throw new BotRouterError('runtime_reloading', 'ZeroGrok runtime is reloading.');
+    }
+
+    const isWritable = bot.permissionMode === 'agent' || bot.permissionMode === 'full';
+    const hasContractGuardrails = Boolean(
+      req.writeScopeGlobs?.length ||
+        req.forbiddenPatterns?.length ||
+        req.objectiveGates?.length ||
+        req.dependsOnSlots?.length ||
+        req.requireMcpHandoff === true,
+    );
+    const profileMeta = selectedProfiles.map((profile) => {
+      const effectiveConfig = applyModelProfile(bot, profile);
+      const adapter = this.registry.get(effectiveConfig.agent);
+      if (!adapter) {
+        throw new BotRouterError('adapter_not_found', `No adapter registered for agent "${effectiveConfig.agent}"`);
+      }
+      const useZerogrokd = this.isZerogrokdEligible(adapter, req.isolationMode);
+      if (isWritable && !useZerogrokd) {
+        throw new BotRouterError(
+          'zerogrokd_required',
+          `Writable multi-model execution for "${bot.id}" (${effectiveConfig.agent}) requires zerogrokd CoW isolation so workspaces are not auto-merged.`,
+        );
+      }
+      if (!useZerogrokd && hasContractGuardrails) {
+        throw new BotRouterError(
+          'zerogrokd_required',
+          'TaskContract guardrails/gates require zerogrokd daemon, which is unavailable or disabled.',
+        );
+      }
+      const bridgeSupported =
+        Boolean(adapter.mcpBridgeModes?.includes(bot.permissionMode)) && req.enableMcpBridge !== false;
+      if (req.requireMcpHandoff === true && !bridgeSupported) {
+        throw new BotRouterError(
+          'invalid_request',
+          `requireMcpHandoff=true is not supported for ${effectiveConfig.agent}:${bot.permissionMode} (adapter has no MCP bridge in this mode).`,
+        );
+      }
+      const isolationMode = useZerogrokd ? this.resolveIsolationMode(bot.permissionMode, req.isolationMode) : undefined;
+      if (isWritable && isolationMode !== 'cow') {
+        throw new BotRouterError(
+          'invalid_request',
+          `Writable multi-model execution with skipMerge=true requires isolationMode="cow" (got "${isolationMode ?? 'none'}").`,
+        );
+      }
+      return { profile, effectiveConfig, isolationMode };
+    });
+
+    const rawConvId = req.conversationId?.trim();
+    let conversationId = rawConvId && isValidConversationId(rawConvId) ? rawConvId : undefined;
+    if (!conversationId && parentRunId) {
+      const parentActive = this.activeRuns.get(parentRunId);
+      conversationId = parentActive?.conversationId;
+      if (!conversationId) {
+        const parentStored = await this.store.getRun(parentRunId);
+        const parentConv = parentStored?.conversationId?.trim();
+        if (parentConv && isValidConversationId(parentConv)) {
+          conversationId = parentConv;
+        }
+      }
+    }
+
+    const multiModelGroupId = crypto.randomUUID();
+    const multiModelTaskHash = computeMultiModelTaskHash(cwd, req.task, req.context, req.fromRunIds);
+    const rootRunId = req.rootRunId?.trim() || parentRunId || (callDepth > 0 ? crypto.randomUUID() : multiModelGroupId);
+    const normalizedFromRunIds = req.fromRunIds?.length
+      ? Array.from(new Set(req.fromRunIds.map((id) => id.trim()).filter(Boolean))).slice(0, 6)
+      : [];
+    const startedAt = new Date().toISOString();
+
+    const candidateRecords: BotRunRecord[] = profileMeta.map(({ profile, effectiveConfig, isolationMode }) => {
+      const runId = crypto.randomUUID();
+      const profileKey = modelProfileKey(profile);
+      const slotId = isolationMode ? `slot-${runId.slice(0, 12)}` : undefined;
+      const acc = new RunTelemetryAccumulator({
+        runId,
+        botId: bot.id,
+        botName: bot.name,
+        agent: effectiveConfig.agent,
+        requestedModel: effectiveConfig.model,
+        requestedReasoningEffort: effectiveConfig.reasoningEffort,
+        task: req.task,
+        startedAt,
+      });
+      return {
+        runId,
+        ...(conversationId ? { conversationId } : {}),
+        botId: bot.id,
+        botName: bot.name,
+        agent: effectiveConfig.agent,
+        permissionMode: bot.permissionMode,
+        cwd,
+        ...(!parentRunId && (req.cwd?.trim() ? { projectId: resolveProjectPath(cwd) } : { projectUnattributed: true })),
+        task: req.task,
+        status: 'running',
+        ownerPid: process.pid,
+        exitCode: null,
+        output: '',
+        commandPreview: effectiveConfig.agent,
+        enforcementNote: `${effectiveConfig.agent}:${bot.permissionMode}`,
+        startedAt,
+        lastActivityAt: startedAt,
+        telemetry: acc.snapshot(),
+        ...(slotId ? { slotId, slotEpoch: 1 } : {}),
+        ...(isolationMode ? { isolationMode } : {}),
+        ...(parentRunId ? { parentRunId } : {}),
+        ...(parentRunId && req.syncPeerCall ? { syncPeerCall: true } : {}),
+        rootRunId,
+        ...(callerBotId ? { callerBotId } : {}),
+        ...(callDepth > 0 || parentRunId ? { callDepth } : {}),
+        ...(normalizedFromRunIds.length > 0 ? { fromRunIds: normalizedFromRunIds } : {}),
+        ...(req.retriedFromRunId ? { retriedFromRunId: req.retriedFromRunId } : {}),
+        multiModelGroupId,
+        multiModelTaskHash,
+        modelProfileKey: profileKey,
+      };
+    });
+
+    const admission = Promise.withResolvers<void>();
+    this.pendingStarts.add(admission.promise);
+    const releaseAdmission = () => {
+      if (!this.pendingStarts.has(admission.promise)) return;
+      this.pendingStarts.delete(admission.promise);
+      admission.resolve();
+    };
+
+    let skipMerge: boolean;
+    let preflightWarnings: string[];
+    let responses: DispatchResponse[];
+    try {
+      let admittedRecords: BotRunRecord[];
+      try {
+        admittedRecords = await this.store.appendRunsAtomic(candidateRecords, (bots, settings) => {
+          this.requireDispatchAccess(bot.id, callerBotId, bots, settings);
+          requireActiveParent();
+        });
+      } catch (err) {
+        if (err instanceof RunAdmissionError) {
+          throw new BotRouterError(err.code, err.message);
+        }
+        throw err;
+      }
+
+      skipMerge = isWritable;
+      const deadlineMs = Date.now() + effectiveWaitMs;
+      preflightWarnings = Array.from(
+        new Set(
+          profileMeta.flatMap(({ profile, effectiveConfig }) =>
+            collectPreflightWarnings(effectiveConfig).map((w) => `[${formatModelProfileLabel(profile)}] ${w}`),
+          ),
+        ),
+      );
+
+      const batchAc = new AbortController();
+      const onCallerAbort = () => batchAc.abort(req.signal?.reason);
+      if (req.signal) {
+        if (req.signal.aborted) {
+          batchAc.abort(req.signal.reason);
+        } else {
+          req.signal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+      }
+
+      let rootFailure: unknown = null;
+      let hasRootFailure = false;
+      let settled: PromiseSettledResult<DispatchResponse>[];
+      try {
+        settled = await Promise.allSettled(
+          profileMeta.map(({ profile }, idx) => {
+            const remainingWait = effectiveWaitMs === 0 ? 0 : Math.max(0, deadlineMs - Date.now());
+            return this.dispatchBot({
+              ...req,
+              cwd,
+              ...(conversationId ? { conversationId } : {}),
+              rootRunId,
+              waitMs: remainingWait,
+              signal: batchAc.signal,
+              modelProfile: profile,
+              multiModelGroupId,
+              multiModelTaskHash,
+              skipMerge,
+              preAdmittedRecord: admittedRecords[idx],
+            }).catch((err) => {
+              if (!hasRootFailure) {
+                hasRootFailure = true;
+                rootFailure = err;
+                batchAc.abort(err);
+              }
+              throw err;
+            });
+          }),
+        );
+      } finally {
+        req.signal?.removeEventListener('abort', onCallerAbort);
+      }
+
+      const firstRejected = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (firstRejected) {
+        const donePromises: Array<Promise<unknown>> = [];
+        await Promise.all(
+          settled.map(async (s, idx) => {
+            const id = admittedRecords[idx].runId;
+            const entry = this.activeRuns.get(id);
+            if (entry) {
+              donePromises.push(entry.done);
+              entry.cancel('caller');
+            }
+            if (s.status === 'rejected') {
+              await this.store
+                .updateRun(id, {
+                  status: 'cancelled',
+                  alive: false,
+                  finishedAt: new Date().toISOString(),
+                  error: s.reason instanceof Error ? s.reason.message : String(s.reason),
+                })
+                .catch(() => {});
+            }
+          }),
+        );
+        if (donePromises.length > 0) {
+          await Promise.race([
+            Promise.allSettled(donePromises),
+            new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 3_000);
+              t.unref();
+            }),
+          ]);
+        }
+        throw hasRootFailure ? rootFailure : firstRejected.reason;
+      }
+      responses = settled.map((s) => (s as PromiseFulfilledResult<DispatchResponse>).value);
+    } finally {
+      releaseAdmission();
+    }
+
+    const items: MultiModelRunItem[] = responses.map(({ result }, idx) => {
+      const profile = profileMeta[idx].profile;
+      const key = result.modelProfileKey ?? modelProfileKey(profile);
+      return {
+        runId: result.runId,
+        botId: result.botId,
+        agent: result.agent,
+        ...(profile.model ? { model: profile.model } : result.requestedModel ? { model: result.requestedModel } : {}),
+        modelProfileKey: key,
+        permissionMode: result.permissionMode,
+        status: result.status,
+        exitCode: result.exitCode,
+        output: result.output,
+        ...(result.error !== undefined ? { error: result.error } : {}),
+        durationMs: result.durationMs,
+        ...(result.handoff ? { handoff: result.handoff } : {}),
+        ...(result.failureReport ? { failureReport: result.failureReport } : {}),
+        ...(result.outputRef ? { outputRef: result.outputRef } : {}),
+        ...(result.telemetry ? { telemetry: result.telemetry } : {}),
+        ...(result.isolationMode ? { isolationMode: result.isolationMode } : {}),
+        ...(result.mergeStatus ? { mergeStatus: result.mergeStatus } : {}),
+        ...(result.diffPatchPath ? { diffPatchPath: result.diffPatchPath } : {}),
+        ...(result.changedFiles ? { changedFiles: result.changedFiles } : {}),
+      };
+    });
+
+    const running = items.filter((r) => r.status === 'running').length;
+    const completed = items.filter((r) => r.status === 'completed').length;
+    const denied = items.filter((r) => r.status === 'denied').length;
+    const failed = items.length - running - completed - denied;
+    const overallStatus: BotRunStatus =
+      running > 0
+        ? 'running'
+        : completed === items.length
+          ? 'completed'
+          : denied === items.length
+            ? 'denied'
+            : items.every((r) => r.status === 'timeout')
+              ? 'timeout'
+              : items.every((r) => r.status === 'cancelled')
+                ? 'cancelled'
+                : 'failed';
+    const isError = overallStatus === 'failed' || overallStatus === 'timeout' || overallStatus === 'cancelled';
+
+    const summaryLines = [
+      `[Multi-Model Dispatch] bot=${bot.id} group=${multiModelGroupId} total=${items.length} completed=${completed} running=${running} failed=${failed} denied=${denied}${skipMerge ? ' (skipMerge=true: workspace untouched, review diffs before applying)' : ''}`,
+      ...items.map((item) => {
+        const headline = item.handoff?.summary
+          ? clipProgressText(item.handoff.summary, 280)
+          : clipProgressText(item.error || item.output || item.status, 240);
+        const diffNote = item.diffPatchPath ? ` | patch: ${item.diffPatchPath}` : '';
+        return `- [${item.modelProfileKey}] status=${item.status} runId=${item.runId}${diffNote}: ${headline}`;
+      }),
+    ];
+
+    return {
+      isError,
+      result: {
+        multiModel: true,
+        multiModelGroupId,
+        multiModelTaskHash,
+        botId: bot.id,
+        botName: bot.name,
+        permissionMode: bot.permissionMode,
+        status: overallStatus,
+        skipMerge,
+        runIds: items.map((r) => r.runId),
+        runs: items,
+        summary: {
+          total: items.length,
+          running,
+          completed,
+          failed,
+          denied,
+        },
+        output: summaryLines.join('\n'),
+        ...(preflightWarnings.length > 0 ? { preflightWarnings } : {}),
+      },
+    };
+  }
+
+  private async startDispatch(req: DispatchRequest, releaseAdmission: () => void): Promise<DispatchResponse> {
+    const initialRawConvId = req.conversationId?.trim();
+    const initialConvCancelEpoch =
+      initialRawConvId && isValidConversationId(initialRawConvId)
+        ? (this.conversationCancelEpochs.get(initialRawConvId) ?? 0)
+        : undefined;
+    const callerBotId = req.callerBotId?.trim() || undefined;
+    const { bot: configuredBot, bots: allBots } = await this.validateDispatchAccess(req.botId, callerBotId);
+    const bot = req.modelProfile ? applyModelProfile(configuredBot, req.modelProfile) : configuredBot;
+    const resolvedProfileKey = modelProfileKey(primaryModelProfile(bot));
 
     const adapter = this.registry.get(bot.agent);
     if (!adapter) {
@@ -1538,8 +2660,8 @@ export class BotRouter {
     const effectiveBot: BotConfig = { ...bot };
     delete effectiveBot.timeoutMs;
 
-    const runId = crypto.randomUUID();
-    const rootRunId = req.rootRunId?.trim() || parentRunId || (callDepth > 0 ? runId : undefined);
+    const runId = req.preAdmittedRecord?.runId ?? crypto.randomUUID();
+    const rootRunId = req.preAdmittedRecord?.rootRunId ?? (req.rootRunId?.trim() || parentRunId || (callDepth > 0 ? runId : undefined));
     const effectiveRootId = rootRunId ?? runId;
     const rawConvId = req.conversationId?.trim();
     let conversationId = rawConvId && isValidConversationId(rawConvId) ? rawConvId : undefined;
@@ -1554,6 +2676,9 @@ export class BotRouter {
         }
       }
     }
+    const cancelEpochAtStart =
+      initialConvCancelEpoch ??
+      (conversationId ? (this.conversationCancelEpochs.get(conversationId) ?? 0) : 0);
     const nextChain = [...callChain, bot.id];
     const allowedPeers = resolveAllowedPeers(bot, allBots, nextChain);
     const canCallPeers =
@@ -1603,6 +2728,12 @@ export class BotRouter {
         'TaskContract guardrails/gates require zerogrokd daemon, which is unavailable or disabled.',
       );
     }
+    if (req.skipMerge === true && !useZerogrokd) {
+      throw new BotRouterError(
+        'zerogrokd_required',
+        'skipMerge=true requires zerogrokd CoW isolation, which is unavailable or disabled.',
+      );
+    }
     if (req.requireMcpHandoff === true && !bridgeSupported) {
       throw new BotRouterError(
         'invalid_request',
@@ -1612,7 +2743,15 @@ export class BotRouter {
     const isolationMode = useZerogrokd
       ? this.resolveIsolationMode(bot.permissionMode, req.isolationMode)
       : undefined;
-    const slotId = useZerogrokd ? (req.slotId?.trim() || `slot-${runId.slice(0, 12)}`) : undefined;
+    if (req.skipMerge === true && isolationMode !== 'cow') {
+      throw new BotRouterError(
+        'invalid_request',
+        `skipMerge=true requires isolationMode="cow" (got "${isolationMode ?? 'none'}").`,
+      );
+    }
+    const slotId = useZerogrokd
+      ? (req.preAdmittedRecord?.slotId ?? req.slotId?.trim() ?? `slot-${runId.slice(0, 12)}`)
+      : undefined;
 
     const contractPrompt = buildTaskContractPrompt({
       isolationMode,
@@ -1624,6 +2763,11 @@ export class BotRouter {
     const baseContextParts: string[] = [];
     if (effectiveContext?.trim()) baseContextParts.push(effectiveContext.trim());
     if (contractPrompt) baseContextParts.push(contractPrompt);
+    if (req.skipMerge) {
+      baseContextParts.push(
+        '[Multi-Model Isolation]\nThis run is part of a same-task multi-model comparison. Changes stay inside your isolated sandbox (not auto-merged into the workspace); summarize your changes and findings clearly in your handoff.',
+      );
+    }
     const baseContextForSwap =
       baseContextParts.length > 0 ? baseContextParts.join('\n\n') : undefined;
 
@@ -1656,6 +2800,28 @@ export class BotRouter {
       contextSections.push(buildHandoffContractPrompt('mcp', canCallPeers));
       effectiveContext = contextSections.join('\n\n');
     } else if (peerCliEnabled) {
+      const timeoutSec =
+        effectiveTimeoutMs > 0
+          ? Math.min(MAX_BRIDGE_TIMEOUT_SEC, Math.max(60, Math.ceil(effectiveTimeoutMs / 1_000) + 30))
+          : MAX_BRIDGE_TIMEOUT_SEC;
+      const cliBridgeSpec = await this.bridge.registerRun(
+        {
+          runId,
+          botId: bot.id,
+          rootRunId: effectiveRootId,
+          ...(conversationId ? { conversationId } : {}),
+          callDepth,
+          callChain: nextChain,
+          cwd,
+          canCallPeers,
+          ...(bot.allowedPeerIds !== undefined ? { allowedPeerIds: bot.allowedPeerIds } : {}),
+          onSubmitHandoff: async (handoff) => {
+            if (!submitHandoff) throw new Error('Run has not started.');
+            await submitHandoff(handoff);
+          },
+        },
+        timeoutSec,
+      );
       peerEnv = {
         AGENT_BOTS_DATA_DIR: this.store.dataDir,
         ZEROGROK_PEER_CLI: resolvePeerCliPath(),
@@ -1666,6 +2832,9 @@ export class BotRouter {
         ZEROGROK_CALLER_BOT_ID: bot.id,
         ZEROGROK_CALL_DEPTH: String(callDepth),
         ZEROGROK_CALL_CHAIN: nextChain.join(','),
+        ZEROGROK_BRIDGE_URL: cliBridgeSpec.url.replace(/\/mcp$/, '/cli-tool'),
+        ZEROGROK_BRIDGE_TOKEN: cliBridgeSpec.token,
+        ZEROGROK_BRIDGE_TIMEOUT_SEC: String(timeoutSec),
       };
       const contextSections: string[] = [];
       if (baseContextForSwap) contextSections.push(baseContextForSwap);
@@ -1748,24 +2917,41 @@ export class BotRouter {
         ...(callDepth > 0 || parentRunId ? { callDepth } : {}),
         ...(normalizedFromRunIds.length > 0 ? { fromRunIds: normalizedFromRunIds } : {}),
         ...(req.retriedFromRunId ? { retriedFromRunId: req.retriedFromRunId } : {}),
+        ...(req.multiModelGroupId ? { multiModelGroupId: req.multiModelGroupId } : {}),
+        ...(req.multiModelTaskHash ? { multiModelTaskHash: req.multiModelTaskHash } : {}),
+        modelProfileKey: resolvedProfileKey,
       };
-      // The final check shares the settings and roster writers' file lock.
-      initialRecord = await this.store.appendRun(initialRecord, (bots, settings) => {
-        this.requireDispatchAccess(bot.id, callerBotId, bots, settings);
-        requireActiveParent();
-      });
-      // The parent can exit while the run reservation is being written.
-      try {
-        requireActiveParent();
-      } catch (err) {
-        await this.store.updateRun(runId, {
-          status: 'cancelled', alive: false, finishedAt: new Date().toISOString(),
-          error: err instanceof Error ? err.message : String(err),
+      if (req.preAdmittedRecord) {
+        initialRecord = await this.store
+          .updateRun(runId, {
+            commandPreview,
+            enforcementNote: previewEnforcementNote,
+            ...(slotId ? { slotId, slotEpoch: 1 } : {}),
+            ...(isolationMode ? { isolationMode } : {}),
+          })
+          .then((updated) => updated ?? { ...req.preAdmittedRecord!, ...initialRecord })
+          .catch(() => ({ ...req.preAdmittedRecord!, ...initialRecord }));
+      } else {
+        // The final check shares the settings and roster writers' file lock.
+        initialRecord = await this.store.appendRun(initialRecord, (bots, settings) => {
+          this.requireDispatchAccess(bot.id, callerBotId, bots, settings);
+          requireActiveParent();
         });
-        throw err;
       }
+      // The parent can exit while the run reservation is being written.
+      requireActiveParent();
     } catch (err) {
       this.bridge.unregisterRun(runId);
+      if (req.preAdmittedRecord && !this.activeRuns.has(runId)) {
+        await this.store
+          .updateRun(runId, {
+            status: 'cancelled',
+            alive: false,
+            finishedAt: new Date().toISOString(),
+            error: err instanceof Error ? err.message : String(err),
+          })
+          .catch(() => {});
+      }
       if (err instanceof RunAdmissionError) throw new BotRouterError(err.code, err.message);
       throw err;
     }
@@ -1779,6 +2965,7 @@ export class BotRouter {
       | 'shutdown'
       | 'reload'
       | null = null;
+    let cancelCascade = false;
     let detached = false;
     let finished = false;
     let terminalWriteStarted = false;
@@ -1794,10 +2981,14 @@ export class BotRouter {
       deadlinePhase?: 'checking' | 'deferred';
     } | undefined;
 
-    const cancelRun = (reason: 'caller' | 'shutdown' | 'reload') => {
+    const cancelRun = (reason: 'caller' | 'shutdown' | 'reload', cascade = false) => {
       if (terminalWriteStarted) return false;
       if (reason === 'reload' || !cancelReason) cancelReason = reason;
+      if (cascade) cancelCascade = true;
       runController.abort();
+      if (cascade) {
+        this.cancelActiveDescendants(runId, reason);
+      }
       return true;
     };
 
@@ -1820,11 +3011,15 @@ export class BotRouter {
       ...(slotId ? { slotId, slotEpoch: 1 } : {}),
       ...(isolationMode ? { isolationMode } : {}),
       ...(baseContextForSwap ? { baseContextForSwap } : {}),
+      modelProfileKey: resolvedProfileKey,
+      ...(req.multiModelGroupId ? { multiModelGroupId: req.multiModelGroupId } : {}),
+      ...(req.multiModelTaskHash ? { multiModelTaskHash: req.multiModelTaskHash } : {}),
     };
     if (slotId) {
       this.recordSlotSwapMeta(slotId, {
         ...(baseContextForSwap ? { baseContext: baseContextForSwap } : {}),
         ...(req.requireMcpHandoff === true ? { requireMcpHandoff: true } : {}),
+        ...(req.skipMerge ? { skipMerge: true } : {}),
       });
     }
 
@@ -1900,39 +3095,67 @@ export class BotRouter {
     };
     armWallTimeoutTimer(effectiveTimeoutMs);
 
+    // Under zerogrokd, let the Rust DualLivenessWatchdog fire first so SlotAttemptFailed -> auto-retry runs instead of a premature caller cancel.
+    const jsIdleTimeoutMs =
+      useZerogrokd && effectiveIdleTimeoutMs > 0
+        ? effectiveIdleTimeoutMs + this.daemonIdleFallbackGraceMs
+        : effectiveIdleTimeoutMs;
+    const agyHomeDir = process.env.HOME?.trim() || os.homedir();
+    let agyConversationId: string | undefined;
+    let lastAgyDbSig: string | undefined;
     let idleAccumulatedMs = 0;
     let lastIdleTickMs = this.now();
+    const refreshRealActivitySignal = (): boolean => {
+      if (bot.agent !== 'antigravity' || !agyConversationId) return false;
+      const sig = probeAgySessionDbSig(agyHomeDir, agyConversationId);
+      if (!sig) return false;
+      if (lastAgyDbSig !== undefined && lastAgyDbSig !== sig) {
+        lastAgyDbSig = sig;
+        entry.lastActivityMs = Date.now();
+        if (!entry.lastProgress || entry.lastProgress === 'thinking...') {
+          entry.lastProgress = 'thinking...';
+        }
+        scheduleLivePersist();
+        return true;
+      }
+      lastAgyDbSig = sig;
+      return false;
+    };
     const scheduleIdleTick = () => {
-      if (effectiveIdleTimeoutMs <= 0 || finished) return;
+      if (jsIdleTimeoutMs <= 0 || finished) return;
       if (idleTimer) clearTimeout(idleTimer);
-      const remainingMs = Math.max(1, effectiveIdleTimeoutMs - idleAccumulatedMs);
+      const remainingMs = Math.max(1, jsIdleTimeoutMs - idleAccumulatedMs);
       const tickMs = Math.min(remainingMs, this.idleWatchdogTickMs);
       const timer = setTimeout(() => {
         void (async () => {
-          if (finished || idleTimer !== timer) return;
+          if (finished || idleTimer !== timer || entry.hotSwapping || entry.supersededByRunId) return;
           const currentNow = this.now();
           const elapsed = Math.max(0, currentNow - lastIdleTickMs);
           lastIdleTickMs = currentNow;
           // Exclude OS sleep / process suspension clock jumps and grant a wake-up grace window.
           if (elapsed > tickMs + this.idleSleepJumpThresholdMs) {
             entry.lastActivityMs = currentNow;
-            const wakeGraceMs = Math.min(effectiveIdleTimeoutMs, this.idlePostWakeGraceMs);
+            const wakeGraceMs = Math.min(jsIdleTimeoutMs, this.idlePostWakeGraceMs);
             idleAccumulatedMs = Math.min(
               idleAccumulatedMs,
-              Math.max(0, effectiveIdleTimeoutMs - wakeGraceMs),
+              Math.max(0, jsIdleTimeoutMs - wakeGraceMs),
             );
             if (!entry.lastProgress) entry.lastProgress = 'resumed after system sleep';
             scheduleLivePersist(true);
             scheduleIdleTick();
             return;
           }
+          if (refreshRealActivitySignal()) {
+            resetIdleTimer();
+            return;
+          }
           idleAccumulatedMs += elapsed;
-          if (idleAccumulatedMs < effectiveIdleTimeoutMs) {
+          if (idleAccumulatedMs < jsIdleTimeoutMs) {
             scheduleIdleTick();
             return;
           }
           const activeChild = await findActiveChild();
-          if (finished || idleTimer !== timer) return;
+          if (finished || idleTimer !== timer || entry.hotSwapping || entry.supersededByRunId) return;
           if (activeChild) {
             entry.lastActivityMs = Date.now();
             const childDetail = activeChild.lastProgress
@@ -1945,6 +3168,25 @@ export class BotRouter {
             resetIdleTimer();
             return;
           }
+          if (useZerogrokd && entry.daemonRunId) {
+            const dagMap = await this.syncDagTelemetryForRoot(effectiveRootId).catch(
+              () => new Map<string, ZerogrokdRunRow>(),
+            );
+            if (finished || idleTimer !== timer || entry.hotSwapping || entry.supersededByRunId) return;
+            const daemonRow = dagMap.get(entry.daemonRunId);
+            if (
+              daemonRow?.status === 'running' &&
+              typeof daemonRow.lastActivityAtMs === 'number' &&
+              daemonRow.lastActivityAtMs > entry.lastActivityMs &&
+              Date.now() - daemonRow.lastActivityAtMs < effectiveIdleTimeoutMs
+            ) {
+              entry.lastActivityMs = daemonRow.lastActivityAtMs;
+              if (daemonRow.lastProgress) entry.lastProgress = daemonRow.lastProgress;
+              scheduleLivePersist(true);
+              resetIdleTimer();
+              return;
+            }
+          }
           if (!cancelReason) cancelReason = 'idle_timeout';
           runController.abort();
         })();
@@ -1953,7 +3195,7 @@ export class BotRouter {
       timer.unref();
     };
     const resetIdleTimer = () => {
-      if (effectiveIdleTimeoutMs <= 0 || finished) return;
+      if (jsIdleTimeoutMs <= 0 || finished) return;
       idleAccumulatedMs = 0;
       lastIdleTickMs = this.now();
       scheduleIdleTick();
@@ -2078,7 +3320,7 @@ export class BotRouter {
 
     const onCallerAbort = () => {
       if (!detached) {
-        cancelRun('caller');
+        cancelRun('caller', true);
       }
     };
     if (req.signal?.aborted) {
@@ -2111,6 +3353,29 @@ export class BotRouter {
           const emittedEvents: RunStreamEvent[] = [];
           const lineIso = new Date().toISOString();
           for (const line of lines) {
+            if (bot.agent === 'antigravity' && !agyConversationId && line.trimStart().startsWith('{')) {
+              try {
+                const parsedLine = JSON.parse(line) as {
+                  conversation_id?: unknown;
+                  step_update?: { conversation_id?: unknown };
+                  init?: { conversation_id?: unknown; session_id?: unknown };
+                };
+                const cand =
+                  (typeof parsedLine.conversation_id === 'string' && parsedLine.conversation_id) ||
+                  (typeof parsedLine.step_update?.conversation_id === 'string' &&
+                    parsedLine.step_update.conversation_id) ||
+                  (typeof parsedLine.init?.conversation_id === 'string' &&
+                    parsedLine.init.conversation_id) ||
+                  (typeof parsedLine.init?.session_id === 'string' && parsedLine.init.session_id) ||
+                  undefined;
+                if (cand && /^[a-zA-Z0-9._-]{4,128}$/.test(cand)) {
+                  agyConversationId = cand;
+                  lastAgyDbSig = probeAgySessionDbSig(agyHomeDir, cand);
+                }
+              } catch {
+                // Ignore malformed partial JSON lines.
+              }
+            }
             const summary = summarizeStreamEvent(line, entry.lastProgress);
             if (summary) entry.lastProgress = summary;
             const evs = entry.telemetry.ingestLine(line, lineIso);
@@ -2195,6 +3460,7 @@ export class BotRouter {
             origOnSpawn?.(pid);
           },
           getCancelReason: () => cancelReason,
+          getCancelCascade: () => cancelCascade,
         });
       }
 
@@ -2388,7 +3654,24 @@ export class BotRouter {
         errorText = RELOAD_CANCEL_REASON;
       }
       const suppliedHandoff = acceptedMcpHandoff ?? parseStructuredHandoffText(rawOutput);
-      const handoff = suppliedHandoff ?? buildFallbackHandoff(rawOutput, status, errorText);
+      let handoff = suppliedHandoff ?? buildFallbackHandoff(rawOutput, status, errorText);
+      if (
+        entry.diffPatchPath &&
+        handoff.artifacts.length < MAX_HANDOFF_ARTIFACT_ITEMS &&
+        !handoff.artifacts.some((a) => a.path === entry.diffPatchPath)
+      ) {
+        handoff = {
+          ...handoff,
+          artifacts: [
+            ...handoff.artifacts,
+            {
+              path: entry.diffPatchPath,
+              kind: 'diff',
+              note: 'Isolated sandbox diff (not merged into workspace)',
+            },
+          ],
+        };
+      }
       const canRecoverFromChildren = status === 'failed' && !cancelReason && emptyNativeResponse && !suppliedHandoff;
 
       if (stdoutBuf.trim()) {
@@ -2440,6 +3723,25 @@ export class BotRouter {
           }
         : localTelemetry;
 
+      const recentEvents =
+        status !== 'completed'
+          ? await this.readRunEventItems(runId, 200)
+          : [];
+      const failureReport =
+        status !== 'completed'
+          ? buildFailureReport({
+              status,
+              errorText,
+              rawOutput,
+              stderr: entry.recentStderr,
+              telemetry: finalTelemetry,
+              events: recentEvents,
+              lastProgress: entry.lastProgress,
+              attemptEpoch: entry.slotEpoch,
+              maxEpochs: req.maxEpochs ?? 4,
+            })
+          : undefined;
+
       const nowMs = Date.now();
       const durationMs = Math.max(0, nowMs - startedMs);
       const finishedAt = new Date(nowMs).toISOString();
@@ -2451,6 +3753,7 @@ export class BotRouter {
         exitCode,
         output,
         handoff,
+        ...(failureReport ? { failureReport } : {}),
         ...(outputRef ? { outputRef } : {}),
         ...(errorText !== undefined ? { error: errorText } : {}),
         commandPreview,
@@ -2469,6 +3772,8 @@ export class BotRouter {
         ...(entry.daemonRunId ? { daemonRunId: entry.daemonRunId } : {}),
         ...(entry.isolationMode ? { isolationMode: entry.isolationMode } : {}),
         ...(entry.mergeStatus ? { mergeStatus: entry.mergeStatus } : {}),
+        ...(entry.diffPatchPath ? { diffPatchPath: entry.diffPatchPath } : {}),
+        ...(entry.changedFiles?.length ? { changedFiles: entry.changedFiles } : {}),
       };
       const terminal = { ...initialRecord, ...patch };
       let updated: BotRunRecord | undefined;
@@ -2507,6 +3812,12 @@ export class BotRouter {
 
     entry.done = done;
     this.activeRuns.set(runId, entry);
+    if (
+      conversationId &&
+      (this.conversationCancelEpochs.get(conversationId) ?? 0) !== cancelEpochAtStart
+    ) {
+      entry.cancel('caller');
+    }
     if (parentRunId) {
       const parentEntry = this.activeRuns.get(parentRunId);
       if (parentEntry && parentEntry.childWaitHoldSinceMs === undefined) {
@@ -2517,7 +3828,7 @@ export class BotRouter {
 
     const preflightWarnings = collectPreflightWarnings(bot);
 
-    const toTerminalResponse = (finalRecord: BotRunRecord): DispatchResponse => {
+    const toTerminalResponse = (finalRecord: BotRunRecord, recoveredFromRunId?: string): DispatchResponse => {
       req.signal?.removeEventListener('abort', onCallerAbort);
       const isError =
         finalRecord.status === 'failed' ||
@@ -2526,10 +3837,10 @@ export class BotRouter {
       return {
         isError,
         result: {
-          runId,
-          botId: bot.id,
-          agent: bot.agent,
-          permissionMode: bot.permissionMode,
+          runId: finalRecord.runId,
+          botId: finalRecord.botId,
+          agent: finalRecord.agent,
+          permissionMode: finalRecord.permissionMode,
           executedBy: 'external_cli',
           status: finalRecord.status,
           exitCode: finalRecord.exitCode,
@@ -2550,61 +3861,91 @@ export class BotRouter {
           ...(finalRecord.callerBotId !== undefined ? { callerBotId: finalRecord.callerBotId } : {}),
           ...(finalRecord.callDepth !== undefined ? { callDepth: finalRecord.callDepth } : {}),
           ...(finalRecord.handoff !== undefined ? { handoff: finalRecord.handoff } : {}),
+          ...(finalRecord.failureReport !== undefined ? { failureReport: finalRecord.failureReport } : {}),
           ...(finalRecord.outputRef !== undefined ? { outputRef: finalRecord.outputRef } : {}),
           ...(finalRecord.telemetry !== undefined ? { telemetry: finalRecord.telemetry } : {}),
+          ...(recoveredFromRunId ? { recoveredFromRunId } : {}),
           ...(finalRecord.slotId !== undefined ? { slotId: finalRecord.slotId } : {}),
           ...(finalRecord.slotEpoch !== undefined ? { slotEpoch: finalRecord.slotEpoch } : {}),
           ...(finalRecord.daemonRunId !== undefined ? { daemonRunId: finalRecord.daemonRunId } : {}),
           ...(finalRecord.isolationMode !== undefined ? { isolationMode: finalRecord.isolationMode } : {}),
           ...(finalRecord.mergeStatus !== undefined ? { mergeStatus: finalRecord.mergeStatus } : {}),
           ...(finalRecord.supersededByRunId !== undefined ? { supersededByRunId: finalRecord.supersededByRunId } : {}),
+          ...(finalRecord.multiModelGroupId !== undefined ? { multiModelGroupId: finalRecord.multiModelGroupId } : {}),
+          ...(finalRecord.multiModelTaskHash !== undefined ? { multiModelTaskHash: finalRecord.multiModelTaskHash } : {}),
+          ...(finalRecord.modelProfileKey !== undefined ? { modelProfileKey: finalRecord.modelProfileKey } : {}),
+          ...(finalRecord.telemetry?.requestedModel !== undefined
+            ? { requestedModel: finalRecord.telemetry.requestedModel }
+            : {}),
+          ...(finalRecord.diffPatchPath !== undefined ? { diffPatchPath: finalRecord.diffPatchPath } : {}),
+          ...(finalRecord.changedFiles !== undefined ? { changedFiles: finalRecord.changedFiles } : {}),
           ...(preflightWarnings.length > 0 ? { preflightWarnings } : {}),
         },
       };
     };
 
-    const makeRunningResponse = (): DispatchResponse => {
+    const makeRunningResponse = (runningRecord?: BotRunRecord, recoveredFromRunId?: string): DispatchResponse => {
       // Detach before returning so MCP request cancellation cannot kill the background CLI.
       detached = true;
       req.signal?.removeEventListener('abort', onCallerAbort);
+      const targetRunId = runningRecord?.runId ?? runId;
+      const targetBotId = runningRecord?.botId ?? bot.id;
+      const targetAgent = runningRecord?.agent ?? bot.agent;
+      const targetPerm = runningRecord?.permissionMode ?? bot.permissionMode;
+      const targetPid = runningRecord ? runningRecord.pid : entry.pid;
+      const targetLastActMs = runningRecord?.lastActivityAt
+        ? (Date.parse(runningRecord.lastActivityAt) || entry.lastActivityMs)
+        : entry.lastActivityMs;
+      const targetLastProgress = runningRecord ? runningRecord.lastProgress : entry.lastProgress;
+      const targetRecentStderr = runningRecord ? runningRecord.recentStderr : entry.recentStderr;
+      const targetSlotId = runningRecord?.slotId ?? entry.slotId;
+      const targetSlotEpoch = runningRecord?.slotEpoch ?? entry.slotEpoch;
+      const targetDaemonRunId = runningRecord?.daemonRunId ?? entry.daemonRunId;
+      const targetIsolation = runningRecord?.isolationMode ?? entry.isolationMode;
+      const targetTelemetry = runningRecord?.telemetry ?? entry.daemonTelemetry ?? entry.telemetry.snapshot();
       const nowMs = Date.now();
-      const elapsedMs = Math.max(0, nowMs - startedMs);
-      const idleMs = Math.max(0, nowMs - entry.lastActivityMs);
-      const lastActivityAt = new Date(entry.lastActivityMs).toISOString();
-      const alive = entry.pid !== undefined ? isProcessAlive(entry.pid) : true;
+      const elapsedMs = Math.max(0, runningRecord?.durationMs ?? (nowMs - startedMs));
+      const idleMs = Math.max(0, runningRecord?.idleMs ?? (nowMs - targetLastActMs));
+      const lastActivityAt = new Date(targetLastActMs).toISOString();
+      const alive = targetPid !== undefined ? isProcessAlive(targetPid) : (runningRecord?.alive ?? true);
       const timeoutLabel = effectiveTimeoutMs === 0 ? 'unlimited' : `${effectiveTimeoutMs}ms timeout`;
-      const progressNote = entry.lastProgress ? ` | progress: ${entry.lastProgress}` : '';
-      const stderrNote = entry.recentStderr?.trim()
-        ? ` | recentStderr: ${clipProgressText(entry.recentStderr, 200)}`
+      const progressNote = targetLastProgress ? ` | progress: ${targetLastProgress}` : '';
+      const stderrNote = targetRecentStderr?.trim()
+        ? ` | recentStderr: ${clipProgressText(targetRecentStderr, 200)}`
         : '';
       return {
         isError: false,
         result: {
-          runId,
-          botId: bot.id,
-          agent: bot.agent,
-          permissionMode: bot.permissionMode,
+          runId: targetRunId,
+          botId: targetBotId,
+          agent: targetAgent,
+          permissionMode: targetPerm,
           executedBy: 'external_cli',
           status: 'running',
           exitCode: null,
-          output: `Task is running in the background (${elapsedMs}ms elapsed / ${timeoutLabel}, pid: ${entry.pid ?? 'pending'}, alive: ${alive}, idleMs: ${idleMs}${progressNote}${stderrNote}). Call get_bot_runs({ runId: "${runId}", waitMs: ${Math.min(DEFAULT_SYNC_WAIT_MS, 30_000)} }) to poll liveness/progress or wait for completion without re-dispatching.`,
+          output: `Task is running in the background (${elapsedMs}ms elapsed / ${timeoutLabel}, pid: ${targetPid ?? 'pending'}, alive: ${alive}, idleMs: ${idleMs}${progressNote}${stderrNote}). Call get_bot_runs({ runId: "${targetRunId}", waitMs: ${Math.min(DEFAULT_SYNC_WAIT_MS, 30_000)} }) to poll liveness/progress or wait for completion without re-dispatching.`,
           durationMs: elapsedMs,
-          enforcementNote: previewEnforcementNote,
-          ...(entry.pid !== undefined ? { pid: entry.pid } : {}),
+          enforcementNote: runningRecord?.enforcementNote ?? previewEnforcementNote,
+          ...(targetPid !== undefined ? { pid: targetPid } : {}),
           alive,
           lastActivityAt,
           idleMs,
-          ...(entry.lastProgress !== undefined ? { lastProgress: entry.lastProgress } : {}),
-          ...(entry.recentStderr !== undefined ? { recentStderr: entry.recentStderr } : {}),
-          telemetry: entry.daemonTelemetry ?? entry.telemetry.snapshot(),
-          ...(entry.slotId !== undefined ? { slotId: entry.slotId } : {}),
-          ...(entry.slotEpoch !== undefined ? { slotEpoch: entry.slotEpoch } : {}),
-          ...(entry.daemonRunId !== undefined ? { daemonRunId: entry.daemonRunId } : {}),
-          ...(entry.isolationMode !== undefined ? { isolationMode: entry.isolationMode } : {}),
+          ...(targetLastProgress !== undefined ? { lastProgress: targetLastProgress } : {}),
+          ...(targetRecentStderr !== undefined ? { recentStderr: targetRecentStderr } : {}),
+          telemetry: targetTelemetry,
+          ...(recoveredFromRunId ? { recoveredFromRunId } : {}),
+          ...(targetSlotId !== undefined ? { slotId: targetSlotId } : {}),
+          ...(targetSlotEpoch !== undefined ? { slotEpoch: targetSlotEpoch } : {}),
+          ...(targetDaemonRunId !== undefined ? { daemonRunId: targetDaemonRunId } : {}),
+          ...(targetIsolation !== undefined ? { isolationMode: targetIsolation } : {}),
           ...(parentRunId ? { parentRunId } : {}),
           ...(rootRunId ? { rootRunId } : {}),
           ...(callerBotId ? { callerBotId } : {}),
           ...(callDepth > 0 || parentRunId ? { callDepth } : {}),
+          ...(req.multiModelGroupId ? { multiModelGroupId: req.multiModelGroupId } : {}),
+          ...(req.multiModelTaskHash ? { multiModelTaskHash: req.multiModelTaskHash } : {}),
+          modelProfileKey: resolvedProfileKey,
+          ...(bot.model ? { requestedModel: bot.model } : {}),
           ...(preflightWarnings.length > 0 ? { preflightWarnings } : {}),
         },
       };
@@ -2617,6 +3958,7 @@ export class BotRouter {
       return makeRunningResponse();
     }
 
+    const waitDeadline = startedMs + effectiveWaitMs;
     let waitTimer: NodeJS.Timeout | undefined;
     try {
       const winner = await Promise.race([
@@ -2628,10 +3970,42 @@ export class BotRouter {
       ]);
 
       if (winner.kind === 'wait_elapsed') {
+        if (entry.supersededByRunId) {
+          const latest = await this.resolveLatestEpochRun(runId);
+          if (latest && latest.runId !== runId) {
+            const enriched = await this.enrichRun(latest);
+            if (enriched.status !== 'running') {
+              return toTerminalResponse(enriched, runId);
+            }
+            return makeRunningResponse(enriched, runId);
+          }
+        }
         return makeRunningResponse();
       }
 
-      return toTerminalResponse(winner.record);
+      let finalRecord = winner.record;
+      let hops = 0;
+      while (finalRecord.supersededByRunId && hops < 16) {
+        hops += 1;
+        const latest = await this.resolveLatestEpochRun(finalRecord.runId);
+        if (!latest || latest.runId === finalRecord.runId) break;
+        const remaining = Math.max(0, waitDeadline - Date.now());
+        if (latest.status === 'running' && remaining > 0 && !req.signal?.aborted) {
+          const waited = await this.waitForRun(latest.runId, remaining, req.signal).catch(() => undefined);
+          finalRecord = waited ?? (await this.enrichRun(latest));
+          if (finalRecord.supersededByRunId) continue;
+          if (finalRecord.status === 'running') {
+            return makeRunningResponse(finalRecord, runId);
+          }
+          break;
+        }
+        finalRecord = await this.enrichRun(latest);
+        if (finalRecord.status === 'running') {
+          return makeRunningResponse(finalRecord, runId);
+        }
+      }
+
+      return toTerminalResponse(finalRecord, finalRecord.runId !== runId ? runId : undefined);
     } finally {
       if (waitTimer) clearTimeout(waitTimer);
     }
@@ -2939,6 +4313,7 @@ export class BotRouter {
       this.rootCoordinatorWaiters.clear();
       this.rootCoordinatorEvents.clear();
       this.autoRecoveringSlots.clear();
+      this.autoRetriedSameBotSlots.clear();
       this.slotSwapMeta.clear();
       await this.bridge.close();
       await this.zerogrokd?.shutdown().catch(() => {});
@@ -3042,6 +4417,12 @@ export class BotRouter {
       }
       if (run.handoff?.evidence.length) {
         lines.push(`  evidence: ${run.handoff.evidence.join(' | ')}`);
+      }
+      if (run.failureReport) {
+        const fr = run.failureReport;
+        lines.push(
+          `  failureReport: [${fr.category}] steps=${fr.stepsCompleted} tools=${fr.toolCallsTotal}${fr.touchedFiles.length ? ` touchedFiles=${fr.touchedFiles.join(', ')}` : ''} action=${fr.recommendedAction} | ${fr.reason}`,
+        );
       }
       blocks.push(lines.join('\n'));
     }
@@ -3225,17 +4606,29 @@ export class BotRouter {
     }>;
   }> {
     const stored = await this.enrichRunsWithConversationId(await this.store.listRuns());
+    const convGroups = groupRunsByConversationOrRoot(stored);
     const isConvGroup = Boolean(parseConversationGroupId(req.rootRunId));
-    const groups = isConvGroup ? groupRunsByConversationOrRoot(stored) : groupRunsByRoot(stored);
-    const treeRuns = groups.get(req.rootRunId) ?? [];
+    const treeRuns = (isConvGroup ? convGroups : groupRunsByRoot(stored)).get(req.rootRunId) ?? [];
     if (treeRuns.length === 0) {
       return { rootRunId: req.rootRunId, streams: [] };
     }
-    if (req.projectId && req.projectId !== ALL_PROJECTS) {
-      const resolvedProj = isConvGroup
-        ? resolveGroupProject(req.rootRunId, treeRuns, resolveProjectPath)
+    const rawProject = req.projectId?.trim();
+    if (rawProject && rawProject !== ALL_PROJECTS) {
+      const expectedProj = rawProject === UNATTRIBUTED_PROJECT ? UNATTRIBUTED_PROJECT : resolveProjectPath(rawProject);
+      const resolveConvProj = (convId: string) => {
+        const ws = readConversationWorkspace(this.store.dataDir, convId);
+        return ws ? resolveProjectPath(ws) : undefined;
+      };
+      const convId = isConvGroup
+        ? parseConversationGroupId(req.rootRunId)
+        : treeRuns.find((r) => r.runId === req.rootRunId)?.conversationId?.trim()
+          || treeRuns.find((r) => r.conversationId?.trim())?.conversationId?.trim();
+      const convKey = convId ? conversationGroupId(convId) : undefined;
+      const convNodes = convKey ? convGroups.get(convKey) : undefined;
+      const resolvedProj = convKey && convNodes
+        ? resolveGroupProject(convKey, convNodes, resolveProjectPath, resolveConvProj)
         : resolveTreeProject(req.rootRunId, treeRuns, resolveProjectPath);
-      if (resolvedProj !== req.projectId) {
+      if (resolvedProj !== expectedProj) {
         return { rootRunId: req.rootRunId, streams: [] };
       }
     }
@@ -3312,7 +4705,7 @@ export class BotRouter {
     const cancelledRunIds = new Set<string>();
     const warnings: string[] = [];
     for (const entry of inProcessTargets) {
-      if (entry.cancel('caller')) {
+      if (entry.cancel('caller', cascade)) {
         cancelledRunIds.add(entry.runId);
       }
     }
@@ -3336,46 +4729,39 @@ export class BotRouter {
     }
 
     const diskCandidates = cascade
-      ? (await this.store.listRuns({ limit: 500 })).filter(
+      ? (await this.store.listRuns()).filter(
           (run) => (run.rootRunId ?? run.runId) === rootRunId && run.status === 'running',
         )
       : stored && stored.status === 'running'
         ? [stored]
         : [];
 
-    for (const run of diskCandidates) {
-      if (this.activeRuns.has(run.runId) && cancelledRunIds.has(run.runId)) {
-        continue;
-      }
-      if (this.zerogrokd && run.daemonRunId) {
-        await this.zerogrokd.cancelRun(run.daemonRunId, cascade, 'user_cancel').catch(() => {});
-      }
-      const wasAlive = run.pid !== undefined && run.pid > 1 && run.pid !== process.pid && isProcessAlive(run.pid);
-      if (wasAlive && run.pid !== undefined) {
-        try {
-          if (process.platform !== 'win32') process.kill(-run.pid, 'SIGTERM');
-          else process.kill(run.pid, 'SIGTERM');
-        } catch {
-          try {
-            process.kill(run.pid, 'SIGTERM');
-          } catch {
-            // Process may have exited between check and signal.
-          }
+    await Promise.all(
+      diskCandidates.map(async (run) => {
+        if (this.activeRuns.has(run.runId) && cancelledRunIds.has(run.runId)) {
+          return;
         }
-      }
-      const latest = await this.store.getRun(run.runId);
-      if (latest && latest.status === 'running') {
-        await this.store.updateRun(run.runId, {
-          status: 'cancelled',
-          alive: false,
-          finishedAt: new Date().toISOString(),
-          error: wasAlive
-            ? 'Execution cancelled by user'
-            : 'Execution cancelled (process no longer running)',
-        });
-        cancelledRunIds.add(run.runId);
-      }
-    }
+        if (this.zerogrokd && run.daemonRunId) {
+          await this.zerogrokd.cancelRun(run.daemonRunId, cascade, 'user_cancel').catch(() => {});
+        }
+        const wasAlive = run.pid !== undefined && run.pid > 1 && run.pid !== process.pid && isProcessAlive(run.pid);
+        if (wasAlive && run.pid !== undefined) {
+          await killProcessGroupWithEscalation(run.pid);
+        }
+        const latest = await this.store.getRun(run.runId);
+        if (latest && latest.status === 'running') {
+          await this.store.updateRun(run.runId, {
+            status: 'cancelled',
+            alive: false,
+            finishedAt: new Date().toISOString(),
+            error: wasAlive
+              ? 'Execution cancelled by user'
+              : 'Execution cancelled (process no longer running)',
+          });
+          cancelledRunIds.add(run.runId);
+        }
+      }),
+    );
 
     if (cancelledRunIds.size === 0 && stored && stored.status !== 'running') {
       return {
@@ -3398,6 +4784,93 @@ export class BotRouter {
     };
   }
 
+  async cancelConversationRuns(conversationId: string): Promise<CancelRunResult> {
+    const convId = conversationId.trim();
+    if (!isValidConversationId(convId)) {
+      return {
+        cancelled: false,
+        alreadyTerminal: true,
+        cascade: true,
+        runId: '',
+        rootRunId: '',
+        cancelledRunIds: [],
+      };
+    }
+
+    const nextEpoch = (this.conversationCancelEpochs.get(convId) ?? 0) + 1;
+    if (!this.conversationCancelEpochs.has(convId) && this.conversationCancelEpochs.size >= 500) {
+      const oldest = this.conversationCancelEpochs.keys().next().value;
+      if (oldest !== undefined) this.conversationCancelEpochs.delete(oldest);
+    }
+    this.conversationCancelEpochs.set(convId, nextEpoch);
+
+    // T+0ms synchronous in-process cancel before store/transcript I/O.
+    const matchedRootIds = new Set<string>();
+    const immediatelyCancelledIds = new Set<string>();
+    for (const entry of this.activeRuns.values()) {
+      if (entry.conversationId?.trim() === convId) {
+        matchedRootIds.add(entry.rootRunId ?? entry.runId);
+      }
+    }
+    for (const entry of this.activeRuns.values()) {
+      const rootId = entry.rootRunId ?? entry.runId;
+      if (entry.conversationId?.trim() === convId || matchedRootIds.has(rootId)) {
+        if (entry.cancel('caller', true)) {
+          immediatelyCancelledIds.add(entry.runId);
+        }
+      }
+    }
+
+    const stored = await this.enrichRunsWithConversationId(await this.store.listRuns());
+    const groups = groupRunsByRoot(stored);
+    const targetAnchors = new Map<string, string>();
+
+    for (const [rootId, nodes] of groups) {
+      const belongs =
+        matchedRootIds.has(rootId) ||
+        nodes.some((n) => n.conversationId?.trim() === convId);
+      if (!belongs) continue;
+      const runningNode = nodes.find((n) => n.status === 'running' || this.activeRuns.has(n.runId));
+      if (!runningNode) continue;
+      const anchorRunId = nodes.find((n) => n.runId === rootId)?.runId ?? runningNode.runId;
+      targetAnchors.set(rootId, anchorRunId);
+    }
+    for (const rootId of matchedRootIds) {
+      if (targetAnchors.has(rootId)) continue;
+      const activeMatch = Array.from(this.activeRuns.values()).find(
+        (entry) => (entry.rootRunId ?? entry.runId) === rootId,
+      );
+      if (activeMatch) {
+        targetAnchors.set(rootId, activeMatch.runId);
+      }
+    }
+
+    const cancelledRunIds = new Set<string>(immediatelyCancelledIds);
+    const warnings: string[] = [];
+    await Promise.all(
+      Array.from(targetAnchors.values()).map(async (anchorRunId) => {
+        try {
+          const res = await this.cancelRun({ runId: anchorRunId, cascade: true });
+          for (const id of res.cancelledRunIds) cancelledRunIds.add(id);
+          if (res.warnings) warnings.push(...res.warnings);
+        } catch (err) {
+          warnings.push(err instanceof Error ? err.message : String(err));
+        }
+      }),
+    );
+
+    const groupId = conversationGroupId(convId);
+    return {
+      cancelled: cancelledRunIds.size > 0,
+      ...(cancelledRunIds.size === 0 ? { alreadyTerminal: true } : {}),
+      cascade: true,
+      runId: groupId,
+      rootRunId: groupId,
+      cancelledRunIds: Array.from(cancelledRunIds),
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
   async cancelAllActiveRuns(req: { projectId?: string } = {}): Promise<CancelRunResult> {
     const rawScope = req.projectId?.trim();
     const scope =
@@ -3406,7 +4879,7 @@ export class BotRouter {
         : rawScope === UNATTRIBUTED_PROJECT
           ? UNATTRIBUTED_PROJECT
           : resolveProjectPath(rawScope);
-    const stored = await this.enrichRunsWithConversationId(await this.store.listRuns({ limit: 500 }));
+    const stored = await this.enrichRunsWithConversationId(await this.store.listRuns());
     const groups = groupRunsByRoot(stored);
     const displayGroups = groupRunsByConversationOrRoot(stored);
     const projectPaths = new Map<string, string>();
@@ -3415,9 +4888,20 @@ export class BotRouter {
       projectPaths.set(cwd, cached);
       return cached;
     };
+    const convProjects = new Map<string, string | undefined>();
+    const resolveCachedConvProject = (convId: string) => {
+      if (convProjects.has(convId)) return convProjects.get(convId);
+      const ws = readConversationWorkspace(this.store.dataDir, convId);
+      const proj = ws ? resolveCachedProjectPath(ws) : undefined;
+      convProjects.set(convId, proj);
+      return proj;
+    };
     const groupProjectByPhysicalRoot = new Map<string, string>();
+    const groupProjectByConversation = new Map<string, string>();
     for (const [groupKey, nodes] of displayGroups) {
-      const groupProj = resolveGroupProject(groupKey, nodes, resolveCachedProjectPath);
+      const groupProj = resolveGroupProject(groupKey, nodes, resolveCachedProjectPath, resolveCachedConvProject);
+      const convId = parseConversationGroupId(groupKey);
+      if (convId) groupProjectByConversation.set(convId, groupProj);
       for (const subRootId of groupRunsByRoot(nodes).keys()) {
         groupProjectByPhysicalRoot.set(subRootId, groupProj);
       }
@@ -3439,7 +4923,12 @@ export class BotRouter {
       if (targetAnchors.has(rootId)) continue;
       if (scope !== ALL_PROJECTS) {
         const nodes = groups.get(rootId);
+        const convId = entry.conversationId?.trim();
+        const convProject = convId
+          ? groupProjectByConversation.get(convId) ?? resolveCachedConvProject(convId)
+          : undefined;
         const treeProject = groupProjectByPhysicalRoot.get(rootId)
+          ?? (convProject && convProject !== UNATTRIBUTED_PROJECT ? convProject : undefined)
           ?? (nodes ? resolveTreeProject(rootId, nodes, resolveCachedProjectPath) : resolveCachedProjectPath(entry.cwd));
         if (treeProject !== scope) continue;
       }
@@ -3495,9 +4984,18 @@ export class BotRouter {
       ? original
       : (await this.enrichRunsWithConversationId([original]))[0] ?? original;
     const botId = req.botIdOverride?.trim() || sourceRun.botId;
+    const isSameBot = botId === sourceRun.botId;
     const cwd =
       req.cwdOverride?.trim() ||
       (sourceRun.projectUnattributed ? undefined : sourceRun.cwd || undefined);
+    const botForRetry = isSameBot ? await this.store.getBot(botId) : undefined;
+    const retryProfile = botForRetry ? resolveProfileForRun(botForRetry, sourceRun) : undefined;
+    const retryWritable = botForRetry
+      ? botForRetry.permissionMode === 'agent' || botForRetry.permissionMode === 'full'
+      : sourceRun.permissionMode === 'agent' || sourceRun.permissionMode === 'full';
+    const sameCanonicalCwd =
+      !cwd ||
+      resolveCanonicalCwd(cwd) === (sourceRun.canonicalCwd ?? resolveCanonicalCwd(sourceRun.cwd || process.cwd()));
     const dispatched = await this.dispatchBot({
       botId,
       task: sourceRun.task,
@@ -3506,6 +5004,23 @@ export class BotRouter {
       waitMs: req.waitMs ?? 0,
       signal: req.signal,
       retriedFromRunId: sourceRun.runId,
+      ...(isSameBot &&
+      sourceRun.isolationMode &&
+      sourceRun.permissionMode === (botForRetry?.permissionMode ?? sourceRun.permissionMode)
+        ? { isolationMode: sourceRun.isolationMode }
+        : {}),
+      ...(retryProfile ? { modelProfile: retryProfile } : {}),
+      ...(sourceRun.multiModelGroupId && isSameBot
+        ? {
+            ...(sameCanonicalCwd
+              ? {
+                  multiModelGroupId: sourceRun.multiModelGroupId,
+                  ...(sourceRun.multiModelTaskHash ? { multiModelTaskHash: sourceRun.multiModelTaskHash } : {}),
+                }
+              : {}),
+            ...(retryWritable ? { skipMerge: true } : {}),
+          }
+        : {}),
     });
     return {
       ...dispatched,
@@ -3536,6 +5051,7 @@ export class BotRouter {
     onStderrChunk: (chunk: string) => void;
     onPidResolved: (pid: number) => void;
     getCancelReason: () => string | null;
+    getCancelCascade: () => boolean;
   }) {
     const {
       daemon,
@@ -3578,6 +5094,7 @@ export class BotRouter {
     const errTailer = new FileStreamTailer(errFile, opts.onStderrChunk);
     outTailer.start();
     errTailer.start();
+    entry.flushStderr = () => errTailer.flush();
 
     let parentDaemonRunId: string | undefined;
     let parentSlotId: string | undefined;
@@ -3607,8 +5124,10 @@ export class BotRouter {
     let timedOut = false;
 
     const onAbort = () => {
+      const reason = opts.getCancelReason() ?? 'caller';
+      const cascadeCancel = opts.getCancelCascade();
       if (!entry.supersededByRunId && daemonRunId) {
-        void daemon.cancelRun(daemonRunId, false, opts.getCancelReason() ?? 'caller').catch(() => {});
+        void daemon.cancelRun(daemonRunId, cascadeCancel, reason).catch(() => {});
       }
       waitAc.abort();
     };
@@ -3643,9 +5162,10 @@ export class BotRouter {
         },
         dependsOnSlots: req.dependsOnSlots ?? [],
         supervision: req.supervision ?? 'one_for_one',
-        maxEpochs: req.maxEpochs ?? 3,
+        maxEpochs: req.maxEpochs ?? 4,
         transportTimeoutMs: effectiveIdleTimeoutMs > 0 ? effectiveIdleTimeoutMs : 0,
         semanticTimeoutMs: effectiveIdleTimeoutMs > 0 ? Math.max(effectiveIdleTimeoutMs, 180_000) : 0,
+        ...(req.skipMerge ? { skipMerge: true } : {}),
         worker: {
           cmd: wrapped.cmd,
           args: wrapped.args,
@@ -3671,8 +5191,10 @@ export class BotRouter {
         .catch(() => {});
 
       if (spec.signal?.aborted) {
+        const reason = opts.getCancelReason() ?? 'caller';
+        const cascadeCancel = opts.getCancelCascade();
         if (!entry.supersededByRunId) {
-          await daemon.cancelRun(daemonRunId, false, opts.getCancelReason() ?? 'caller').catch(() => {});
+          await daemon.cancelRun(daemonRunId, cascadeCancel, reason).catch(() => {});
         }
         waitAc.abort();
       }
@@ -3691,6 +5213,16 @@ export class BotRouter {
         const resolvedMergeStatus = daemonRow?.mergeStatus ?? resolution?.mergeOutcome?.status;
         if (resolvedMergeStatus) {
           entry.mergeStatus = resolvedMergeStatus;
+        }
+        const writeSet = resolution?.mergeOutcome?.writeSet;
+        if (writeSet) {
+          const changed = Array.from(
+            new Set([...(writeSet.added ?? []), ...(writeSet.modified ?? []), ...(writeSet.deleted ?? [])]),
+          );
+          if (changed.length > 0) entry.changedFiles = changed;
+        }
+        if (resolution?.mergeOutcome?.conflictPatchPath) {
+          entry.diffPatchPath = resolution.mergeOutcome.conflictPatchPath;
         }
         if (daemonRow?.status === 'timeout') {
           timedOut = true;
@@ -3736,7 +5268,11 @@ export class BotRouter {
     runId?: string;
     newBotId?: string;
     revisedTask?: string;
+    progressSummary?: string;
+    inheritPriorSandbox?: boolean;
     reason?: string;
+    priorFailureReport?: FailureReport;
+    callerCallChain?: readonly string[];
     waitMs?: number;
     signal?: AbortSignal;
   }): Promise<HotSwapSlotResult> {
@@ -3757,24 +5293,40 @@ export class BotRouter {
       );
     }
 
-    const allRuns = await this.store.listRuns({ limit: 200 });
-    const sourceRun = req.runId
-      ? allRuns.find((r) => r.runId === req.runId)
-      : req.slotId
-        ? allRuns.find((r) => r.slotId === req.slotId && !r.supersededByRunId) ??
-          allRuns.find((r) => r.slotId === req.slotId)
-        : undefined;
+    let sourceRun: BotRunRecord | undefined;
+    if (req.runId?.trim()) {
+      sourceRun = await this.resolveLatestEpochRun(req.runId.trim());
+    } else if (req.slotId?.trim()) {
+      const allRuns = await this.store.listRuns({ limit: 200 });
+      const cleanSlot = req.slotId.trim();
+      sourceRun =
+        allRuns.find((r) => r.slotId === cleanSlot && !r.supersededByRunId) ??
+        allRuns.find((r) => r.slotId === cleanSlot);
+    }
     if (!sourceRun) {
       throw new BotRouterError('run_not_found', `Target run or slot "${req.runId ?? req.slotId ?? ''}" not found.`);
     }
-    const slotId = req.slotId?.trim() || sourceRun.slotId;
+    const swapConvId = sourceRun.conversationId?.trim();
+    const cancelEpochAtStart = swapConvId ? (this.conversationCancelEpochs.get(swapConvId) ?? 0) : 0;
+    const requestedSlotId = req.slotId !== undefined ? req.slotId.trim() : undefined;
+    if (requestedSlotId !== undefined && requestedSlotId !== sourceRun.slotId) {
+      throw new BotRouterError(
+        'invalid_request',
+        `slotId "${requestedSlotId}" does not match run "${sourceRun.runId}" slot "${sourceRun.slotId ?? 'none'}".`,
+      );
+    }
+    const slotId = requestedSlotId || sourceRun.slotId;
     if (!slotId) {
       throw new BotRouterError('hot_swap_failed', `Run "${sourceRun.runId}" is not bound to a zerogrokd TaskSlot.`);
     }
 
     const targetBotId = req.newBotId?.trim() || sourceRun.botId;
     const bots = await this.store.listBots();
-    const targetBot = this.requireDispatchAccess(targetBotId, sourceRun.callerBotId, bots, this.store.getPluginSettings());
+    const configuredTargetBot = this.requireDispatchAccess(targetBotId, sourceRun.callerBotId, bots, this.store.getPluginSettings());
+    const resolvedSwapProfile =
+      targetBotId === sourceRun.botId ? resolveProfileForRun(configuredTargetBot, sourceRun) : undefined;
+    const targetBot = resolvedSwapProfile ? applyModelProfile(configuredTargetBot, resolvedSwapProfile) : configuredTargetBot;
+    const swapProfileKey = modelProfileKey(primaryModelProfile(targetBot));
     const targetAdapter = this.registry.get(targetBot.agent);
     if (!targetAdapter) {
       throw new BotRouterError('adapter_not_found', `No adapter registered for agent "${targetBot.agent}"`);
@@ -3789,7 +5341,11 @@ export class BotRouter {
 
     const oldEntry = this.activeRuns.get(sourceRun.runId);
     const callDepth = sourceRun.callDepth ?? 0;
-    const callChain = sourceRun.callerBotId ? [sourceRun.callerBotId, targetBot.id] : [targetBot.id];
+    const callChain = req.callerCallChain?.length
+      ? [...req.callerCallChain, targetBot.id]
+      : sourceRun.callerBotId
+        ? [sourceRun.callerBotId, targetBot.id]
+        : [targetBot.id];
     const allowedPeers = resolveAllowedPeers(targetBot, bots, callChain);
     const canCallPeers =
       callDepth < resolveMaxPeerCallDepth() &&
@@ -3810,13 +5366,109 @@ export class BotRouter {
       (targetBot.permissionMode === 'agent' || targetBot.permissionMode === 'full');
     const isSwapPeerCall = Boolean(sourceRun.parentRunId || sourceRun.callerBotId || callDepth > 0);
 
-    const baseContext = oldEntry?.baseContextForSwap ?? slotMeta?.baseContext;
-    if (baseContext || slotMeta?.requireMcpHandoff) {
+    const cleanBaseContext = stripPriorAttemptRecoveryContext(oldEntry?.baseContextForSwap ?? slotMeta?.baseContext);
+    const inheritMultiModelGroup =
+      targetBot.id === sourceRun.botId && revisedTask.trim() === sourceRun.task.trim();
+    const swapSkipMerge =
+      isolationMode === 'cow' &&
+      Boolean(
+        slotMeta?.skipMerge ??
+          (inheritMultiModelGroup &&
+            sourceRun.multiModelGroupId &&
+            (targetBot.permissionMode === 'agent' || targetBot.permissionMode === 'full')),
+      );
+    if (cleanBaseContext || slotMeta?.requireMcpHandoff || swapSkipMerge) {
       this.recordSlotSwapMeta(slotId, {
-        ...(baseContext ? { baseContext } : {}),
+        ...(cleanBaseContext ? { baseContext: cleanBaseContext } : {}),
         ...(slotMeta?.requireMcpHandoff ? { requireMcpHandoff: true } : {}),
+        ...(swapSkipMerge ? { skipMerge: true } : {}),
       });
     }
+    let priorFailureReport = req.priorFailureReport ?? sourceRun.failureReport;
+    if (!priorFailureReport && (sourceRun.status !== 'completed' || oldEntry?.hotSwapping)) {
+      const priorEvents = await this.readRunEventItems(sourceRun.runId, 200);
+      const priorStatus: Exclude<BotRunStatus, 'running' | 'completed'> =
+        sourceRun.status === 'running' || sourceRun.status === 'completed' ? 'failed' : sourceRun.status;
+      priorFailureReport = buildFailureReport({
+        status: priorStatus,
+        errorText: sourceRun.error ?? oldEntry?.recentStderr,
+        rawOutput: sourceRun.output,
+        stderr: oldEntry?.recentStderr ?? sourceRun.recentStderr,
+        telemetry: oldEntry?.daemonTelemetry ?? oldEntry?.telemetry.snapshot() ?? sourceRun.telemetry,
+        events: priorEvents,
+        lastProgress: oldEntry?.lastProgress ?? sourceRun.lastProgress,
+        attemptEpoch: sourceRun.slotEpoch ?? oldEntry?.slotEpoch,
+      });
+    }
+    const directChildren = await this.store
+      .listRuns({ limit: 200 })
+      .then((all) => all.filter((r) => r.parentRunId === sourceRun.runId))
+      .catch(() => [] as BotRunRecord[]);
+    const linkedChildren: RecoveryLinkedChildSummary[] = directChildren.map((child) => ({
+      runId: child.runId,
+      ...(child.slotId ? { slotId: child.slotId } : {}),
+      botId: child.botId,
+      ...(child.botName ? { botName: child.botName } : {}),
+      status: child.status,
+      ...(child.handoff?.summary
+        ? { summary: child.handoff.summary }
+        : child.lastProgress
+          ? { summary: child.lastProgress }
+          : child.error
+            ? { summary: child.error }
+            : {}),
+    }));
+
+    const effectiveInheritSandbox =
+      req.inheritPriorSandbox ??
+      (isolationMode === 'cow' &&
+        priorFailureReport?.category !== 'scope_violation' &&
+        priorFailureReport?.category !== 'forbidden_pattern');
+
+    let daemonChangedFiles: string[] | undefined;
+    if (effectiveInheritSandbox) {
+      const evRes = await this.zerogrokd
+        .waitForEvents({ afterEventId: 0, rootRunId, waitMs: 0 })
+        .catch(() => undefined);
+      const failEv = evRes?.events
+        .slice()
+        .reverse()
+        .find(
+          (ev) =>
+            ev.eventType === 'SlotAttemptFailed' &&
+            (ev.runId === sourceRun.daemonRunId || ev.slotId === slotId),
+        );
+      const payload = failEv?.payload;
+      if (isRecord(payload) && Array.isArray(payload.changedFiles)) {
+        const files = payload.changedFiles.filter((f): f is string => typeof f === 'string');
+        if (files.length > 0) daemonChangedFiles = files;
+      }
+    }
+
+    const shouldBuildRecovery = Boolean(
+      priorFailureReport ||
+        req.progressSummary?.trim() ||
+        linkedChildren.length > 0 ||
+        daemonChangedFiles?.length,
+    );
+    const recoveryContext = shouldBuildRecovery
+      ? buildPriorAttemptRecoveryContext({
+          sourceRunId: sourceRun.runId,
+          sourceBotId: sourceRun.botId,
+          sourceEpoch: sourceRun.slotEpoch,
+          isolationMode: sourceRun.isolationMode ?? isolationMode,
+          ...(priorFailureReport ? { report: priorFailureReport } : {}),
+          ...(req.progressSummary?.trim() ? { progressSummary: req.progressSummary.trim() } : {}),
+          inheritedSandbox: effectiveInheritSandbox,
+          ...(daemonChangedFiles?.length
+            ? { inheritedChangedFiles: daemonChangedFiles }
+            : priorFailureReport?.touchedFiles.length
+              ? { inheritedChangedFiles: priorFailureReport.touchedFiles }
+              : {}),
+          ...(linkedChildren.length > 0 ? { linkedChildren } : {}),
+        })
+      : undefined;
+
     let effectiveContext: string;
     let peerEnv: Record<string, string> | undefined;
     let mcpBridgeSpec: AdapterMcpBridgeSpec | undefined;
@@ -3841,12 +5493,31 @@ export class BotRouter {
       };
       mcpBridgeSpec = await this.bridge.registerRun(binding, MAX_BRIDGE_TIMEOUT_SEC);
       const parts: string[] = [];
-      if (baseContext?.trim()) parts.push(baseContext.trim());
+      if (cleanBaseContext?.trim()) parts.push(cleanBaseContext.trim());
+      if (recoveryContext) parts.push(recoveryContext);
       parts.push(childScopePrompt);
       parts.push(buildMcpBridgeContext(allowedPeers, targetBot.id, mcpBridgeSpec.allowedToolNames));
       parts.push(buildHandoffContractPrompt('mcp', canCallPeers));
       effectiveContext = parts.join('\n\n');
     } else if (peerCliEnabled) {
+      const cliBridgeSpec = await this.bridge.registerRun(
+        {
+          runId: newRunId,
+          botId: targetBot.id,
+          rootRunId,
+          ...(sourceRun.conversationId ? { conversationId: sourceRun.conversationId } : {}),
+          callDepth,
+          callChain,
+          cwd: executionCwd,
+          canCallPeers,
+          ...(targetBot.allowedPeerIds !== undefined ? { allowedPeerIds: targetBot.allowedPeerIds } : {}),
+          onSubmitHandoff: async (handoff) => {
+            if (!submitHandoff) throw new Error('Hot-swapped run has not initialized.');
+            await submitHandoff(handoff);
+          },
+        },
+        MAX_BRIDGE_TIMEOUT_SEC,
+      );
       peerEnv = {
         AGENT_BOTS_DATA_DIR: this.store.dataDir,
         ZEROGROK_PEER_CLI: resolvePeerCliPath(),
@@ -3857,9 +5528,13 @@ export class BotRouter {
         ZEROGROK_CALLER_BOT_ID: targetBot.id,
         ZEROGROK_CALL_DEPTH: String(callDepth),
         ZEROGROK_CALL_CHAIN: callChain.join(','),
+        ZEROGROK_BRIDGE_URL: cliBridgeSpec.url.replace(/\/mcp$/, '/cli-tool'),
+        ZEROGROK_BRIDGE_TOKEN: cliBridgeSpec.token,
+        ZEROGROK_BRIDGE_TIMEOUT_SEC: String(MAX_BRIDGE_TIMEOUT_SEC),
       };
       const parts: string[] = [];
-      if (baseContext?.trim()) parts.push(baseContext.trim());
+      if (cleanBaseContext?.trim()) parts.push(cleanBaseContext.trim());
+      if (recoveryContext) parts.push(recoveryContext);
       parts.push(childScopePrompt);
       if (allowedPeers.length > 0) {
         parts.push(buildPeerRosterContext(allowedPeers, targetBot.id, executionCwd));
@@ -3868,7 +5543,8 @@ export class BotRouter {
       effectiveContext = parts.join('\n\n');
     } else {
       const parts: string[] = [];
-      if (baseContext?.trim()) parts.push(baseContext.trim());
+      if (cleanBaseContext?.trim()) parts.push(cleanBaseContext.trim());
+      if (recoveryContext) parts.push(recoveryContext);
       parts.push(childScopePrompt);
       if (isSwapPeerCall || targetBot.permissionMode !== 'chat') {
         parts.push(buildHandoffContractPrompt('text', false));
@@ -3900,57 +5576,6 @@ export class BotRouter {
     const rewrittenArgs =
       isolationMode === 'cow' ? rewriteArgsForCowSandbox(targetBot.agent, inv.args, executionCwd) : inv.args;
     const wrapped = wrapWorkerWithFifoTee(resolvedCmd, rewrittenArgs, outFile, errFile);
-
-    let swapResp: { newRunId: string; fencing: { epoch: number }; oldRunId?: string };
-    if (oldEntry) {
-      oldEntry.hotSwapping = true;
-    }
-    try {
-      swapResp = await this.zerogrokd.hotSwapSlot({
-        slotId,
-        newBotId: targetBot.id,
-        newBotName: targetBot.name,
-        revisedTask,
-        reason: req.reason?.trim() || 'coordinator_hot_swap',
-        worker: {
-          cmd: wrapped.cmd,
-          args: wrapped.args,
-          env: {
-            ZEROGROK_CHILD_RUN: '1',
-            ...(peerEnv ?? {}),
-            ...(inv.env ?? {}),
-          },
-          ...(inv.stdin !== undefined ? { stdinPrompt: inv.stdin } : {}),
-        },
-      });
-    } catch (err) {
-      if (oldEntry) {
-        oldEntry.hotSwapping = false;
-      }
-      this.bridge.unregisterRun(newRunId);
-      await inv.cleanup?.().catch(() => {});
-      await rm(streamDir, { recursive: true, force: true }).catch(() => {});
-      throw new BotRouterError('hot_swap_failed', err instanceof Error ? err.message : String(err));
-    }
-
-    if (oldEntry) {
-      oldEntry.supersededByRunId = newRunId;
-      oldEntry.hotSwapping = false;
-      oldEntry.daemonWaitAbort?.abort();
-    }
-    await this.store
-      .updateRun(sourceRun.runId, {
-        supersededByRunId: newRunId,
-        ...(sourceRun.status === 'running'
-          ? {
-              status: 'cancelled',
-              alive: false,
-              finishedAt: new Date().toISOString(),
-              error: `Superseded by hot-swap to ${newRunId} (epoch ${swapResp.fencing.epoch})`,
-            }
-          : {}),
-      })
-      .catch(() => {});
 
     const startedMs = Date.now();
     const startedAt = new Date(startedMs).toISOString();
@@ -3988,21 +5613,93 @@ export class BotRouter {
       lastActivityAt: startedAt,
       telemetry: runTelemetry.snapshot(),
       slotId,
-      slotEpoch: swapResp.fencing.epoch,
-      daemonRunId: swapResp.newRunId,
+      slotEpoch: (sourceRun.slotEpoch ?? 1) + 1,
       isolationMode,
       ...(sourceRun.parentRunId ? { parentRunId: sourceRun.parentRunId } : {}),
       rootRunId,
+      fromRunIds: [sourceRun.runId],
       ...(sourceRun.conversationId ? { conversationId: sourceRun.conversationId } : {}),
       ...(sourceRun.callerBotId ? { callerBotId: sourceRun.callerBotId } : {}),
       ...(sourceRun.callDepth !== undefined ? { callDepth: sourceRun.callDepth } : {}),
+      ...(inheritMultiModelGroup && sourceRun.multiModelGroupId
+        ? { multiModelGroupId: sourceRun.multiModelGroupId }
+        : {}),
+      ...(inheritMultiModelGroup && sourceRun.multiModelTaskHash
+        ? { multiModelTaskHash: sourceRun.multiModelTaskHash }
+        : {}),
+      modelProfileKey: swapProfileKey,
     };
-    await this.store.appendRun(newRecord);
+
+    if (oldEntry) {
+      oldEntry.hotSwapping = true;
+    }
+    try {
+      await this.store.checkRunAdmission(newRecord);
+    } catch (err) {
+      if (oldEntry) {
+        oldEntry.hotSwapping = false;
+      }
+      this.bridge.unregisterRun(newRunId);
+      await inv.cleanup?.().catch(() => {});
+      await rm(streamDir, { recursive: true, force: true }).catch(() => {});
+      if (err instanceof RunAdmissionError) {
+        throw new BotRouterError(err.code, err.message);
+      }
+      throw err;
+    }
+
+    let swapResp: {
+      newRunId: string;
+      fencing: { epoch: number };
+      oldRunId?: string;
+      inheritedPriorSandbox?: boolean;
+      inheritedChangedFiles?: string[];
+      relinkedChildRunIds?: string[];
+    };
+    try {
+      if (
+        req.signal?.aborted ||
+        oldEntry?.controller.signal.aborted ||
+        (swapConvId && (this.conversationCancelEpochs.get(swapConvId) ?? 0) !== cancelEpochAtStart)
+      ) {
+        throw new Error('Hot-swap aborted because the run or conversation was cancelled.');
+      }
+      swapResp = await this.zerogrokd.hotSwapSlot({
+        slotId,
+        newBotId: targetBot.id,
+        newBotName: targetBot.name,
+        revisedTask,
+        inheritPriorSandbox: effectiveInheritSandbox,
+        reason: req.reason?.trim() || 'coordinator_hot_swap',
+        worker: {
+          cmd: wrapped.cmd,
+          args: wrapped.args,
+          env: {
+            ZEROGROK_CHILD_RUN: '1',
+            ...(peerEnv ?? {}),
+            ...(inv.env ?? {}),
+          },
+          ...(inv.stdin !== undefined ? { stdinPrompt: inv.stdin } : {}),
+        },
+      });
+    } catch (err) {
+      if (oldEntry) {
+        oldEntry.hotSwapping = false;
+      }
+      this.bridge.unregisterRun(newRunId);
+      await inv.cleanup?.().catch(() => {});
+      await rm(streamDir, { recursive: true, force: true }).catch(() => {});
+      throw new BotRouterError('hot_swap_failed', err instanceof Error ? err.message : String(err));
+    }
+
+    newRecord.slotEpoch = swapResp.fencing.epoch;
+    newRecord.daemonRunId = swapResp.newRunId;
 
     const runController = new AbortController();
     let stdoutBuf = '';
     let submittedHandoff: HandoffEnvelope | undefined;
     let swapCancelReason: string | undefined;
+    let swapTerminalStarted = false;
     const newEntry: ActiveRunEntry = {
       runId: newRunId,
       botId: targetBot.id,
@@ -4017,12 +5714,16 @@ export class BotRouter {
       telemetry: runTelemetry,
       eventWriteChain: Promise.resolve(),
       controller: runController,
-      cancel: (reason) => {
+      cancel: (reason, cascade = false) => {
+        if (swapTerminalStarted) return false;
         swapCancelReason = reason;
         if (!newEntry.supersededByRunId && newEntry.daemonRunId) {
-          void this.zerogrokd?.cancelRun(newEntry.daemonRunId, false, reason).catch(() => {});
+          void this.zerogrokd?.cancelRun(newEntry.daemonRunId, Boolean(cascade), reason).catch(() => {});
         }
         runController.abort();
+        if (cascade) {
+          this.cancelActiveDescendants(newRunId, reason);
+        }
         return true;
       },
       done: Promise.resolve(newRecord),
@@ -4030,7 +5731,7 @@ export class BotRouter {
       slotEpoch: swapResp.fencing.epoch,
       daemonRunId: swapResp.newRunId,
       isolationMode,
-      ...(baseContext ? { baseContextForSwap: baseContext } : {}),
+      ...(cleanBaseContext ? { baseContextForSwap: cleanBaseContext } : {}),
     };
 
     const queueEvents = (events: readonly RunStreamEvent[]) => {
@@ -4083,17 +5784,21 @@ export class BotRouter {
     });
     outTailer.start();
     errTailer.start();
+    newEntry.flushStderr = () => errTailer.flush();
 
     const daemon = this.zerogrokd;
     const waitAc = new AbortController();
     newEntry.daemonWaitAbort = waitAc;
+    let admissionRejected = false;
     const onSwapAbort = () => waitAc.abort();
     runController.signal.addEventListener('abort', onSwapAbort, { once: true });
 
     const donePromise = (async (): Promise<BotRunRecord> => {
       try {
-        this.ensureRootEventWatcher(rootRunId);
         const resolution = await daemon.waitSlot(slotId, waitAc.signal).catch(() => undefined);
+        if (admissionRejected) {
+          return newRecord;
+        }
         const rawStdout = await outTailer.stopAndReadAll(MAX_STDOUT_LINE_BUF);
         const rawStderr = await errTailer.stopAndReadAll(4 * 1024 * 1024);
         if (stdoutBuf.trim()) {
@@ -4117,6 +5822,18 @@ export class BotRouter {
           return (await this.store.updateRun(newRunId, patch).catch(() => undefined)) ?? { ...newRecord, ...patch };
         }
 
+        let effectiveStderr = rawStderr;
+        if (
+          daemonRow &&
+          (daemonRow.status === 'failed' || daemonRow.status === 'timeout' || daemonRow.status === 'cancelled') &&
+          daemonRow.error &&
+          !effectiveStderr.includes(daemonRow.error)
+        ) {
+          effectiveStderr = effectiveStderr
+            ? `${effectiveStderr.trimEnd()}\n${daemonRow.error}`
+            : daemonRow.error;
+        }
+
         // Reuse targetAdapter's native output parser on captured stdout/stderr for consistent classification.
         const parsed = await targetAdapter.execute(
           effectiveBot,
@@ -4130,13 +5847,16 @@ export class BotRouter {
           async () => ({
             exitCode: daemonRow?.exitCode ?? (daemonRow?.status === 'completed' ? 0 : 1),
             stdout: rawStdout,
-            stderr: rawStderr,
+            stderr: effectiveStderr,
             timedOut: daemonRow?.status === 'timeout',
           }),
         );
 
         let finalStatus: Exclude<BotRunStatus, 'running'> = parsed.status;
-        let errorText = parsed.status !== 'completed' ? (parsed.stderr || daemonRow?.error) : undefined;
+        let errorText = parsed.status !== 'completed' ? (parsed.stderr || effectiveStderr || daemonRow?.error) : undefined;
+        if (daemonRow?.error && finalStatus !== 'completed' && errorText && !errorText.includes(daemonRow.error)) {
+          errorText = `${errorText.trimEnd()}\n${daemonRow.error}`;
+        }
         if (daemonRow?.status === 'failed' && finalStatus === 'completed') {
           finalStatus = 'failed';
           errorText = daemonRow.error ?? 'zerogrokd slot attempt failed';
@@ -4151,8 +5871,9 @@ export class BotRouter {
           finalStatus = 'completed';
           errorText = undefined;
         }
+        swapTerminalStarted = true;
 
-        const rawOutput = parsed.output || daemonRow?.outputPreview || rawStderr || errorText || '';
+        const rawOutput = parsed.output || daemonRow?.outputPreview || effectiveStderr || errorText || '';
         const output = truncateUtf8(rawOutput, MAX_MCP_OUTPUT_BYTES);
         const outputRef = await persistRunOutput(this.store.dataDir, newRunId, rawOutput).catch(() => undefined);
         const handoff =
@@ -4175,13 +5896,53 @@ export class BotRouter {
             }
           : localTel;
 
+        const recentEvents =
+          finalStatus !== 'completed'
+            ? await this.readRunEventItems(newRunId, 200)
+            : [];
+        const failureReport =
+          finalStatus !== 'completed'
+            ? buildFailureReport({
+                status: finalStatus,
+                errorText,
+                rawOutput,
+                stderr: effectiveStderr || newEntry.recentStderr,
+                telemetry: finalTelemetry,
+                events: recentEvents,
+                lastProgress: newEntry.lastProgress,
+                attemptEpoch: swapResp.fencing.epoch,
+              })
+            : undefined;
+
         const nowMs = Date.now();
         const mergeStatus = daemonRow?.mergeStatus ?? resolution?.mergeOutcome?.status;
+        const writeSet = resolution?.mergeOutcome?.writeSet;
+        const swapChangedFiles = writeSet
+          ? Array.from(new Set([...(writeSet.added ?? []), ...(writeSet.modified ?? []), ...(writeSet.deleted ?? [])]))
+          : undefined;
+        const swapDiffPatchPath = resolution?.mergeOutcome?.conflictPatchPath;
+        const finalHandoff =
+          swapDiffPatchPath &&
+          handoff.artifacts.length < MAX_HANDOFF_ARTIFACT_ITEMS &&
+          !handoff.artifacts.some((a) => a.path === swapDiffPatchPath)
+            ? {
+                ...handoff,
+                artifacts: [
+                  ...handoff.artifacts,
+                  {
+                    path: swapDiffPatchPath,
+                    kind: 'diff' as const,
+                    note: 'Isolated sandbox diff (not merged into workspace)',
+                  },
+                ],
+              }
+            : handoff;
         const patch: Partial<BotRunRecord> = {
           status: finalStatus,
           exitCode: daemonRow?.exitCode ?? parsed.exitCode,
           output,
-          handoff,
+          handoff: finalHandoff,
+          ...(failureReport ? { failureReport } : {}),
           ...(outputRef ? { outputRef } : {}),
           ...(errorText ? { error: errorText } : {}),
           finishedAt: new Date(nowMs).toISOString(),
@@ -4193,6 +5954,8 @@ export class BotRouter {
           ...(newEntry.lastProgress ? { lastProgress: newEntry.lastProgress } : {}),
           ...(newEntry.recentStderr ? { recentStderr: newEntry.recentStderr } : {}),
           ...(mergeStatus ? { mergeStatus } : {}),
+          ...(swapDiffPatchPath ? { diffPatchPath: swapDiffPatchPath } : {}),
+          ...(swapChangedFiles?.length ? { changedFiles: swapChangedFiles } : {}),
           telemetry: finalTelemetry,
         };
         const updated = await this.store.updateRun(newRunId, patch).catch(() => undefined);
@@ -4208,14 +5971,72 @@ export class BotRouter {
       }
     })();
 
+    // Persist and register the replacement epoch BEFORE aborting/superseding the old epoch so waitForRun
+    // and ensureRootEventWatcher never observe a gap with zero active runs in the tree.
     newEntry.done = donePromise;
+    try {
+      await this.store.appendRun(newRecord);
+    } catch (err) {
+      admissionRejected = true;
+      if (oldEntry) {
+        oldEntry.hotSwapping = false;
+      }
+      runController.abort();
+      this.bridge.unregisterRun(newRunId);
+      await this.zerogrokd.cancelRun(swapResp.newRunId, false, 'admission_rejected').catch(() => {});
+      await donePromise.catch(() => {});
+      if (err instanceof RunAdmissionError) {
+        throw new BotRouterError(err.code, err.message);
+      }
+      throw err;
+    }
     this.activeRuns.set(newRunId, newEntry);
+    if (swapConvId && (this.conversationCancelEpochs.get(swapConvId) ?? 0) !== cancelEpochAtStart) {
+      newEntry.cancel('caller', true);
+    }
+    this.ensureRootEventWatcher(rootRunId);
+
+    const relinkedChildRunIds: string[] = [];
+    for (const child of directChildren) {
+      await this.store.updateRun(child.runId, { parentRunId: newRunId }).catch(() => {});
+      const activeChild = this.activeRuns.get(child.runId);
+      if (activeChild) {
+        activeChild.parentRunId = newRunId;
+      }
+      relinkedChildRunIds.push(child.runId);
+    }
+
+    if (oldEntry) {
+      oldEntry.supersededByRunId = newRunId;
+      oldEntry.hotSwapping = false;
+      oldEntry.daemonWaitAbort?.abort();
+    }
+    await this.store
+      .updateRun(sourceRun.runId, {
+        supersededByRunId: newRunId,
+        ...(sourceRun.status === 'running'
+          ? {
+              status: 'cancelled',
+              alive: false,
+              finishedAt: new Date().toISOString(),
+              error: `Superseded by hot-swap to ${newRunId} (epoch ${swapResp.fencing.epoch})`,
+            }
+          : {}),
+      })
+      .catch(() => {});
 
     let resultStatus: BotRunStatus = 'running';
+    let resultFailureReport: FailureReport | undefined;
     if (waitMs > 0 && !req.signal?.aborted) {
       const waited = await this.waitForRun(newRunId, waitMs, req.signal).catch(() => undefined);
-      if (waited) resultStatus = waited.status;
+      if (waited) {
+        resultStatus = waited.status;
+        resultFailureReport = waited.failureReport;
+      }
     }
+
+    const inheritedFiles =
+      swapResp.inheritedChangedFiles?.length ? swapResp.inheritedChangedFiles : daemonChangedFiles;
 
     return {
       slotId,
@@ -4227,6 +6048,12 @@ export class BotRouter {
       botName: targetBot.name,
       status: resultStatus,
       isolationMode,
+      ...(swapResp.inheritedPriorSandbox !== undefined
+        ? { inheritedPriorSandbox: swapResp.inheritedPriorSandbox }
+        : {}),
+      ...(inheritedFiles?.length ? { inheritedChangedFiles: inheritedFiles } : {}),
+      ...(relinkedChildRunIds.length > 0 ? { relinkedChildRunIds } : {}),
+      ...(resultFailureReport ? { failureReport: resultFailureReport } : {}),
     };
   }
 }

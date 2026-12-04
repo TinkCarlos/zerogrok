@@ -49,6 +49,8 @@ pub struct BotRunRow {
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
     pub duration_ms: Option<i64>,
+    pub last_activity_at_ms: i64,
+    pub last_progress: Option<String>,
     pub pid: Option<i64>,
     pub parent_run_id: Option<String>,
     pub root_run_id: String,
@@ -152,6 +154,24 @@ pub fn update_run_pid_and_session(
              updated_at_ms = ?5
          WHERE run_id = ?1",
         params![run_id, pid, native_session_id, session_file_path, now_ms],
+    )?;
+    Ok(())
+}
+
+pub fn touch_run_activity(
+    conn: &Connection,
+    run_id: &str,
+    last_progress: Option<&str>,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE bot_runs
+         SET last_activity_at_ms = ?3,
+             semantic_activity_ms = ?3,
+             last_progress = COALESCE(?2, last_progress),
+             updated_at_ms = ?3
+         WHERE run_id = ?1 AND status = 'running'",
+        params![run_id, last_progress, now_ms],
     )?;
     Ok(())
 }
@@ -274,7 +294,8 @@ pub fn get_run(conn: &Connection, run_id: &str) -> rusqlite::Result<Option<BotRu
         "SELECT run_id, bot_id, bot_name, agent, permission_mode, cwd, sandbox_dir, isolation_mode,
                 merge_status, task, status, exit_code, output_preview, error, native_session_id,
                 session_file_path, started_at_ms, finished_at_ms, duration_ms, pid, parent_run_id,
-                root_run_id, slot_id, epoch, superseded_by_run_id, handoff_json, telemetry_json
+                root_run_id, slot_id, epoch, superseded_by_run_id, handoff_json, telemetry_json,
+                last_activity_at_ms, last_progress
          FROM bot_runs WHERE run_id = ?1",
         params![run_id],
         map_run_row,
@@ -287,7 +308,8 @@ pub fn list_runs_by_root(conn: &Connection, root_run_id: &str) -> rusqlite::Resu
         "SELECT run_id, bot_id, bot_name, agent, permission_mode, cwd, sandbox_dir, isolation_mode,
                 merge_status, task, status, exit_code, output_preview, error, native_session_id,
                 session_file_path, started_at_ms, finished_at_ms, duration_ms, pid, parent_run_id,
-                root_run_id, slot_id, epoch, superseded_by_run_id, handoff_json, telemetry_json
+                root_run_id, slot_id, epoch, superseded_by_run_id, handoff_json, telemetry_json,
+                last_activity_at_ms, last_progress
          FROM bot_runs WHERE root_run_id = ?1 ORDER BY started_at_ms ASC",
     )?;
     let rows = stmt.query_map(params![root_run_id], map_run_row)?;
@@ -318,6 +340,8 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRunRow> {
         started_at_ms: row.get(16)?,
         finished_at_ms: row.get(17)?,
         duration_ms: row.get(18)?,
+        last_activity_at_ms: row.get(27)?,
+        last_progress: row.get(28)?,
         pid: row.get(19)?,
         parent_run_id: row.get(20)?,
         root_run_id: row.get(21)?,

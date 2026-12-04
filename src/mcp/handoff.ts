@@ -5,13 +5,20 @@ import { z } from 'zod';
 import {
   HANDOFF_ARTIFACT_KINDS,
   HANDOFF_STATUSES,
+  type AgentType,
   type BotRunRecord,
   type BotRunStatus,
+  type FailureCategory,
+  type FailureRecommendedAction,
+  type FailureReport,
   type HandoffArtifact,
   type HandoffEnvelope,
   type HandoffStatus,
   type IsolationMode,
+  type MergeStatus,
   type RunOutputRef,
+  type RunStreamEvent,
+  type RunTelemetry,
 } from '../shared/types.ts';
 import {
   DEFAULT_SUMMARY_INLINE_BYTES,
@@ -116,6 +123,7 @@ export function buildChildExecutionScopePrompt(): string {
   return [
     '[ZeroGrok Child Execution]',
     'Running inside ZeroGrok child session (ZEROGROK_CHILD_RUN=1). Execute only your assigned role and targeted verification; unless [Task] explicitly asks for them, skip global startup Lmemory lookups (lmemory_status / lmemory_ask), develop-closed-loop requirements gating / dual-reader review, and automatic multi-round self /code-review. Batch independent read/search calls to minimize round-trips.',
+    'Peer-capable bots may freely collaborate with permitted specialist bots (via ZeroGrok MCP tools or $ZEROGROK_PEER_CLI) to complete the goal end-to-end, and recover failed downstream peers via peer_hot_swap / `$ZEROGROK_PEER_CLI hot-swap` with a concise progressSummary before escalating.',
     'Run non-interactively: never invoke user-question tools (such as ask_question); make reversible engineering choices autonomously and state them in summary, and submit status="blocked" with a concrete unblock action only for missing product decisions or unauthorized irreversible operations.',
     'Report pre-existing unrelated base failures in openIssues in one line without widening scope, and never run git commit, git push, branch switches, or deployments unless explicitly authorized in [Task].',
   ].join('\n');
@@ -443,6 +451,7 @@ export function formatHandoffForPeer(params: {
   status: BotRunStatus;
   durationMs: number;
   handoff: HandoffEnvelope;
+  failureReport?: FailureReport;
   outputRef?: RunOutputRef;
   readHint: string;
 }): string {
@@ -472,6 +481,18 @@ export function formatHandoffForPeer(params: {
     if (handoff.unblock) {
       lines.push(`Unblock: ${handoff.unblock}`);
     }
+    if (params.failureReport) {
+      const fr = params.failureReport;
+      lines.push(
+        `FailureReport: [${fr.category}] steps=${fr.stepsCompleted} tools=${fr.toolCallsTotal}${fr.toolSummary ? ` (${fr.toolSummary})` : ''} action=${fr.recommendedAction} | ${fr.reason}`,
+      );
+      if (fr.touchedFiles.length > 0) {
+        lines.push(`TouchedFiles: ${fr.touchedFiles.join(', ')}`);
+      }
+      if (fr.recentActions.length > 0) {
+        lines.push(`RecentActions: ${fr.recentActions.join(' -> ')}`);
+      }
+    }
     if (params.outputRef) {
       lines.push(`DetailRef: runId=${runId} bytes=${params.outputRef.bytes} | ${params.readHint}`);
     }
@@ -489,16 +510,24 @@ export function formatHandoffForPeer(params: {
 export interface PeerWaitResultItemForCap {
   runId: string;
   botId: string;
+  agent?: AgentType;
+  modelProfileKey?: string;
   status: BotRunStatus;
   durationMs: number;
   alive?: boolean;
   idleMs?: number;
   lastProgress?: string;
   handoff?: HandoffEnvelope;
+  failureReport?: FailureReport;
   outputRef?: RunOutputRef;
   evidenceOmitted?: string;
   error?: string;
   recoveredFromRunId?: string;
+  slotId?: string;
+  slotEpoch?: number;
+  mergeStatus?: MergeStatus;
+  diffPatchPath?: string;
+  changedFiles?: string[];
 }
 
 export interface PeerWaitPayloadForCap {
@@ -525,6 +554,16 @@ export function capPeerWaitPayload(
           },
         }
       : {}),
+    ...(item.failureReport
+      ? {
+          failureReport: {
+            ...item.failureReport,
+            touchedFiles: [...item.failureReport.touchedFiles],
+            recentActions: [...item.failureReport.recentActions],
+          },
+        }
+      : {}),
+    ...(item.changedFiles ? { changedFiles: [...item.changedFiles] } : {}),
   }));
   const candidate: PeerWaitPayloadForCap = { ...payload, results: clonedResults };
   const origEvidenceCounts = payload.results.map((r) => r.handoff?.evidence.length ?? 0);
@@ -552,9 +591,18 @@ export function capPeerWaitPayload(
 
   if (measure() <= maxBytes) return candidate;
 
-  // Phase 2: Strip optional openIssues, artifact notes, and trailing artifacts before touching summaries.
+  // Phase 2: Strip optional openIssues, artifact notes, failureReport verbose arrays, and trailing artifacts before touching summaries.
   for (const item of clonedResults) {
     if (measure() <= maxBytes) break;
+    if (item.failureReport) {
+      if (item.failureReport.tailExcerpt) delete item.failureReport.tailExcerpt;
+      if (item.failureReport.recentActions.length > 0) item.failureReport.recentActions = [];
+      if (item.failureReport.touchedFiles.length > 0) item.failureReport.touchedFiles = [];
+    }
+  }
+  for (const item of clonedResults) {
+    if (measure() <= maxBytes) break;
+    if (item.changedFiles?.length) delete item.changedFiles;
     if (item.handoff?.openIssues) delete item.handoff.openIssues;
   }
   for (const item of clonedResults) {
@@ -586,7 +634,7 @@ export function capPeerWaitPayload(
   }
 
   // Phase 3: Iteratively shrink the longest text fields until the serialized payload strictly fits <= maxBytes.
-  type ShrinkableField = 'summary' | 'error' | 'unblock' | 'lastProgress' | 'evidenceOmitted';
+  type ShrinkableField = 'summary' | 'error' | 'unblock' | 'lastProgress' | 'evidenceOmitted' | 'frReason' | 'frTools';
   let guard = 0;
   while (measure() > maxBytes && guard < 512) {
     guard += 1;
@@ -602,6 +650,8 @@ export function capPeerWaitPayload(
         ['unblock', item.handoff?.unblock, 32],
         ['lastProgress', item.lastProgress, 24],
         ['evidenceOmitted', item.evidenceOmitted, 24],
+        ['frReason', item.failureReport?.reason, 32],
+        ['frTools', item.failureReport?.toolSummary, 24],
       ];
       for (const [field, val, minKeep] of candidates) {
         if (!val) continue;
@@ -631,37 +681,57 @@ export function capPeerWaitPayload(
       target.lastProgress = truncateUtf8(target.lastProgress, nextBudget, '...');
     } else if (bestField === 'evidenceOmitted' && target.evidenceOmitted) {
       delete target.evidenceOmitted;
+    } else if (bestField === 'frReason' && target.failureReport) {
+      target.failureReport.reason = truncateUtf8(target.failureReport.reason, nextBudget, '...');
+    } else if (bestField === 'frTools' && target.failureReport?.toolSummary) {
+      target.failureReport.toolSummary = truncateUtf8(target.failureReport.toolSummary, nextBudget, '...');
     }
   }
 
-  // Phase 4: For multi-wave omitted-runIds calls (>=16 direct children), drop optional outputRef/error/unblock metadata if needed; item.runId remains available for peer_read.
+  // Phase 4: For multi-wave omitted-runIds calls (>=16 direct children), drop optional outputRef/error/unblock/failureReport metadata if needed; item.runId remains available for peer_read.
   for (const item of clonedResults) {
     if (measure() <= maxBytes) break;
     if (item.outputRef) delete item.outputRef;
     if (measure() <= maxBytes) break;
     if (item.error) item.error = truncateUtf8(item.error, 24, '...');
     if (item.handoff?.unblock) item.handoff.unblock = truncateUtf8(item.handoff.unblock, 24, '...');
+    if (measure() <= maxBytes) break;
+    if (item.failureReport) delete item.failureReport;
   }
   return candidate;
 }
 
 export function compactRunForSummary(run: BotRunRecord): BotRunRecord {
-  if (!run.handoff) return run;
+  if (!run.handoff && !run.failureReport) return run;
   const outputBytes = Buffer.byteLength(run.output, 'utf8');
-  if (outputBytes <= DEFAULT_SUMMARY_INLINE_BYTES && run.handoff.source === 'fallback_excerpt') {
+  if (!run.failureReport && run.handoff && outputBytes <= DEFAULT_SUMMARY_INLINE_BYTES && run.handoff.source === 'fallback_excerpt') {
     return run;
   }
-  const parts = [`[${run.handoff.status}] ${run.handoff.summary}`];
-  if (run.handoff.artifacts.length > 0) {
+  const parts: string[] = [];
+  if (run.handoff) {
+    parts.push(`[${run.handoff.status}] ${run.handoff.summary}`);
+    if (run.handoff.artifacts.length > 0) {
+      parts.push(
+        `Artifacts: ${run.handoff.artifacts.map((a) => `${a.kind}:${a.path}`).join(', ')}`,
+      );
+    }
+    if (run.handoff.evidence.length > 0) {
+      parts.push(`Evidence: ${run.handoff.evidence.join(' | ')}`);
+    }
+    if (run.handoff.unblock) {
+      parts.push(`Unblock: ${run.handoff.unblock}`);
+    }
+  } else if (run.output.trim()) {
+    parts.push(run.output.trim());
+  }
+  if (run.failureReport) {
+    const fr = run.failureReport;
     parts.push(
-      `Artifacts: ${run.handoff.artifacts.map((a) => `${a.kind}:${a.path}`).join(', ')}`,
+      `FailureReport: [${fr.category}] epoch=${fr.attemptEpoch ?? run.slotEpoch ?? 1}/${fr.maxEpochs ?? 4} steps=${fr.stepsCompleted} tools=${fr.toolCallsTotal} recommended=${fr.recommendedAction} | ${fr.reason}`,
     );
-  }
-  if (run.handoff.evidence.length > 0) {
-    parts.push(`Evidence: ${run.handoff.evidence.join(' | ')}`);
-  }
-  if (run.handoff.unblock) {
-    parts.push(`Unblock: ${run.handoff.unblock}`);
+    if (fr.touchedFiles.length > 0) {
+      parts.push(`TouchedFiles: ${fr.touchedFiles.join(', ')}`);
+    }
   }
   if (run.outputRef) {
     parts.push(
@@ -672,6 +742,334 @@ export function compactRunForSummary(run: BotRunRecord): BotRunRecord {
     ...run,
     output: truncateUtf8(parts.join('\n'), DEFAULT_SUMMARY_INLINE_BYTES),
   };
+}
+
+const WRITE_TOOL_RE = /(?:write|edit|replace|apply_edits|apply_patch|file_change|notebook_edit)/i;
+const QUOTA_ERROR_RE = /usage limit|quota|insufficient_quota|billing|rate limit|too many requests|\b429\b/i;
+const AUTH_ERROR_RE = /not logged in|unauthenticated|login required|authentication required|run .*login|invalid api key|\bunauthorized\b|auth failed/i;
+const PERM_DENIAL_RE = /permission check failed|user denied permission|was auto-denied|headless mode cannot prompt|permission denied|approval required|action (?:blocked|denied|rejected)/i;
+
+export function isSameBotRecoverableCategory(category: FailureCategory): boolean {
+  return (
+    category === 'semantic_stall' ||
+    category === 'transport_timeout' ||
+    category === 'wall_timeout' ||
+    category === 'thrash_detected' ||
+    category === 'contract_gate_failed' ||
+    category === 'worker_crash'
+  );
+}
+
+export function classifyFailureCategory(input: {
+  status: Exclude<BotRunStatus, 'running' | 'completed'>;
+  errorText?: string;
+  rawOutput?: string;
+  stderr?: string;
+  attemptEpoch?: number;
+  maxEpochs?: number;
+}): {
+  category: FailureCategory;
+  reason: string;
+  recoverable: boolean;
+  recommendedAction: FailureRecommendedAction;
+} {
+  const combined = [input.errorText, input.stderr, input.rawOutput]
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    .join('\n');
+  const stderrSnippet = input.stderr?.trim() ? clampText(input.stderr.trim(), 220) : '';
+  const primaryErr = input.errorText?.trim() || '';
+  const preferredReason =
+    primaryErr && /^worker exited\b/i.test(primaryErr) && stderrSnippet && !primaryErr.includes(stderrSnippet)
+      ? `${primaryErr} (${stderrSnippet})`
+      : primaryErr || input.stderr?.trim() || input.rawOutput?.trim() || `Execution ended with status=${input.status}`;
+  const rawReason = clampText(preferredReason, 400) || `Execution ended with status=${input.status}`;
+  const lower = combined.toLowerCase();
+  const epoch = input.attemptEpoch ?? 1;
+  const maxEp = input.maxEpochs ?? 4;
+  const hasEpochsLeft = epoch < maxEp;
+
+  if (input.status === 'cancelled') {
+    return {
+      category: 'cancelled',
+      reason: rawReason,
+      recoverable: false,
+      recommendedAction: 'escalate_to_user',
+    };
+  }
+  if (lower.includes('scopeviolation') || lower.includes('scope_violation')) {
+    return {
+      category: 'scope_violation',
+      reason: rawReason,
+      recoverable: false,
+      recommendedAction: 'revise_task_or_scope',
+    };
+  }
+  if (lower.includes('forbiddenpattern') || lower.includes('forbidden_pattern')) {
+    return {
+      category: 'forbidden_pattern',
+      reason: rawReason,
+      recoverable: false,
+      recommendedAction: 'revise_task_or_scope',
+    };
+  }
+  if (
+    lower.includes('contractgatefailed') ||
+    lower.includes('contract_gate_failed') ||
+    lower.includes('objective_gate_failed') ||
+    lower.includes('objective gate')
+  ) {
+    return {
+      category: 'contract_gate_failed',
+      reason: rawReason,
+      recoverable: hasEpochsLeft,
+      recommendedAction: hasEpochsLeft ? 'revise_task_or_scope' : 'escalate_to_user',
+    };
+  }
+  if (lower.includes('thrashdetected') || lower.includes('thrash_detected')) {
+    return {
+      category: 'thrash_detected',
+      reason: rawReason,
+      recoverable: hasEpochsLeft,
+      recommendedAction: hasEpochsLeft ? 'revise_task_or_scope' : 'escalate_to_user',
+    };
+  }
+  if (lower.includes('semanticstall') || lower.includes('semantic_stall')) {
+    return {
+      category: 'semantic_stall',
+      reason: rawReason,
+      recoverable: hasEpochsLeft,
+      recommendedAction: hasEpochsLeft ? 'hot_swap_same_bot' : 'escalate_to_user',
+    };
+  }
+  if (
+    lower.includes('transporttimeout') ||
+    lower.includes('transport_timeout') ||
+    lower.includes('stalled with no stdout')
+  ) {
+    return {
+      category: 'transport_timeout',
+      reason: rawReason,
+      recoverable: hasEpochsLeft,
+      recommendedAction: hasEpochsLeft ? 'hot_swap_same_bot' : 'escalate_to_user',
+    };
+  }
+  if (QUOTA_ERROR_RE.test(combined)) {
+    return {
+      category: 'quota_or_rate_limit',
+      reason: rawReason,
+      recoverable: false,
+      recommendedAction: 'hot_swap_fallback_bot',
+    };
+  }
+  if (AUTH_ERROR_RE.test(combined)) {
+    return {
+      category: 'auth_error',
+      reason: rawReason,
+      recoverable: false,
+      recommendedAction: 'hot_swap_fallback_bot',
+    };
+  }
+  if (input.status === 'denied' || PERM_DENIAL_RE.test(combined)) {
+    return {
+      category: 'permission_denied',
+      reason: rawReason,
+      recoverable: false,
+      recommendedAction: 'escalate_to_user',
+    };
+  }
+  if (lower.includes('escalation') || lower.includes('stale_fencing_token') || lower.includes('exhausted maxepochs')) {
+    return {
+      category: 'unknown',
+      reason: rawReason,
+      recoverable: false,
+      recommendedAction: 'escalate_to_user',
+    };
+  }
+  if (input.status === 'timeout' || lower.includes('timed out')) {
+    return {
+      category: 'wall_timeout',
+      reason: rawReason,
+      recoverable: hasEpochsLeft,
+      recommendedAction: hasEpochsLeft ? 'hot_swap_same_bot' : 'escalate_to_user',
+    };
+  }
+  return {
+    category: 'worker_crash',
+    reason: rawReason,
+    recoverable: hasEpochsLeft,
+    recommendedAction: hasEpochsLeft ? (epoch >= 2 ? 'revise_task_or_scope' : 'hot_swap_same_bot') : 'escalate_to_user',
+  };
+}
+
+function extractTouchedFilePathsFromEvents(events: readonly RunStreamEvent[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const ev of events) {
+    if ((ev.kind !== 'tool_start' && ev.kind !== 'tool_end') || !ev.toolName || !WRITE_TOOL_RE.test(ev.toolName)) {
+      continue;
+    }
+    const text = ev.text || '';
+    const matches = text.match(/(?:[A-Za-z]:)?(?:\/|\.{1,2}\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*\.[A-Za-z0-9]{1,12}/g);
+    if (!matches) continue;
+    for (const candidate of matches) {
+      const clean = candidate.replace(/[.,;:]+$/, '');
+      if (!clean || clean.length > 512 || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= 12) return out;
+    }
+  }
+  return out;
+}
+
+function extractRecentActionsFromEvents(events: readonly RunStreamEvent[], fallbackProgress?: string): string[] {
+  const actions: string[] = [];
+  for (let i = events.length - 1; i >= 0 && actions.length < 5; i -= 1) {
+    const ev = events[i];
+    if (ev.kind !== 'tool_end' && ev.kind !== 'tool_start' && ev.kind !== 'error' && ev.kind !== 'handoff') {
+      continue;
+    }
+    const prefix = ev.toolName ? `${ev.kind}:${ev.toolName}` : ev.kind;
+    const item = clampText(`${prefix}: ${ev.text || ''}`, 240);
+    if (item && !actions.includes(item)) {
+      actions.unshift(item);
+    }
+  }
+  if (actions.length === 0 && fallbackProgress?.trim()) {
+    actions.push(clampText(fallbackProgress.trim(), 240));
+  }
+  return actions.slice(0, 5);
+}
+
+export function buildFailureReport(input: {
+  status: Exclude<BotRunStatus, 'running' | 'completed'>;
+  errorText?: string;
+  rawOutput?: string;
+  stderr?: string;
+  telemetry?: RunTelemetry;
+  events?: readonly RunStreamEvent[];
+  lastProgress?: string;
+  attemptEpoch?: number;
+  maxEpochs?: number;
+}): FailureReport {
+  const classified = classifyFailureCategory(input);
+  const stepsCompleted = input.telemetry?.steps?.value ?? 0;
+  const tools = input.telemetry?.tools ?? [];
+  const toolCallsTotal = input.telemetry?.totalToolCalls ?? 0;
+  const topTools = [...tools]
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5)
+    .map((t) => `${t.name}x${t.count}${t.errors > 0 ? `(${t.errors}err)` : ''}`)
+    .join(', ');
+  const toolSummary = topTools ? clampText(topTools, 240) : undefined;
+  const touchedFiles = extractTouchedFilePathsFromEvents(input.events ?? []);
+  const recentActions = extractRecentActionsFromEvents(input.events ?? [], input.lastProgress);
+  const tailSource = (input.stderr?.trim() || input.rawOutput?.trim() || '').trim();
+  const tailExcerpt = tailSource
+    ? clampText(tailSource.length > 400 ? tailSource.slice(-400) : tailSource, 400)
+    : undefined;
+
+  return {
+    category: classified.category,
+    reason: classified.reason,
+    recoverable: classified.recoverable,
+    ...(input.attemptEpoch !== undefined ? { attemptEpoch: input.attemptEpoch } : {}),
+    ...(input.maxEpochs !== undefined ? { maxEpochs: input.maxEpochs } : {}),
+    stepsCompleted,
+    toolCallsTotal,
+    ...(toolSummary ? { toolSummary } : {}),
+    touchedFiles,
+    recentActions,
+    ...(tailExcerpt ? { tailExcerpt } : {}),
+    recommendedAction: classified.recommendedAction,
+  };
+}
+
+const PRIOR_RECOVERY_BLOCK_RE =
+  /\n*\[Prior Attempt Recovery Context\][\s\S]*?\[\/Prior Attempt Recovery Context\]\n*/g;
+
+export function stripPriorAttemptRecoveryContext(context?: string): string | undefined {
+  if (!context) return undefined;
+  const cleaned = context.replace(PRIOR_RECOVERY_BLOCK_RE, '\n\n').replace(/\n{3,}/g, '\n\n').trim();
+  return cleaned || undefined;
+}
+
+export interface RecoveryLinkedChildSummary {
+  runId: string;
+  slotId?: string;
+  botId: string;
+  botName?: string;
+  status: string;
+  summary?: string;
+}
+
+export function buildPriorAttemptRecoveryContext(input: {
+  sourceRunId: string;
+  sourceBotId: string;
+  sourceEpoch?: number;
+  isolationMode?: IsolationMode;
+  report?: FailureReport;
+  progressSummary?: string;
+  inheritedSandbox?: boolean;
+  inheritedChangedFiles?: readonly string[];
+  linkedChildren?: readonly RecoveryLinkedChildSummary[];
+}): string {
+  const r = input.report;
+  const lines = [
+    '[Prior Attempt Recovery Context]',
+    `Previous attempt: runId=${input.sourceRunId} bot=${input.sourceBotId} epoch=${input.sourceEpoch ?? r?.attemptEpoch ?? 1}`,
+  ];
+  if (r) {
+    lines.push(`Failure category=${r.category} | recommended=${r.recommendedAction} | reason=${r.reason}`);
+    lines.push(
+      `Completed progress: ${r.stepsCompleted} step(s), ${r.toolCallsTotal} tool call(s)${r.toolSummary ? ` (${r.toolSummary})` : ''}.`,
+    );
+  }
+  if (input.progressSummary?.trim()) {
+    lines.push(`Coordinator / Parent Progress Summary: ${clampText(input.progressSummary, 1_500)}`);
+  }
+  const changed = input.inheritedChangedFiles?.length
+    ? input.inheritedChangedFiles
+    : (r?.touchedFiles ?? []);
+  if (changed.length > 0) {
+    lines.push(
+      input.inheritedSandbox
+        ? `Inherited sandbox changes from prior attempt: ${changed.slice(0, 30).join(', ')}`
+        : `Touched files in prior attempt: ${changed.slice(0, 30).join(', ')}`,
+    );
+  }
+  if (r && r.recentActions.length > 0) {
+    lines.push(`Recent actions before failure: ${r.recentActions.join(' -> ')}`);
+  }
+  if (r?.tailExcerpt && !r.reason.includes(r.tailExcerpt)) {
+    lines.push(`Last stderr/output tail: ${clampText(r.tailExcerpt, 240)}`);
+  }
+  if (input.linkedChildren && input.linkedChildren.length > 0) {
+    lines.push(
+      'Re-linked downstream child runs (now owned by this resumed run; inspect/wait/hot-swap via peer tools or $ZEROGROK_PEER_CLI wait/read/hot-swap):',
+    );
+    for (const child of input.linkedChildren.slice(0, 10)) {
+      const slotPart = child.slotId ? ` slotId=${child.slotId}` : '';
+      const namePart = child.botName ? ` (${child.botName})` : '';
+      const summaryPart = child.summary ? ` | ${clampText(child.summary, 200)}` : '';
+      lines.push(`- runId=${child.runId}${slotPart} bot=${child.botId}${namePart} status=${child.status}${summaryPart}`);
+    }
+  }
+  if (input.inheritedSandbox) {
+    lines.push(
+      'Note: Your CoW sandbox ALREADY INHERITS uncommitted edits from the failed attempt. Inspect the existing files/diff in cwd and continue directly from that progress instead of rewriting from scratch.',
+    );
+  } else if (input.isolationMode === 'cow') {
+    lines.push(
+      'Note: The prior attempt ran in an isolated CoW sandbox without carrying edits forward; verify current files in cwd first and continue efficiently without repeating the same failing loop.',
+    );
+  } else {
+    lines.push(
+      'Note: Inspect current files in cwd first so you reuse existing progress cleanly and avoid repeating the same failing step.',
+    );
+  }
+  lines.push('[/Prior Attempt Recovery Context]');
+  return truncateUtf8(lines.join('\n'), 4_000);
 }
 
 export function resolveRunOutputPath(dataDir: string, runId: string): string {

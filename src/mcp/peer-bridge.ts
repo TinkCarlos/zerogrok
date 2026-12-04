@@ -9,15 +9,18 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import type {
-  AdapterMcpBridgeSpec,
-  AgentType,
-  BotRunStatus,
-  HandoffEnvelope,
-  PermissionMode,
-  RunOutputRef,
+import {
+  MAX_CONCURRENT_PER_BOT_LIMIT,
+  type AdapterMcpBridgeSpec,
+  type AgentType,
+  type BotRunStatus,
+  type FailureReport,
+  type HandoffEnvelope,
+  type MergeStatus,
+  type PermissionMode,
+  type RunOutputRef,
 } from '../shared/types.ts';
-import { MAX_PEER_CONTEXT_CHARS } from '../shared/validation.ts';
+import { MAX_PEER_CONTEXT_CHARS, MAX_SYNC_WAIT_MS, MIN_SYNC_WAIT_MS } from '../shared/validation.ts';
 import {
   HandoffSubmitInputSchema,
   normalizeSubmittedHandoff,
@@ -41,16 +44,57 @@ export interface BridgeRunBinding {
   onSubmitHandoff: (handoff: HandoffEnvelope) => Promise<void>;
 }
 
+export interface PeerCallMultiModelItem {
+  runId: string;
+  agent: AgentType;
+  model?: string;
+  modelProfileKey: string;
+  status: BotRunStatus;
+  durationMs: number;
+  handoff?: HandoffEnvelope;
+  failureReport?: FailureReport;
+  outputRef?: RunOutputRef;
+  mergeStatus?: MergeStatus;
+  diffPatchPath?: string;
+  changedFiles?: string[];
+  error?: string;
+}
+
 export interface PeerCallBridgeResult {
   runId: string;
   botId: string;
   status: BotRunStatus;
   durationMs: number;
   handoff?: HandoffEnvelope;
+  failureReport?: FailureReport;
   outputRef?: RunOutputRef;
   error?: string;
   code?: string;
   recoveredFromRunId?: string;
+  slotId?: string;
+  slotEpoch?: number;
+  multiModel?: true;
+  multiModelGroupId?: string;
+  runIds?: string[];
+  runs?: PeerCallMultiModelItem[];
+}
+
+export interface PeerHotSwapBridgeResult {
+  slotId: string;
+  epoch: number;
+  oldRunId: string;
+  newRunId: string;
+  botId: string;
+  botName: string;
+  status: BotRunStatus;
+  durationMs?: number;
+  handoff?: HandoffEnvelope;
+  failureReport?: FailureReport;
+  outputRef?: RunOutputRef;
+  error?: string;
+  inheritedPriorSandbox?: boolean;
+  inheritedChangedFiles?: string[];
+  relinkedChildRunIds?: string[];
 }
 
 export interface PeerDispatchBridgeResult {
@@ -60,6 +104,17 @@ export interface PeerDispatchBridgeResult {
   permissionMode: PermissionMode;
   status: BotRunStatus;
   startedAt: string;
+  multiModel?: true;
+  multiModelGroupId?: string;
+  runIds?: string[];
+  runs?: Array<{
+    runId: string;
+    agent: AgentType;
+    model?: string;
+    modelProfileKey: string;
+    status: BotRunStatus;
+    startedAt: string;
+  }>;
 }
 
 export type PeerWaitItemResult = PeerWaitResultItemForCap;
@@ -80,6 +135,9 @@ interface PeerInfo {
   id: string;
   name: string;
   agent: string;
+  model?: string;
+  extraModels?: string[];
+  modelCount?: number;
   permissionMode: string;
   whenToUse: string;
   inCallChain: boolean;
@@ -101,6 +159,8 @@ export interface PeerBridgeDeps {
       fromRunIds?: string[];
       timeoutMs?: number;
       idleTimeoutMs?: number;
+      multiModel?: boolean;
+      models?: string[];
     },
     signal: AbortSignal,
   ) => Promise<PeerCallBridgeResult>;
@@ -114,6 +174,8 @@ export interface PeerBridgeDeps {
       fromRunIds?: string[];
       timeoutMs?: number;
       idleTimeoutMs?: number;
+      multiModel?: boolean;
+      models?: string[];
     },
   ) => Promise<PeerDispatchBridgeResult>;
   waitPeers?: (
@@ -136,6 +198,20 @@ export interface PeerBridgeDeps {
     totalBytes: number;
     text: string;
   }>;
+  hotSwapPeer?: (
+    binding: BridgeRunBinding,
+    req: {
+      slotId?: string;
+      runId?: string;
+      newBotId?: string;
+      revisedTask?: string;
+      progressSummary?: string;
+      inheritPriorSandbox?: boolean;
+      reason?: string;
+      waitMs?: number;
+    },
+    signal: AbortSignal,
+  ) => Promise<PeerHotSwapBridgeResult>;
 }
 
 interface IdempotentEntry<T> {
@@ -152,6 +228,8 @@ function peerCallFingerprint(call: z.infer<typeof PeerCallArgsSchema>): string {
     call.fromRunIds ?? [],
     call.timeoutMs ?? null,
     call.idleTimeoutMs ?? null,
+    call.multiModel ?? false,
+    call.models ?? [],
   ]);
 }
 
@@ -167,16 +245,22 @@ interface StoredBinding {
   idempotentDispatches: Map<string, IdempotentEntry<PeerDispatchBridgeResult>>;
 }
 
-const PeerCallArgsSchema = z.object({
-  botId: z.string().trim().min(1),
-  task: z.string().trim().min(1),
-  cwd: z.string().trim().min(1).optional(),
-  context: z.string().max(MAX_PEER_CONTEXT_CHARS).optional(),
-  fromRunIds: z.array(z.string().trim().min(1)).max(6).optional(),
-  timeoutMs: z.number().int().min(0).max(3_600_000).optional(),
-  idleTimeoutMs: z.number().int().min(0).max(3_600_000).optional(),
-  idempotencyKey: z.string().trim().min(1).max(128).optional(),
-});
+const PeerCallArgsSchema = z
+  .object({
+    botId: z.string().trim().min(1),
+    task: z.string().trim().min(1),
+    cwd: z.string().trim().min(1).optional(),
+    context: z.string().max(MAX_PEER_CONTEXT_CHARS).optional(),
+    fromRunIds: z.array(z.string().trim().min(1)).max(6).optional(),
+    timeoutMs: z.number().int().min(0).max(3_600_000).optional(),
+    idleTimeoutMs: z.number().int().min(0).max(3_600_000).optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+    multiModel: z.boolean().optional(),
+    models: z.array(z.string().trim().min(1)).min(2).max(MAX_CONCURRENT_PER_BOT_LIMIT).optional(),
+  })
+  .refine((v) => !(v.multiModel === false && v.models && v.models.length > 0), {
+    message: 'models cannot be provided when multiModel is false',
+  });
 
 const PeerBatchArgsSchema = z.object({
   calls: z.array(PeerCallArgsSchema).min(1).max(5),
@@ -193,6 +277,26 @@ const PeerReadArgsSchema = z.object({
   runId: z.string().trim().min(1),
   offset: z.number().int().min(0).optional(),
   limit: z.number().int().min(1).max(8_000).optional(),
+});
+
+const PeerHotSwapArgsSchema = z
+  .object({
+    slotId: z.string().trim().min(1).optional(),
+    runId: z.string().trim().min(1).optional(),
+    newBotId: z.string().trim().min(1).optional(),
+    revisedTask: z.string().trim().min(1).optional(),
+    progressSummary: z.string().trim().min(1).max(3_000).optional(),
+    inheritPriorSandbox: z.boolean().optional(),
+    reason: z.string().trim().min(1).max(400).optional(),
+    waitMs: z.number().int().min(MIN_SYNC_WAIT_MS).max(MAX_SYNC_WAIT_MS).optional(),
+  })
+  .refine((v) => Boolean(v.slotId || v.runId), {
+    message: 'Either slotId or runId is required',
+  });
+
+const CliToolRequestSchema = z.object({
+  tool: z.string().trim().min(1),
+  args: z.record(z.string(), z.unknown()).optional(),
 });
 
 function hashToken(token: string): string {
@@ -228,6 +332,27 @@ function peerCallError(err: unknown) {
 
 const TIMEOUT_MS_DESC =
   'Optional wall-clock cap in ms (0 = unlimited, the default; silent stalls are already guarded by 300000ms idleTimeoutMs and active-child renewal — omit unless a strict hard deadline is required).';
+
+const PEER_CALL_INPUT_PROPERTIES = {
+  botId: { type: 'string' },
+  task: { type: 'string' },
+  cwd: { type: 'string' },
+  context: { type: 'string' },
+  fromRunIds: { type: 'array', items: { type: 'string' } },
+  timeoutMs: { type: 'integer', description: TIMEOUT_MS_DESC },
+  idleTimeoutMs: { type: 'integer' },
+  idempotencyKey: { type: 'string' },
+  multiModel: {
+    type: 'boolean',
+    description:
+      'Important tasks only: set true to run multiple configured models of this same bot concurrently on this exact same task (default false = primary model only). Never use different models of the same bot on different tasks.',
+  },
+  models: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Important tasks only: optional subset (>=2) of configured model selectors/keys to fan out concurrently on this exact same task.',
+  },
+} as const;
 
 // Mark all 7 bridge tools readOnlyHint=true so Codex `-s read-only` executes them without prompting;
 // server-side token bindings and allowedPeerIds enforce real authorization boundaries.
@@ -280,19 +405,10 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   peer_call: {
     name: 'peer_call',
     description:
-      'Delegate a task synchronously to a permitted peer bot and receive its concise HandoffEnvelope summary (<= 8 KB). Default timeoutMs=0 (unlimited wall-clock; protected by 300s idleTimeoutMs).',
+      'Delegate a task synchronously to a permitted peer bot and receive its concise HandoffEnvelope summary (<= 8 KB). Default uses the bot primary model; set multiModel=true (or models=[...]) ONLY for important tasks to fan out multiple models on the exact same task.',
     inputSchema: {
       type: 'object',
-      properties: {
-        botId: { type: 'string' },
-        task: { type: 'string' },
-        cwd: { type: 'string' },
-        context: { type: 'string' },
-        fromRunIds: { type: 'array', items: { type: 'string' } },
-        timeoutMs: { type: 'integer', description: TIMEOUT_MS_DESC },
-        idleTimeoutMs: { type: 'integer' },
-        idempotencyKey: { type: 'string' },
-      },
+      properties: PEER_CALL_INPUT_PROPERTIES,
       required: ['botId', 'task'],
     },
     annotations: {
@@ -304,7 +420,7 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   peer_batch: {
     name: 'peer_batch',
     description:
-      'Run 1..5 peer bot calls and receive their compact HandoffEnvelope summaries. By default all items attempt admission immediately. The same permitted bot may be dispatched concurrently for independent subtasks up to the hard cap of 5 active instances per bot. An explicit concurrency (1..5) limits the number of parallel calls.',
+      'Run 1..5 peer bot calls and receive their compact HandoffEnvelope summaries. By default all items attempt admission immediately. The same permitted bot may be dispatched concurrently with its primary model for independent subtasks up to the hard cap of 5 active instances per bot; different models of the same bot are allowed only on the exact same task (multiModel=true) and strictly forbidden on different tasks.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -312,16 +428,7 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
           type: 'array',
           items: {
             type: 'object',
-            properties: {
-              botId: { type: 'string' },
-              task: { type: 'string' },
-              cwd: { type: 'string' },
-              context: { type: 'string' },
-              fromRunIds: { type: 'array', items: { type: 'string' } },
-              timeoutMs: { type: 'integer', description: TIMEOUT_MS_DESC },
-              idleTimeoutMs: { type: 'integer' },
-              idempotencyKey: { type: 'string' },
-            },
+            properties: PEER_CALL_INPUT_PROPERTIES,
             required: ['botId', 'task'],
           },
         },
@@ -338,19 +445,10 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   peer_dispatch: {
     name: 'peer_dispatch',
     description:
-      'Dispatch a task asynchronously to a permitted peer bot and return its runId immediately without blocking. Multiple concurrent instances of the same permitted bot may be dispatched for independent subtasks up to the hard cap of 5 active instances per bot. Collect its result via peer_wait before calling submit_handoff(status="done").',
+      'Dispatch a task asynchronously to a permitted peer bot and return its runId (or runIds when multiModel=true) immediately without blocking. Multiple concurrent instances of the same permitted bot with the primary model may be dispatched for independent subtasks up to the hard cap of 5 active instances per bot; different models of the same bot are permitted only via multiModel=true/models=[...] for the exact same task. Collect results via peer_wait before calling submit_handoff(status="done").',
     inputSchema: {
       type: 'object',
-      properties: {
-        botId: { type: 'string' },
-        task: { type: 'string' },
-        cwd: { type: 'string' },
-        context: { type: 'string' },
-        fromRunIds: { type: 'array', items: { type: 'string' } },
-        timeoutMs: { type: 'integer', description: TIMEOUT_MS_DESC },
-        idleTimeoutMs: { type: 'integer' },
-        idempotencyKey: { type: 'string' },
-      },
+      properties: PEER_CALL_INPUT_PROPERTIES,
       required: ['botId', 'task'],
     },
     annotations: {
@@ -398,6 +496,39 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  peer_hot_swap: {
+    name: 'peer_hot_swap',
+    description:
+      'Replace or retry a failed/timed-out direct child peer run on the same TaskSlot (epoch + 1) after inspecting failureReport, preserving prior progress context, CoW sandbox edits, and downstream child links. Same-bot or fallback peer within allowedPeerIds (no privilege escalation).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string' },
+        slotId: { type: 'string' },
+        newBotId: { type: 'string' },
+        revisedTask: { type: 'string' },
+        progressSummary: {
+          type: 'string',
+          description: 'Concise summary of prior progress and remaining work to hand off to the replacement bot.',
+        },
+        inheritPriorSandbox: {
+          type: 'boolean',
+          description: 'Carry over uncommitted CoW sandbox edits from the failed epoch (default true unless scope/forbidden violation).',
+        },
+        reason: { type: 'string' },
+        waitMs: {
+          type: 'integer',
+          description: `0..${MAX_SYNC_WAIT_MS} ms (0 starts asynchronously so you can collect via peer_wait; default waits up to settle/waitMs).`,
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: false,
       openWorldHint: false,
     },
   },
@@ -492,7 +623,7 @@ export class LocalPeerMcpBridge {
     const token = crypto.randomBytes(32).toString('base64url');
     const tokenHash = hashToken(token);
     const allowedToolNames = binding.canCallPeers
-      ? ['submit_handoff', 'peer_list', 'peer_call', 'peer_batch', 'peer_dispatch', 'peer_wait', 'peer_read']
+      ? ['submit_handoff', 'peer_list', 'peer_call', 'peer_batch', 'peer_dispatch', 'peer_wait', 'peer_read', 'peer_hot_swap']
       : ['submit_handoff'];
 
     const stored: StoredBinding = {
@@ -580,7 +711,7 @@ export class LocalPeerMcpBridge {
     }
 
     const reqPath = (req.url ?? '').split('?')[0];
-    if (reqPath !== '/mcp') {
+    if (reqPath !== '/mcp' && reqPath !== '/cli-tool') {
       jsonError(res, 404, 'not_found');
       return;
     }
@@ -597,6 +728,62 @@ export class LocalPeerMcpBridge {
     } catch (err) {
       const status = (err as { statusCode?: number })?.statusCode ?? 400;
       jsonError(res, status, err instanceof Error ? err.message : 'Bad request');
+      return;
+    }
+
+    if (reqPath === '/cli-tool') {
+      const parsedReq = CliToolRequestSchema.safeParse(body);
+      if (!parsedReq.success) {
+        jsonError(
+          res,
+          400,
+          `Invalid /cli-tool payload: ${parsedReq.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+        );
+        return;
+      }
+      const { tool: toolName, args } = parsedReq.data;
+      if (!stored.allowedToolSet.has(toolName)) {
+        const msg = `Tool "${toolName}" is not enabled for bot "${stored.binding.botId}".`;
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, isError: true, tool: toolName, data: { error: msg }, text: msg }));
+        return;
+      }
+      const callAc = new AbortController();
+      stored.inFlightCalls.add(callAc);
+      const onParentAbort = () => callAc.abort();
+      const onClientClose = () => {
+        // Non-blocking tools (peer_dispatch, peer_hot_swap waitMs=0) shouldn't abort spawned children on HTTP close.
+        if (toolName !== 'peer_dispatch') callAc.abort();
+      };
+      if (stored.abortController.signal.aborted) {
+        callAc.abort();
+      } else {
+        stored.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+      res.once('close', onClientClose);
+      try {
+        const result = await this.dispatchToolCall(stored, toolName, args ?? {}, callAc.signal);
+        const firstText =
+          result.content.find((c): c is { type: 'text'; text: string } => c.type === 'text')?.text ?? '';
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: !result.isError,
+              isError: Boolean(result.isError),
+              tool: toolName,
+              data: result.structuredContent ?? null,
+              text: firstText,
+            }),
+          );
+        }
+      } catch (err) {
+        jsonError(res, 500, err instanceof Error ? err.message : String(err));
+      } finally {
+        stored.inFlightCalls.delete(callAc);
+        stored.abortController.signal.removeEventListener('abort', onParentAbort);
+        res.removeListener('close', onClientClose);
+      }
       return;
     }
 
@@ -890,6 +1077,25 @@ export class LocalPeerMcpBridge {
         return jsonToolOk(slice);
       } catch (err) {
         return jsonToolErr(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    if (toolName === 'peer_hot_swap') {
+      const parsed = PeerHotSwapArgsSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        return jsonToolErr(
+          `Invalid peer_hot_swap arguments: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+        );
+      }
+      if (!this.deps.hotSwapPeer) {
+        return jsonToolErr('peer_hot_swap is not configured on this bridge');
+      }
+      try {
+        const res = await this.deps.hotSwapPeer(stored.binding, parsed.data, signal);
+        return jsonToolOk(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        const { error, code } = peerCallError(err);
+        return jsonToolErr(error, code);
       }
     }
 

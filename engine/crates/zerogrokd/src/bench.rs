@@ -241,6 +241,7 @@ async fn run_benchmark_inner(
             max_epochs: 3,
             transport_timeout_ms: 15_000,
             semantic_timeout_ms: 15_000,
+            skip_merge: false,
             worker: WorkerExecSpec {
                 cmd: "/bin/sh".into(),
                 args: vec!["-c".into(), "sleep 4".into()],
@@ -313,6 +314,7 @@ async fn run_benchmark_inner(
             max_epochs: 3,
             transport_timeout_ms: 15_000,
             semantic_timeout_ms: 15_000,
+            skip_merge: false,
             worker: WorkerExecSpec {
                 cmd: "/bin/sh".into(),
                 args: vec![
@@ -369,6 +371,7 @@ async fn run_benchmark_inner(
             max_epochs: 3,
             transport_timeout_ms: 15_000,
             semantic_timeout_ms: 15_000,
+            skip_merge: false,
             worker: WorkerExecSpec {
                 cmd: "/bin/sh".into(),
                 args: vec!["-c".into(), "cat ui/panel.json".into()],
@@ -552,6 +555,7 @@ async fn run_benchmark_inner(
             max_epochs: 3,
             transport_timeout_ms: 15_000,
             semantic_timeout_ms: 15_000,
+            skip_merge: false,
             worker: WorkerExecSpec {
                 cmd: "/bin/sh".into(),
                 args: vec!["-c".into(), "sleep 0.05; echo 'parent_exiting_for_model_b'".into()],
@@ -607,6 +611,7 @@ async fn run_benchmark_inner(
             max_epochs: 3,
             transport_timeout_ms: 15_000,
             semantic_timeout_ms: 15_000,
+            skip_merge: false,
             worker: WorkerExecSpec {
                 cmd: "/bin/sh".into(),
                 // Child sleeps 0.18s so parent (`sleep 0.05`) exits first while child is active, proving Model B dead-parent wakeup!

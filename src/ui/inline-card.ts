@@ -9,6 +9,8 @@ import type {
   BotDispatchResult,
   BotRunRecord,
   BotRunStatus,
+  MultiModelDispatchResult,
+  MultiModelRunItem,
   PermissionMode,
   UiLocale,
   UiTheme,
@@ -53,6 +55,9 @@ interface InlineCardState {
   summary: string;
   lastProgress?: string;
   errorText?: string;
+  multiModel?: boolean;
+  multiModelRuns?: MultiModelRunItem[];
+  skipMerge?: boolean;
 }
 
 const POLL_MS = 4_000;
@@ -102,6 +107,31 @@ function formatDuration(ms: number | undefined): string | undefined {
   if (ms < 1000) return `${Math.round(ms)}ms`;
   const secs = ms / 1000;
   return secs < 60 ? `${secs.toFixed(1)}s` : `${Math.floor(secs / 60)}m${Math.round(secs % 60)}s`;
+}
+
+function formatMultiModelSummary(
+  runs: readonly MultiModelRunItem[],
+  skipMerge: boolean,
+  locale: UiLocale,
+): string {
+  const completed = runs.filter((r) => r.status === 'completed').length;
+  const running = runs.filter((r) => r.status === 'running').length;
+  const failed = runs.filter((r) => r.status === 'failed' || r.status === 'timeout' || r.status === 'cancelled').length;
+  const denied = runs.filter((r) => r.status === 'denied').length;
+  if (locale === 'zh') {
+    const parts = [`共 ${runs.length} 模型`, `完成 ${completed}`];
+    if (running > 0) parts.push(`运行中 ${running}`);
+    if (failed > 0) parts.push(`失败 ${failed}`);
+    if (denied > 0) parts.push(`拒绝 ${denied}`);
+    if (skipMerge) parts.push('不自动合并');
+    return parts.join(' · ');
+  }
+  const parts = [`${runs.length} models`, `${completed} completed`];
+  if (running > 0) parts.push(`${running} running`);
+  if (failed > 0) parts.push(`${failed} failed`);
+  if (denied > 0) parts.push(`${denied} denied`);
+  if (skipMerge) parts.push('no auto-merge');
+  return parts.join(' · ');
 }
 
 export async function mountInlineCardApp(
@@ -177,16 +207,17 @@ export async function mountInlineCardApp(
     const botById = new Map(state.bots.map((b) => [b.id, b]));
 
     const liveRun = currentRunRecord();
+    const isMulti = Boolean(state.multiModel && state.multiModelRuns?.length);
     const botId = liveRun?.botId || state.botId || 'zerogrok';
     const botCfg = botById.get(botId);
     const botName = botCfg?.name || liveRun?.botName || state.botId || 'ZeroGrok';
     const slot = slotOf(botId);
     const { light, dark } = avatarSpec(slot).palette;
 
-    const status: BotRunStatus = liveRun?.status ?? state.status;
+    const status: BotRunStatus = isMulti ? state.status : (liveRun?.status ?? state.status);
     const agent = liveRun?.agent ?? botCfg?.agent ?? state.agent;
     const mode = liveRun?.permissionMode ?? botCfg?.permissionMode ?? state.permissionMode;
-    const duration = formatDuration(liveRun?.durationMs ?? state.durationMs);
+    const duration = formatDuration(isMulti ? state.durationMs : (liveRun?.durationMs ?? state.durationMs));
     const waiting = !state.runId && status === 'running';
     const statusLabel = waiting ? (isZh ? '等待派发' : 'Waiting for dispatch') : t.runStatusLabels[status];
 
@@ -205,7 +236,15 @@ export async function mountInlineCardApp(
     }
 
     const badgeChildren: Array<Element | string | null> = [];
-    if (agent && mode) badgeChildren.push(el('code', { className: 'ic-tag' }, [`${agent}:${mode}`]));
+    if (state.multiModel && state.multiModelRuns?.length) {
+      badgeChildren.push(
+        el('code', { className: 'ic-tag' }, [
+          isZh ? `${state.multiModelRuns.length} 模型同任务` : `${state.multiModelRuns.length} models`,
+        ]),
+      );
+    } else if (agent && mode) {
+      badgeChildren.push(el('code', { className: 'ic-tag' }, [`${agent}:${mode}`]));
+    }
     if (duration) badgeChildren.push(el('span', { className: 'ic-tag' }, [duration]));
     badgeChildren.push(el('span', { className: `ic-status ic-status-badge-${status}` }, [statusLabel]));
 
@@ -219,9 +258,10 @@ export async function mountInlineCardApp(
       ]),
     );
 
-    const progressLine = liveRun?.lastProgress || state.lastProgress;
-    const detailText =
-      status === 'running'
+    const progressLine = isMulti ? undefined : (liveRun?.lastProgress || state.lastProgress);
+    const detailText = isMulti
+      ? state.errorText || state.summary || state.task
+      : status === 'running'
         ? progressLine || state.task
         : state.errorText || liveRun?.handoff?.summary || liveRun?.error || state.summary || liveRun?.output || state.task;
     if (detailText) {
@@ -229,6 +269,33 @@ export async function mountInlineCardApp(
       card.appendChild(
         el('p', { className: status === 'running' && progressLine ? 'ic-summary ic-summary-mono' : 'ic-summary' }, [
           compactText,
+        ]),
+      );
+    }
+
+    if (state.multiModel && state.multiModelRuns && state.multiModelRuns.length > 0) {
+      const mmList = el('ul', { className: 'ic-pills', 'data-role': 'multi-model-runs' });
+      for (const item of state.multiModelRuns) {
+        const label = `${item.agent}${item.model ? `/${item.model}` : ''} · ${t.runStatusLabels[item.status] ?? item.status}`;
+        mmList.appendChild(
+          el('li', { className: 'ic-pill', title: item.diffPatchPath ? `${label} (${item.diffPatchPath})` : label }, [
+            el('span', { className: 'ic-pill-name' }, [label]),
+            el('span', { className: `ic-pill-dot ic-pill-dot-${item.status}`, 'aria-hidden': 'true' }),
+          ]),
+        );
+      }
+      card.appendChild(
+        el('div', { className: 'ic-row' }, [
+          el('span', { className: 'ic-section-label' }, [
+            isZh
+              ? state.skipMerge
+                ? '多模型（不自动合并）'
+                : '多模型对比'
+              : state.skipMerge
+                ? 'Multi-model (no merge)'
+                : 'Multi-model',
+          ]),
+          mmList,
         ]),
       );
     }
@@ -320,7 +387,10 @@ export async function mountInlineCardApp(
   function scheduleNextPollIfNeeded(): void {
     stopPolling();
     if (tornDown || !state.connected || !state.runId) return;
-    const stillRunning = state.status === 'running' || activeRunningRuns().length > 0;
+    const stillRunning =
+      state.status === 'running' ||
+      activeRunningRuns().length > 0 ||
+      Boolean(state.multiModel && state.multiModelRuns?.some((r) => r.status === 'running'));
     if (stillRunning) {
       pollTimer = setTimeout(() => {
         void refresh();
@@ -381,20 +451,75 @@ export async function mountInlineCardApp(
         const runs = await fetchRunTree(runId, rootRunId);
         if (tornDown || state.runId !== runId || !runs) return;
         state.runs = runs;
-        const matched = currentRunRecord();
-        if (matched) {
-          state.status = matched.status;
-          state.agent = matched.agent;
-          state.permissionMode = matched.permissionMode;
-          state.durationMs = matched.durationMs;
-          state.lastProgress = matched.lastProgress;
-          if (matched.status !== 'running') {
-            state.summary = matched.handoff?.summary || matched.output || state.summary;
-            state.errorText = matched.error;
+        if (state.multiModel && state.multiModelRuns?.length) {
+          const byId = new Map(runs.map((r) => [r.runId, r]));
+          const resolveLatest = (startId: string): BotRunRecord | undefined => {
+            let cur = byId.get(startId);
+            const seen = new Set<string>();
+            while (cur?.supersededByRunId && !seen.has(cur.runId)) {
+              seen.add(cur.runId);
+              const next = byId.get(cur.supersededByRunId);
+              if (!next) break;
+              cur = next;
+            }
+            return cur;
+          };
+          state.multiModelRuns = state.multiModelRuns.map((item) => {
+            const latest = resolveLatest(item.runId);
+            if (!latest) return item;
+            return {
+              runId: latest.runId,
+              botId: latest.botId,
+              agent: latest.agent,
+              ...(latest.telemetry?.requestedModel ? { model: latest.telemetry.requestedModel } : item.model ? { model: item.model } : {}),
+              modelProfileKey: latest.modelProfileKey ?? item.modelProfileKey,
+              permissionMode: latest.permissionMode,
+              status: latest.status,
+              exitCode: latest.exitCode,
+              output: latest.output,
+              durationMs: latest.durationMs ?? item.durationMs,
+              ...(latest.handoff ? { handoff: latest.handoff } : {}),
+              ...(latest.failureReport ? { failureReport: latest.failureReport } : {}),
+              ...(latest.mergeStatus ? { mergeStatus: latest.mergeStatus } : {}),
+              ...(latest.diffPatchPath ? { diffPatchPath: latest.diffPatchPath } : {}),
+              ...(latest.changedFiles ? { changedFiles: latest.changedFiles } : {}),
+              ...(latest.error ? { error: latest.error } : {}),
+            };
+          });
+          const subs = state.multiModelRuns;
+          state.status = subs.some((r) => r.status === 'running')
+            ? 'running'
+            : subs.every((r) => r.status === 'completed')
+              ? 'completed'
+              : subs.every((r) => r.status === 'denied')
+                ? 'denied'
+                : subs.every((r) => r.status === 'timeout')
+                  ? 'timeout'
+                  : subs.every((r) => r.status === 'cancelled')
+                    ? 'cancelled'
+                    : 'failed';
+          state.durationMs = subs.reduce((max, r) => Math.max(max, r.durationMs ?? 0), 0);
+          state.summary = formatMultiModelSummary(subs, Boolean(state.skipMerge), state.locale);
+          state.errorText = undefined;
+        } else {
+          const matched = currentRunRecord();
+          if (matched) {
+            state.status = matched.status;
+            state.agent = matched.agent;
+            state.permissionMode = matched.permissionMode;
+            state.durationMs = matched.durationMs;
+            state.lastProgress = matched.lastProgress;
+            if (matched.status !== 'running') {
+              state.summary = matched.handoff?.summary || matched.output || state.summary;
+              state.errorText = matched.error;
+            }
           }
         }
         const sig = JSON.stringify([
           state.status,
+          state.summary,
+          state.errorText,
+          state.multiModelRuns?.map((m) => [m.runId, m.agent, m.status, m.diffPatchPath, m.error]),
           state.runs.map((run) => [run.runId, run.status, run.alive, isStalled(run), run.lastProgress, run.lastActivityAt]),
         ]);
         if (sig !== lastSig) {
@@ -423,31 +548,55 @@ export async function mountInlineCardApp(
     state.durationMs = undefined;
     state.lastProgress = undefined;
     state.errorText = undefined;
+    state.multiModel = undefined;
+    state.multiModelRuns = undefined;
+    state.skipMerge = undefined;
     lastSig = '';
     render();
     void refresh();
   };
 
   bridge.ontoolresult = (params) => {
-    const payload = unwrapPayload<Partial<BotDispatchResult> & { error?: string }>(params);
+    const payload = unwrapPayload<Partial<BotDispatchResult> & Partial<MultiModelDispatchResult> & { error?: string }>(params);
+    const isMultiModelPayload = Boolean(payload?.multiModel && Array.isArray(payload.runs));
     if (payload) {
-      if (typeof payload.botId === 'string' && payload.botId) state.botId = payload.botId;
-      if (typeof payload.runId === 'string' && payload.runId) {
-        if (state.runId !== payload.runId) state.runs = [];
-        state.runId = payload.runId;
-        state.rootRunId = payload.rootRunId ?? payload.runId;
+      if (isMultiModelPayload && payload.runs) {
+        state.multiModel = true;
+        state.multiModelRuns = payload.runs;
+        state.skipMerge = Boolean(payload.skipMerge);
+        if (typeof payload.botId === 'string' && payload.botId) state.botId = payload.botId;
+        if (payload.permissionMode) state.permissionMode = payload.permissionMode;
+        if (payload.status) state.status = payload.status;
+        if (payload.runs[0]?.runId) {
+          state.runId = payload.runs[0].runId;
+          state.rootRunId = payload.multiModelGroupId ?? payload.runs[0].runId;
+        }
+        state.errorText = typeof payload.error === 'string' && payload.error.trim() ? payload.error.trim() : undefined;
+        state.summary =
+          typeof payload.output === 'string' && payload.output.trim()
+            ? payload.output.trim()
+            : formatMultiModelSummary(payload.runs, Boolean(payload.skipMerge), state.locale);
+      } else {
+        if (typeof payload.botId === 'string' && payload.botId) state.botId = payload.botId;
+        if (typeof payload.runId === 'string' && payload.runId) {
+          if (state.runId !== payload.runId) state.runs = [];
+          state.runId = payload.runId;
+          state.rootRunId = payload.rootRunId ?? payload.runId;
+        }
+        if (payload.agent) state.agent = payload.agent;
+        if (payload.permissionMode) state.permissionMode = payload.permissionMode;
+        if (payload.status) state.status = payload.status;
+        if (typeof payload.durationMs === 'number') state.durationMs = payload.durationMs;
+        if (typeof payload.lastProgress === 'string') state.lastProgress = payload.lastProgress;
+        if (typeof payload.output === 'string' && payload.output.trim()) state.summary = payload.output.trim();
+        if (typeof payload.error === 'string' && payload.error.trim()) state.errorText = payload.error.trim();
       }
-      if (payload.agent) state.agent = payload.agent;
-      if (payload.permissionMode) state.permissionMode = payload.permissionMode;
-      if (payload.status) state.status = payload.status;
-      if (typeof payload.durationMs === 'number') state.durationMs = payload.durationMs;
-      if (typeof payload.lastProgress === 'string') state.lastProgress = payload.lastProgress;
-      if (typeof payload.output === 'string' && payload.output.trim()) state.summary = payload.output.trim();
-      if (typeof payload.error === 'string' && payload.error.trim()) state.errorText = payload.error.trim();
     }
     if (params.isError) {
       state.status = payload?.status ?? 'failed';
-      state.errorText ||= extractText(params).trim() || (state.locale === 'zh' ? '派发失败' : 'Dispatch failed');
+      if (!isMultiModelPayload) {
+        state.errorText ||= extractText(params).trim() || (state.locale === 'zh' ? '派发失败' : 'Dispatch failed');
+      }
     }
     lastSig = '';
     render();

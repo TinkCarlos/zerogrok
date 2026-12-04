@@ -86,13 +86,12 @@ pub fn create_cow_sandbox(
     create_cow_sandbox_with_dir_name(real_cwd, sandbox_root, run_id, run_id)
 }
 
-/// Creates a CoW sandbox using `dir_name` (e.g. stable `slot_id` for Model B session-resume continuity).
-pub fn create_cow_sandbox_with_dir_name(
+fn prepare_cow_sandbox_target(
     real_cwd: &Path,
     sandbox_root: &Path,
-    run_id: &str,
     dir_name: &str,
-) -> std::io::Result<SandboxHandle> {
+    preserve_if_same_as: Option<&Path>,
+) -> std::io::Result<(PathBuf, String, PathBuf, bool)> {
     let (canonical_cwd, cwd_identity) = resolve_cwd_identity(real_cwd)?;
     fs::create_dir_all(sandbox_root)?;
     let canonical_root = fs::canonicalize(sandbox_root)?;
@@ -135,9 +134,25 @@ pub fn create_cow_sandbox_with_dir_name(
             ),
         ));
     }
-    if sandbox_dir.exists() {
+    let reuse_in_place = preserve_if_same_as
+        .and_then(|seed| fs::canonicalize(seed).ok())
+        .is_some_and(|canon_seed| canon_seed == sandbox_dir && sandbox_dir.exists());
+    if !reuse_in_place && sandbox_dir.exists() {
         fs::remove_dir_all(&sandbox_dir)?;
     }
+
+    Ok((canonical_cwd, cwd_identity, sandbox_dir, reuse_in_place))
+}
+
+/// Creates a CoW sandbox using `dir_name` (e.g. stable `slot_id` for Model B session-resume continuity).
+pub fn create_cow_sandbox_with_dir_name(
+    real_cwd: &Path,
+    sandbox_root: &Path,
+    run_id: &str,
+    dir_name: &str,
+) -> std::io::Result<SandboxHandle> {
+    let (canonical_cwd, cwd_identity, sandbox_dir, _) =
+        prepare_cow_sandbox_target(real_cwd, sandbox_root, dir_name, None)?;
 
     // Clone FIRST, strip lock files, then capture `base_manifest` directly from the isolated `sandbox_dir`
     // so concurrent merges on `real_cwd` never cause a T0->T1 baseline mismatch!
@@ -153,6 +168,73 @@ pub fn create_cow_sandbox_with_dir_name(
         backend,
         base_manifest,
     })
+}
+
+/// Creates a CoW sandbox seeded from a prior failed epoch's preserved sandbox while retaining the original `R0` `base_manifest`
+/// so 3-way merge writes both epoch 1 and epoch 2 deltas back to `real_cwd`.
+pub fn create_cow_sandbox_from_seed(
+    real_cwd: &Path,
+    sandbox_root: &Path,
+    run_id: &str,
+    dir_name: &str,
+    seed_sandbox_dir: &Path,
+    base_manifest: BTreeMap<PathBuf, FileSnapshotMeta>,
+) -> std::io::Result<SandboxHandle> {
+    let (canonical_cwd, cwd_identity, sandbox_dir, reuse_in_place) =
+        prepare_cow_sandbox_target(real_cwd, sandbox_root, dir_name, Some(seed_sandbox_dir))?;
+
+    let backend = if reuse_in_place {
+        #[cfg(target_os = "macos")]
+        {
+            SandboxBackend::ApfsClonefile
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            SandboxBackend::CopyFallback
+        }
+    } else {
+        clone_directory(seed_sandbox_dir, &sandbox_dir)?
+    };
+    strip_lock_artifacts(&sandbox_dir);
+
+    Ok(SandboxHandle {
+        run_id: run_id.to_string(),
+        real_cwd: canonical_cwd,
+        cwd_identity,
+        sandbox_dir,
+        backend,
+        base_manifest,
+    })
+}
+
+/// Computes deterministic sorted relative path deltas (`+`, `~`, `-`) between two manifests.
+pub fn diff_manifest_paths(
+    base: &BTreeMap<PathBuf, FileSnapshotMeta>,
+    current: &BTreeMap<PathBuf, FileSnapshotMeta>,
+    max_entries: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (rel, cur_meta) in current {
+        if out.len() >= max_entries {
+            return out;
+        }
+        match base.get(rel) {
+            None => out.push(format!("+ {}", rel.display())),
+            Some(base_meta) if base_meta.blake3_hex != cur_meta.blake3_hex || base_meta.is_symlink != cur_meta.is_symlink => {
+                out.push(format!("~ {}", rel.display()));
+            }
+            Some(_) => {}
+        }
+    }
+    for rel in base.keys() {
+        if out.len() >= max_entries {
+            return out;
+        }
+        if !current.contains_key(rel) {
+            out.push(format!("- {}", rel.display()));
+        }
+    }
+    out
 }
 
 pub fn cleanup_sandbox(sandbox_dir: &Path) {

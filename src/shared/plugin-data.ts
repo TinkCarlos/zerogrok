@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { normalizeSingleLine } from './conversation-ls.ts';
 import {
   DEFAULT_MAX_CONCURRENT_GLOBAL,
   DEFAULT_MAX_CONCURRENT_PER_BOT,
@@ -123,4 +125,66 @@ export function resolveEffectivePluginSettings(settings: PluginSettings): Resolv
     },
     ...(settings.settingsError ? { settingsError: settings.settingsError } : {}),
   };
+}
+
+export const CONVERSATION_TITLES_CACHE_FILE = 'conversation-titles.json';
+export const CONVERSATION_CANCEL_SIGNAL_PREFIX = 'cancel-signal.';
+
+export function conversationHookStateFileName(conversationId: string): string {
+  return `sha256+${createHash('sha256').update(conversationId, 'utf16le').digest('hex')}.json`;
+}
+
+export function conversationCancelSignalFileName(conversationId: string): string {
+  return `${CONVERSATION_CANCEL_SIGNAL_PREFIX}${createHash('sha256').update(conversationId, 'utf16le').digest('hex')}.json`;
+}
+
+export function readConversationWorkspace(dataDir: string, conversationId: string): string | undefined {
+  const id = conversationId.trim();
+  if (!id) return undefined;
+  try {
+    const raw = readFileSync(path.join(dataDir, '.hook-state', conversationHookStateFileName(id)), 'utf8');
+    const parsed = JSON.parse(raw) as { workspacePath?: unknown };
+    if (typeof parsed?.workspacePath === 'string') {
+      const trimmed = parsed.workspacePath.trim();
+      if (trimmed && path.isAbsolute(trimmed)) return path.resolve(trimmed);
+    }
+  } catch {}
+  return undefined;
+}
+
+export function readConversationTitleIndex(dataDir: string): Record<string, string> {
+  const index: Record<string, string> = Object.create(null) as Record<string, string>;
+  try {
+    const raw = readFileSync(path.join(dataDir, '.hook-state', CONVERSATION_TITLES_CACHE_FILE), 'utf8');
+    const parsed = JSON.parse(raw) as { titles?: unknown };
+    if (parsed?.titles && typeof parsed.titles === 'object' && !Array.isArray(parsed.titles)) {
+      for (const [id, rawTitle] of Object.entries(parsed.titles as Record<string, unknown>)) {
+        if (!id) continue;
+        const title = normalizeSingleLine(rawTitle);
+        if (title) index[id] = title;
+      }
+    }
+  } catch {}
+  return index;
+}
+
+export function readConversationTitle(
+  dataDir: string,
+  conversationId: string,
+  preloadedIndex?: Record<string, string>,
+): string | undefined {
+  const id = conversationId.trim();
+  if (!id) return undefined;
+  const hookStateDir = path.join(dataDir, '.hook-state');
+  try {
+    const raw = readFileSync(path.join(hookStateDir, conversationHookStateFileName(id)), 'utf8');
+    const parsed = JSON.parse(raw) as { title?: unknown };
+    const singleTitle = normalizeSingleLine(parsed?.title);
+    if (singleTitle) return singleTitle;
+  } catch {}
+  const index = preloadedIndex ?? readConversationTitleIndex(dataDir);
+  if (Object.prototype.hasOwnProperty.call(index, id)) {
+    return normalizeSingleLine(index[id]);
+  }
+  return undefined;
 }

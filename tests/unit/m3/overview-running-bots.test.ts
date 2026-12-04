@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -14,11 +14,18 @@ import {
 } from '../../../src/overview/conversation-runs.ts';
 import { OverviewCdpBridge } from '../../../src/overview/cdp-bridge.ts';
 import { createBotRuntime } from '../../../src/mcp/runtime.ts';
-import { mountZeroGrokOverview } from '../../../src/overview/overview-widget.ts';
+import {
+  extractSidebarConversationTitles,
+  isMainConversationStopButton,
+  mountZeroGrokOverview,
+} from '../../../src/overview/overview-widget.ts';
+import { CONVERSATION_CANCEL_SIGNAL_PREFIX, CONVERSATION_TITLES_CACHE_FILE, conversationCancelSignalFileName } from '../../../src/shared/plugin-data.ts';
+import type { ProjectRunTree } from '../../../src/shared/run-projects.ts';
 import type { BotConfig, BotRunRecord } from '../../../src/shared/types.ts';
 import { assignAvatarSlots } from '../../../src/ui/avatar.ts';
 
 class FakeText {
+  nodeType = 3;
   textContent: string;
   parentNode: FakeEl | null = null;
   constructor(text: string) {
@@ -41,13 +48,15 @@ type FakeNode = FakeEl | FakeText;
 
 function matchesSelector(el: FakeEl, selector: string): boolean {
   for (const part of selector.split(',').map((s) => s.trim()).filter(Boolean)) {
-    const attrMatch = part.match(/^([a-zA-Z0-9_-]+)?\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/);
+    const attrMatch = part.match(/^([a-zA-Z0-9_-]+)?\[([a-zA-Z0-9_-]+)(?:(\^)?="([^"]*)")?\]$/);
     if (attrMatch) {
       if (attrMatch[1] && el.tagName.toLowerCase() !== attrMatch[1].toLowerCase()) continue;
       const val = el.getAttribute(attrMatch[2]);
-      if (attrMatch[3] === undefined) {
+      if (attrMatch[4] === undefined) {
         if (val !== null) return true;
-      } else if (val === attrMatch[3]) {
+      } else if (attrMatch[3] === '^') {
+        if (val !== null && val.startsWith(attrMatch[4])) return true;
+      } else if (val === attrMatch[4]) {
         return true;
       }
       continue;
@@ -65,6 +74,7 @@ function matchesSelector(el: FakeEl, selector: string): boolean {
 }
 
 class FakeEl {
+  nodeType = 1;
   tagName: string;
   ownerDocument: FakeDoc;
   attrs = new Map<string, string>();
@@ -79,6 +89,18 @@ class FakeEl {
   constructor(tag: string, ownerDocument: FakeDoc) {
     this.tagName = tag.toUpperCase();
     this.ownerDocument = ownerDocument;
+  }
+
+  get childNodes(): FakeNode[] {
+    return this.children;
+  }
+  contains(target: FakeNode | null): boolean {
+    let cur: FakeNode | null = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
 
   get className(): string {
@@ -156,10 +178,14 @@ class FakeEl {
     if (idx >= 0) this.parentNode.children.splice(idx, 1);
     this.parentNode = null;
   }
-  addEventListener(type: string, cb: () => void): void {
+  addEventListener(type: string, cb: (...args: unknown[]) => void): void {
     const arr = this.listeners.get(type) ?? [];
     arr.push(cb);
     this.listeners.set(type, arr);
+  }
+  removeEventListener(type: string, cb: (...args: unknown[]) => void): void {
+    const arr = this.listeners.get(type) ?? [];
+    this.listeners.set(type, arr.filter((fn) => fn !== cb));
   }
   click(): void {
     for (const cb of this.listeners.get('click') ?? []) cb();
@@ -186,17 +212,36 @@ class FakeEl {
 }
 
 class FakeDoc {
+  title = '';
   head: FakeEl;
   body: FakeEl;
+  listeners = new Map<string, Array<(...args: unknown[]) => void>>();
   constructor() {
     this.head = new FakeEl('head', this);
     this.body = new FakeEl('body', this);
+  }
+  addEventListener(type: string, cb: (...args: unknown[]) => void): void {
+    const arr = this.listeners.get(type) ?? [];
+    arr.push(cb);
+    this.listeners.set(type, arr);
+  }
+  removeEventListener(type: string, cb: (...args: unknown[]) => void): void {
+    const arr = this.listeners.get(type) ?? [];
+    this.listeners.set(type, arr.filter((fn) => fn !== cb));
+  }
+  dispatchClick(target: FakeEl): void {
+    for (const cb of this.listeners.get('click') ?? []) {
+      cb({ target });
+    }
   }
   createElement(tag: string): FakeEl {
     return new FakeEl(tag, this);
   }
   createElementNS(_ns: string, tag: string): FakeEl {
     return new FakeEl(tag, this);
+  }
+  createTextNode(text: string): FakeText {
+    return new FakeText(text);
   }
   querySelector(selector: string): FakeEl | null {
     return this.head.querySelector(selector) ?? this.body.querySelector(selector);
@@ -1106,6 +1151,1216 @@ describe('overview-running-bots', () => {
       (activeWs as import('node:stream').Duplex | null)?.destroy();
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('extracts clean sidebar conversation titles, filters noise/placeholders, falls back to doc.title, and debounces DOM sync', async () => {
+    const doc = new FakeDoc();
+    const sidebar = doc.createElement('nav');
+    doc.body.appendChild(sidebar);
+
+    const addLink = (href: string, build: (a: FakeEl) => void) => {
+      const a = doc.createElement('a');
+      a.setAttribute('href', href);
+      build(a);
+      sidebar.appendChild(a);
+      return a;
+    };
+
+    // 1. Standard sidebar item with svg, .agy-* injected tag, aria-hidden dot, unread badge, and relative times (4m / 19m / 3h)
+    addLink('/c/conv-a', (a) => {
+      const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      const svgTitle = doc.createElementNS('http://www.w3.org/2000/svg', 'title');
+      svgTitle.textContent = 'Chat Icon';
+      svg.appendChild(svgTitle);
+      const label = doc.createElement('span');
+      label.textContent = '  修复登录页\n  样式  ';
+      const agyTag = doc.createElement('span');
+      agyTag.className = 'pill agy-status-pill';
+      agyTag.textContent = 'Running';
+      const hidden = doc.createElement('span');
+      hidden.setAttribute('aria-hidden', 'true');
+      hidden.textContent = '•';
+      const unread = doc.createElement('span');
+      unread.textContent = '3';
+      const time = doc.createElement('span');
+      time.textContent = '4m';
+      a.appendChild(svg);
+      a.appendChild(label);
+      a.appendChild(agyTag);
+      a.appendChild(hidden);
+      a.appendChild(unread);
+      a.appendChild(time);
+    });
+
+    // 2. Separate timestamp token "19m" preserves legitimate "3d" inside title
+    addLink('/c/conv-b', (a) => {
+      const label = doc.createElement('span');
+      label.textContent = 'Intro to 3d';
+      const time = doc.createElement('span');
+      time.textContent = '19m';
+      a.appendChild(label);
+      a.appendChild(time);
+    });
+
+    // 3. Single text node with trailing relative time "3h" and Chinese relative time
+    addLink('/c/conv-c', (a) => {
+      a.textContent = '排查并发死锁 3h';
+    });
+    addLink('/c/conv-zh-time', (a) => {
+      const label = doc.createElement('span');
+      label.textContent = '重构数据库索引';
+      const time = doc.createElement('span');
+      time.textContent = '5分钟前';
+      a.appendChild(label);
+      a.appendChild(time);
+    });
+
+    // 4. data-agy-original-title and truncated text + title attribute fallback
+    addLink('/c/conv-orig', (a) => {
+      a.setAttribute('data-agy-original-title', '原始完整标题');
+      a.textContent = '被插件改写 19m';
+    });
+    addLink('/c/conv-trunc', (a) => {
+      a.setAttribute('title', '完整的超长对话标题用于验证属性回退');
+      const label = doc.createElement('span');
+      label.textContent = '完整的超长...';
+      const time = doc.createElement('span');
+      time.textContent = '2h';
+      a.appendChild(label);
+      a.appendChild(time);
+    });
+
+    // 5. Over-200-char title truncated cleanly to <= 200 chars
+    addLink('/c/conv-long', (a) => {
+      a.textContent = `${'A'.repeat(240)} 4m`;
+    });
+
+    // 5b. Native sidebar link with empty textContent and exact aria-label
+    addLink('/c/conv-aria', (a) => {
+      a.setAttribute('aria-label', '左侧卡片自动互换原因咨询');
+    });
+
+    // 5c. Top running card with .pt-run-top + .pt-run-meta (must not leak workspace/steps)
+    addLink('/c/conv-run-card', (a) => {
+      const top = doc.createElement('div');
+      top.className = 'pt-run-top';
+      top.textContent = 'ZeroGrok界面Agent展示逻辑咨询';
+      const meta = doc.createElement('div');
+      meta.className = 'pt-run-meta';
+      meta.textContent = 'CoOrbit401 步';
+      a.appendChild(top);
+      a.appendChild(meta);
+    });
+
+    // 5d. Placeholder aria-label falls through to .pt-run-top, and .pt-run-meta is excluded in fallback walk too
+    addLink('/c/conv-aria-ph', (a) => {
+      a.setAttribute('aria-label', 'New Conversation');
+      const top = doc.createElement('div');
+      top.className = 'pt-run-top';
+      top.textContent = '占位符回退到运行卡片';
+      const meta = doc.createElement('div');
+      meta.className = 'pt-run-meta';
+      meta.textContent = 'CoOrbit401 步';
+      a.appendChild(top);
+      a.appendChild(meta);
+    });
+    addLink('/c/conv-meta-excluded', (a) => {
+      const label = doc.createElement('span');
+      label.textContent = '仅排除元信息卡片';
+      const meta = doc.createElement('div');
+      meta.className = 'pt-run-meta';
+      meta.textContent = 'CoOrbit401 步';
+      a.appendChild(label);
+      a.appendChild(meta);
+    });
+
+    // 5e. Exact title sources (aria-label / data-agy-original-title / .pt-run-top / title) preserve trailing time-like tokens
+    addLink('/c/conv-aria-3d', (a) => {
+      a.setAttribute('aria-label', 'Intro to 3d');
+    });
+    addLink('/c/conv-aria-only-3d', (a) => {
+      a.setAttribute('aria-label', '3D');
+    });
+    addLink('/c/conv-orig-30s', (a) => {
+      a.setAttribute('data-agy-original-title', '导出 2D 图纸 30s');
+      a.textContent = '导出 2D 图纸 30s 4m';
+    });
+    addLink('/c/conv-run-top-7d', (a) => {
+      const top = doc.createElement('div');
+      top.className = 'pt-run-top';
+      top.textContent = '日志保留 7天';
+      const meta = doc.createElement('div');
+      meta.className = 'pt-run-meta';
+      meta.textContent = 'CoOrbit 12 步';
+      a.appendChild(top);
+      a.appendChild(meta);
+    });
+    addLink('/c/conv-title-30s', (a) => {
+      a.setAttribute('title', '轮询间隔调整为 30s');
+      const label = doc.createElement('span');
+      label.textContent = '轮询间隔...';
+      const time = doc.createElement('span');
+      time.textContent = '5m';
+      a.appendChild(label);
+      a.appendChild(time);
+    });
+
+    // 6. Placeholders & invalid IDs are filtered out
+    for (const [id, text] of [
+      ['conv-ph-1', 'New Conversation'],
+      ['conv-ph-2', 'New chat...'],
+      ['conv-ph-3', 'Untitled Conversation'],
+      ['conv-ph-4', 'Loading…'],
+      ['conv-ph-5', 'Thinking...'],
+      ['conv-ph-6', 'Generating'],
+      ['conv-ph-7', '新对话'],
+      ['conv-ph-8', '新建会话…'],
+      ['conv-ph-9', '未命名会话'],
+      ['conv-time-only', '19m'],
+    ]) {
+      addLink(`/c/${id}`, (a) => {
+        a.textContent = text;
+      });
+    }
+    addLink('/c/-invalid-leading-dash', (a) => {
+      a.textContent = 'Should Skip';
+    });
+
+    // 7. doc.title fallback for currentConversationId when absent from sidebar links
+    doc.title = '零凭据标题采集改造 — Antigravity (SSH: prod-box)';
+    const extracted = extractSidebarConversationTitles(doc as unknown as Document, 'conv-current');
+    assert.deepEqual(extracted, {
+      'conv-a': '修复登录页 样式',
+      'conv-b': 'Intro to 3d',
+      'conv-c': '排查并发死锁',
+      'conv-zh-time': '重构数据库索引',
+      'conv-orig': '原始完整标题',
+      'conv-trunc': '完整的超长对话标题用于验证属性回退',
+      'conv-long': 'A'.repeat(200),
+      'conv-aria': '左侧卡片自动互换原因咨询',
+      'conv-run-card': 'ZeroGrok界面Agent展示逻辑咨询',
+      'conv-aria-ph': '占位符回退到运行卡片',
+      'conv-meta-excluded': '仅排除元信息卡片',
+      'conv-aria-3d': 'Intro to 3d',
+      'conv-aria-only-3d': '3D',
+      'conv-orig-30s': '导出 2D 图纸 30s',
+      'conv-run-top-7d': '日志保留 7天',
+      'conv-title-30s': '轮询间隔调整为 30s',
+      'conv-current': '零凭据标题采集改造',
+    });
+
+    // doc.title fallback strips leading unread count "(17) ", WSL/SSH host suffixes, and trailing Antigravity suffix
+    doc.title = '(17) 网站下拉菜单样式修改 - 询盘助手-新版 - Antigravity';
+    assert.equal(
+      extractSidebarConversationTitles(doc as unknown as Document, 'conv-current')['conv-current'],
+      '网站下拉菜单样式修改 - 询盘助手-新版',
+    );
+    doc.title = '(17) 网站下拉菜单样式修改 - Antigravity';
+    assert.equal(
+      extractSidebarConversationTitles(doc as unknown as Document, 'conv-current')['conv-current'],
+      '网站下拉菜单样式修改',
+    );
+    doc.title = '零凭据标题采集改造 — Antigravity (WSL: Ubuntu)';
+    assert.equal(
+      extractSidebarConversationTitles(doc as unknown as Document, 'conv-current')['conv-current'],
+      '零凭据标题采集改造',
+    );
+    doc.title = '(3) Intro to 3d (WSL: Ubuntu) - Antigravity';
+    assert.equal(
+      extractSidebarConversationTitles(doc as unknown as Document, 'conv-current')['conv-current'],
+      'Intro to 3d',
+    );
+    doc.title = '3D - Antigravity';
+    assert.equal(
+      extractSidebarConversationTitles(doc as unknown as Document, 'conv-current')['conv-current'],
+      '3D',
+    );
+
+    // doc.title fallback does NOT overwrite sidebar match and rejects literal "Antigravity" / placeholders (including workspace-suffixed placeholders)
+    const alreadyInSidebar = extractSidebarConversationTitles(doc as unknown as Document, 'conv-a');
+    assert.equal(alreadyInSidebar['conv-a'], '修复登录页 样式');
+
+    for (const ignoredDocTitle of [
+      'Antigravity',
+      '(17) Antigravity',
+      'Antigravity (SSH: dev)',
+      'Antigravity (WSL: Ubuntu)',
+      '(5) Antigravity [WSL: Ubuntu]',
+      'New Conversation - Antigravity',
+      '(17) New Conversation - Antigravity',
+      '(17) New Conversation - 询盘助手-新版 - Antigravity',
+      'New Conversation — 询盘助手-新版 - Antigravity (WSL: Ubuntu)',
+      'New chat... – workspace - Antigravity',
+      '新建对话 - 询盘助手-新版 - Antigravity',
+      '新建对话 | Antigravity [SSH: host]',
+    ]) {
+      doc.title = ignoredDocTitle;
+      const res = extractSidebarConversationTitles(doc as unknown as Document, 'conv-current');
+      assert.equal(res['conv-current'], undefined, `Expected doc.title "${ignoredDocTitle}" to be ignored`);
+    }
+
+    // Sidebar placeholder for currentConversationId blocks doc.title fallback completely (even for workspace-suffixed or stale doc.title)
+    const placeholderDoc = new FakeDoc();
+    const placeholderNav = placeholderDoc.createElement('nav');
+    const placeholderLink = placeholderDoc.createElement('a');
+    placeholderLink.setAttribute('href', '/c/conv-brand-new');
+    placeholderLink.setAttribute('aria-label', 'New Conversation');
+    placeholderNav.appendChild(placeholderLink);
+    placeholderDoc.body.appendChild(placeholderNav);
+
+    placeholderDoc.title = '(17) New Conversation - 询盘助手-新版 - Antigravity';
+    assert.deepEqual(
+      extractSidebarConversationTitles(placeholderDoc as unknown as Document, 'conv-brand-new'),
+      {},
+      'Sidebar placeholder must never fall back to workspace-suffixed doc.title',
+    );
+    placeholderDoc.title = '上一个会话残留标题 - Antigravity';
+    assert.deepEqual(
+      extractSidebarConversationTitles(placeholderDoc as unknown as Document, 'conv-brand-new'),
+      {},
+      'Sidebar placeholder must block fallback even when doc.title still carries a non-placeholder title',
+    );
+
+    // Verify mountZeroGrokOverview initial sync + deduplication + 400ms MutationObserver debounce + dispose cleanup
+    const observers: Array<{ callback: (mutations: Array<{ target: unknown }>) => void }> = [];
+    const prevMutationObserver = globalThis.MutationObserver;
+    class FakeMutationObserver {
+      callback: (mutations: Array<{ target: unknown }>) => void;
+      constructor(cb: (mutations: Array<{ target: unknown }>) => void) {
+        this.callback = cb;
+        observers.push(this);
+      }
+      observe() {}
+      disconnect() {}
+    }
+    globalThis.MutationObserver = FakeMutationObserver as unknown as typeof MutationObserver;
+
+    const hostMessages: Array<Record<string, unknown>> = [];
+    const win = {
+      location: { pathname: '/c/conv-current' },
+      addEventListener() {},
+      removeEventListener() {},
+    } as unknown as Window & typeof globalThis;
+
+    doc.title = '当前会话标题 - Antigravity';
+    const controller = mountZeroGrokOverview({
+      doc: doc as unknown as Document,
+      win,
+      version: 'title-sync-v1',
+      notifyHost: (msg) => hostMessages.push(msg),
+    });
+
+    try {
+      const titleMsgs = () => hostMessages.filter((m) => m.type === 'conversation_titles');
+      assert.equal(titleMsgs().length, 1, 'Initial mount emits conversation_titles once');
+      assert.equal((titleMsgs()[0].titles as Record<string, string>)['conv-current'], '当前会话标题');
+
+      // Mutate sidebar externally -> debounced by 400ms
+      addLink('/c/conv-dynamic', (a) => {
+        a.textContent = '动态新增会话 2m';
+      });
+      assert.equal(observers.length, 1);
+      observers[0].callback([{ target: sidebar }]);
+
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      assert.equal(titleMsgs().length, 1, 'External DOM mutation must debounce for 400ms');
+
+      await new Promise((resolve) => setTimeout(resolve, 360));
+      assert.equal(titleMsgs().length, 2, 'Debounced sync emits updated titles after 400ms');
+      assert.equal((titleMsgs()[1].titles as Record<string, string>)['conv-dynamic'], '动态新增会话');
+
+      // Same DOM again -> deduplicated via lastSentTitlesJson
+      observers[0].callback([{ target: sidebar }]);
+      await new Promise((resolve) => setTimeout(resolve, 460));
+      assert.equal(titleMsgs().length, 2, 'Unchanged titles must not emit duplicate binding calls');
+
+      // Pending debounce timer is cancelled cleanly on dispose
+      addLink('/c/conv-after-dispose', (a) => {
+        a.textContent = '释放后不应发送';
+      });
+      observers[0].callback([{ target: sidebar }]);
+      controller.dispose();
+      await new Promise((resolve) => setTimeout(resolve, 460));
+      assert.equal(titleMsgs().length, 2, 'dispose() must cancel pending debounced title sync');
+    } finally {
+      controller.dispose();
+      globalThis.MutationObserver = prevMutationObserver;
+    }
+  });
+
+  it('caches and persists conversation_titles via OverviewCdpBridge, reloads on restart, and feeds runtime trees without LS env', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'zg-cdp-titles-'));
+    tempDirs.push(tmp);
+    const dataDir = path.join(tmp, 'data');
+    const appDataDir = path.join(tmp, 'app');
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(appDataDir, { recursive: true });
+
+    let activeWs: import('node:stream').Duplex | null = null;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/list') {
+        const addr = server.address() as { port: number };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify([
+            {
+              id: 'hub-titles-1',
+              type: 'page',
+              title: 'Antigravity',
+              url: `http://127.0.0.1:${addr.port}/c/conv-live`,
+              webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/hub-titles-1`,
+            },
+          ]),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on('upgrade', (req, socket) => {
+      const reqKey = req.headers['sec-websocket-key'];
+      const accept = crypto.createHash('sha1').update(`${reqKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      socket.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      activeWs = socket;
+      let buf = Buffer.alloc(0);
+      socket.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          const frame = parseWsClientFrame(buf);
+          if (!frame) break;
+          buf = buf.subarray(frame.bytesConsumed);
+          if (frame.opcode === 8) {
+            socket.end();
+            return;
+          }
+          if (frame.opcode !== 1) continue;
+          const rpc = JSON.parse(frame.text) as { id: number; method: string };
+          const result = rpc.method === 'Runtime.evaluate' ? { result: { value: true } } : {};
+          socket.write(encodeWsTextFrame(JSON.stringify({ id: rpc.id, result })));
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const portFile = path.join(tmp, 'DevToolsActivePort');
+    await writeFile(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+
+    const prevLsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+    const prevLsToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    const prevDisable = process.env.ZEROGROK_DISABLE_CONVERSATION_TITLES;
+    delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    delete process.env.ZEROGROK_DISABLE_CONVERSATION_TITLES;
+
+    const sendBinding = (payload: Record<string, unknown>) => {
+      assert.ok(activeWs);
+      (activeWs as import('node:stream').Duplex).write(
+        encodeWsTextFrame(
+          JSON.stringify({
+            method: 'Runtime.bindingCalled',
+            params: {
+              name: '__zeroGrokOverviewHost',
+              payload: JSON.stringify(payload),
+            },
+          }),
+        ),
+      );
+    };
+
+    const bridge = new OverviewCdpBridge({
+      dataDir,
+      appDataDir,
+      portFile,
+      version: 'bridge-titles-1',
+      widgetSource: 'globalThis.__zeroGrokOverview={update(){},dispose(){}};',
+      allowHttpTargets: true,
+      activeIntervalMs: 120,
+      idleIntervalMs: 120,
+    });
+
+    try {
+      bridge.start();
+      const connectDeadline = Date.now() + 3_000;
+      while (Date.now() < connectDeadline && !activeWs) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.ok(activeWs);
+
+      // Malformed titles payload is ignored safely
+      sendBinding({ type: 'conversation_titles', titles: ['not-an-object'] });
+
+      // Valid + invalid entries: invalid IDs, empty titles, and >200-char titles are dropped
+      sendBinding({
+        type: 'conversation_titles',
+        titles: {
+          'conv-live': '  实时侧边栏\n  标题  ',
+          'conv-persisted': '持久化历史标题',
+          '../escape': 'Drop Bad ID',
+          'conv-too-long': 'X'.repeat(201),
+          'conv-blank': '   \t ',
+          'conv-ph-direct': 'New Conversation',
+          'conv-ph-workspace': 'New Conversation - 询盘助手-新版',
+        },
+      });
+
+      const titleDeadline = Date.now() + 2_000;
+      while (Date.now() < titleDeadline && !bridge.getConversationTitle('conv-live')) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(bridge.getConversationTitle('conv-live'), '实时侧边栏 标题');
+      assert.equal(bridge.getConversationTitle('conv-persisted'), '持久化历史标题');
+      assert.equal(bridge.getConversationTitle('../escape'), undefined);
+      assert.equal(bridge.getConversationTitle('conv-too-long'), undefined);
+      assert.equal(bridge.getConversationTitle('conv-blank'), undefined);
+      assert.equal(bridge.getConversationTitle('conv-ph-direct'), undefined);
+      assert.equal(bridge.getConversationTitle('conv-ph-workspace'), undefined);
+
+      // 500ms debounced flush persists to disk even before dispose()
+      const cachePath = path.join(dataDir, '.hook-state', CONVERSATION_TITLES_CACHE_FILE);
+      const flushDeadline = Date.now() + 2_000;
+      let flushedJson: { updatedAtMs: number; titles: Record<string, string> } | undefined;
+      while (Date.now() < flushDeadline) {
+        try {
+          flushedJson = JSON.parse(await readFile(cachePath, 'utf8')) as {
+            updatedAtMs: number;
+            titles: Record<string, string>;
+          };
+          break;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+      }
+      assert.ok(flushedJson, 'Expected debounced 500ms flush to write conversation-titles.json');
+      assert.equal(flushedJson.titles['conv-live'], '实时侧边栏 标题');
+
+      // Cap at 2000 entries (evicts oldest keys) + dispose() immediately flushes dirty updates
+      const bulkTitles: Record<string, string> = {};
+      for (let i = 0; i < 2_002; i += 1) {
+        bulkTitles[`conv-cap-${i}`] = `Title ${i}`;
+      }
+      sendBinding({ type: 'conversation_titles', titles: bulkTitles });
+      const capDeadline = Date.now() + 2_000;
+      while (Date.now() < capDeadline && !bridge.getConversationTitle('conv-cap-2001')) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(bridge.getConversationTitle('conv-live'), undefined, 'Oldest keys evicted beyond 2000 cap');
+      assert.equal(bridge.getConversationTitle('conv-cap-0'), undefined);
+      assert.equal(bridge.getConversationTitle('conv-cap-1'), undefined);
+      assert.equal(bridge.getConversationTitle('conv-cap-2'), 'Title 2');
+      assert.equal(bridge.getConversationTitle('conv-cap-2001'), 'Title 2001');
+
+      // Re-add core keys so immediate dispose() flush test verifies latest persisted state
+      sendBinding({
+        type: 'conversation_titles',
+        titles: {
+          'conv-live': '实时侧边栏 标题',
+          'conv-persisted': '持久化历史标题',
+        },
+      });
+      const reAddDeadline = Date.now() + 2_000;
+      while (Date.now() < reAddDeadline && !bridge.getConversationTitle('conv-persisted')) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+
+      // Dispose immediately flushes dirty cache atomically with 0o600 permissions
+      await bridge.dispose();
+      const cacheJson = JSON.parse(await readFile(cachePath, 'utf8')) as {
+        updatedAtMs: number;
+        titles: Record<string, string>;
+      };
+      assert.equal(typeof cacheJson.updatedAtMs, 'number');
+      assert.equal(Object.keys(cacheJson.titles).length, 2_000);
+      assert.equal(cacheJson.titles['conv-live'], '实时侧边栏 标题');
+      assert.equal(cacheJson.titles['conv-persisted'], '持久化历史标题');
+      assert.equal((await stat(cachePath)).mode & 0o777, 0o600);
+
+      // New bridge instance loads persisted cache immediately on startup without connecting CDP
+      const reloadedBridge = new OverviewCdpBridge({
+        dataDir,
+        appDataDir,
+        portFile: path.join(tmp, 'nonexistent-port'),
+        version: 'bridge-titles-2',
+        widgetSource: 'globalThis.__zeroGrokOverview={update(){},dispose(){}};',
+      });
+      assert.equal(reloadedBridge.getConversationTitle('conv-live'), '实时侧边栏 标题');
+      assert.equal(reloadedBridge.getConversationTitle('conv-persisted'), '持久化历史标题');
+      await reloadedBridge.dispose();
+
+      // Runtime integration without LS env: populates trees[].conversationTitle from live overviewBridge & .hook-state cache
+      const rtDataDir = path.join(tmp, 'rt-data');
+      await mkdir(path.join(rtDataDir, '.hook-state'), { recursive: true });
+      await writeFile(
+        path.join(rtDataDir, '.hook-state', CONVERSATION_TITLES_CACHE_FILE),
+        JSON.stringify({
+          updatedAtMs: Date.now(),
+          titles: {
+            'conv-live': 'Stale Disk Title',
+            'conv-disk-only': '磁盘缓存标题',
+          },
+        }),
+        'utf8',
+      );
+
+      activeWs = null;
+      const runtime = createBotRuntime({
+        dataDir: rtDataDir,
+        ui: { manager: '<html></html>', inlineCard: '<html></html>' },
+        buildId: 'rt-title-b1',
+        uiBuildId: 'rt-title-u1',
+        loadedAt: new Date().toISOString(),
+        conversationIndex: false,
+        overviewBridge: {
+          portFile,
+          appDataDir,
+          widgetSource: 'globalThis.__zeroGrokOverview={update(){},dispose(){}};',
+          allowHttpTargets: true,
+          activeIntervalMs: 120,
+          idleIntervalMs: 120,
+        },
+      });
+
+      try {
+        await runtime.store.appendRun(makeRun({
+          runId: 'run-live-1',
+          projectId: '/proj/titles',
+          conversationId: 'conv-live',
+          status: 'completed',
+          exitCode: 0,
+        }));
+        await runtime.store.appendRun(makeRun({
+          runId: 'run-disk-1',
+          projectId: '/proj/titles',
+          conversationId: 'conv-disk-only',
+          status: 'completed',
+          exitCode: 0,
+        }));
+
+        const rtConnectDeadline = Date.now() + 3_000;
+        while (Date.now() < rtConnectDeadline && !activeWs) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.ok(activeWs);
+
+        // Push live updated title via CDP binding (overrides stale disk value immediately before 500ms flush)
+        sendBinding({
+          type: 'conversation_titles',
+          titles: { 'conv-live': '实时桥接覆盖标题' },
+        });
+
+        let liveTitle: string | undefined;
+        let diskTitle: string | undefined;
+        const pollDeadline = Date.now() + 2_000;
+        while (Date.now() < pollDeadline) {
+          const histRes = await runtime.callTool(
+            {
+              method: 'tools/call',
+              params: { name: 'bots_run_history', arguments: { projectId: '/proj/titles' } },
+            },
+            { signal: new AbortController().signal } as never,
+          );
+          const trees = (histRes.structuredContent as { trees: ProjectRunTree[] }).trees;
+          liveTitle = trees.find((tr) => tr.conversationId === 'conv-live')?.conversationTitle;
+          diskTitle = trees.find((tr) => tr.conversationId === 'conv-disk-only')?.conversationTitle;
+          if (liveTitle === '实时桥接覆盖标题') break;
+          await new Promise((resolve) => setTimeout(resolve, 30));
+        }
+
+        assert.equal(liveTitle, '实时桥接覆盖标题');
+        assert.equal(diskTitle, '磁盘缓存标题');
+
+        // Also verify get_bot_runs returns the same titles
+        const runsRes = await runtime.callTool(
+          {
+            method: 'tools/call',
+            params: { name: 'get_bot_runs', arguments: { projectId: '/proj/titles' } },
+          },
+          { signal: new AbortController().signal } as never,
+        );
+        const runsTrees = (runsRes.structuredContent as { trees: ProjectRunTree[] }).trees;
+        assert.equal(runsTrees.find((tr) => tr.conversationId === 'conv-live')?.conversationTitle, '实时桥接覆盖标题');
+        assert.equal(runsTrees.find((tr) => tr.conversationId === 'conv-disk-only')?.conversationTitle, '磁盘缓存标题');
+      } finally {
+        await runtime.dispose({ cancelActiveRuns: false });
+      }
+    } finally {
+      await bridge.dispose();
+      if (prevLsAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      else process.env.ANTIGRAVITY_LS_ADDRESS = prevLsAddr;
+      if (prevLsToken === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      else process.env.ANTIGRAVITY_CSRF_TOKEN = prevLsToken;
+      if (prevDisable === undefined) delete process.env.ZEROGROK_DISABLE_CONVERSATION_TITLES;
+      else process.env.ZEROGROK_DISABLE_CONVERSATION_TITLES = prevDisable;
+      (activeWs as import('node:stream').Duplex | null)?.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('flushes in-flight conversation_titles received during dispose() and prunes stale placeholder cache entries', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'zg-cdp-dispose-flush-'));
+    tempDirs.push(tmp);
+    const dataDir = path.join(tmp, 'data');
+    const appDataDir = path.join(tmp, 'app');
+    const stateDir = path.join(dataDir, '.hook-state');
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(appDataDir, { recursive: true });
+
+    // Seed disk cache with one valid entry and one stale placeholder entry from an older version
+    const cachePath = path.join(stateDir, CONVERSATION_TITLES_CACHE_FILE);
+    await writeFile(
+      cachePath,
+      JSON.stringify({
+        updatedAtMs: Date.now() - 10_000,
+        titles: {
+          'conv-seeded-valid': '保留的有效标题',
+          'conv-seeded-ph': 'New Conversation - 询盘助手-新版',
+        },
+      }),
+      'utf8',
+    );
+
+    let activeWs: import('node:stream').Duplex | null = null;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/list') {
+        const addr = server.address() as { port: number };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify([
+            {
+              id: 'hub-dispose-1',
+              type: 'page',
+              title: 'Antigravity',
+              url: `http://127.0.0.1:${addr.port}/c/conv-inflight`,
+              webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/hub-dispose-1`,
+            },
+          ]),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    server.on('upgrade', (req, socket) => {
+      const reqKey = req.headers['sec-websocket-key'];
+      const accept = crypto.createHash('sha1').update(`${reqKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      socket.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      activeWs = socket;
+      let buf = Buffer.alloc(0);
+      socket.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          const frame = parseWsClientFrame(buf);
+          if (!frame) break;
+          buf = buf.subarray(frame.bytesConsumed);
+          if (frame.opcode === 8) {
+            socket.end();
+            return;
+          }
+          if (frame.opcode !== 1) continue;
+          const rpc = JSON.parse(frame.text) as {
+            id: number;
+            method: string;
+            params?: { expression?: string };
+          };
+          if (rpc.method === 'Runtime.evaluate' && rpc.params?.expression?.includes('__zeroGrokOverview?.dispose')) {
+            // Simulate an in-flight conversation_titles binding arriving while dispose() awaits Runtime.evaluate
+            socket.write(
+              encodeWsTextFrame(
+                JSON.stringify({
+                  method: 'Runtime.bindingCalled',
+                  params: {
+                    name: '__zeroGrokOverviewHost',
+                    payload: JSON.stringify({
+                      type: 'conversation_titles',
+                      titles: {
+                        'conv-inflight-dispose': '销毁在途不丢失标题',
+                        'conv-inflight-ph': 'New Conversation - 询盘助手-新版',
+                      },
+                    }),
+                  },
+                }),
+              ),
+            );
+            setTimeout(() => {
+              if (!socket.destroyed) {
+                socket.write(encodeWsTextFrame(JSON.stringify({ id: rpc.id, result: { result: { value: true } } })));
+              }
+            }, 30);
+            continue;
+          }
+          const result = rpc.method === 'Runtime.evaluate' ? { result: { value: true } } : {};
+          socket.write(encodeWsTextFrame(JSON.stringify({ id: rpc.id, result })));
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const portFile = path.join(tmp, 'DevToolsActivePort');
+    await writeFile(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+
+    const bridge = new OverviewCdpBridge({
+      dataDir,
+      appDataDir,
+      portFile,
+      version: 'bridge-dispose-flush-1',
+      widgetSource: 'globalThis.__zeroGrokOverview={update(){},dispose(){}};',
+      allowHttpTargets: true,
+      activeIntervalMs: 120,
+      idleIntervalMs: 120,
+    });
+
+    try {
+      // Stale placeholder entry was dropped immediately on startup load
+      assert.equal(bridge.getConversationTitle('conv-seeded-valid'), '保留的有效标题');
+      assert.equal(bridge.getConversationTitle('conv-seeded-ph'), undefined);
+
+      bridge.start();
+      const connectDeadline = Date.now() + 3_000;
+      while (Date.now() < connectDeadline && !activeWs) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.ok(activeWs);
+      // Wait for initial attach RPCs to settle before calling dispose()
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      await bridge.dispose();
+
+      const persisted = JSON.parse(await readFile(cachePath, 'utf8')) as {
+        updatedAtMs: number;
+        titles: Record<string, string>;
+      };
+      assert.equal(persisted.titles['conv-seeded-valid'], '保留的有效标题');
+      assert.equal(persisted.titles['conv-seeded-ph'], undefined, 'Stale placeholder must be pruned from persisted cache');
+      assert.equal(persisted.titles['conv-inflight-dispose'], '销毁在途不丢失标题', 'In-flight titles arriving during dispose() must be flushed by second flush');
+      assert.equal(persisted.titles['conv-inflight-ph'], undefined, 'Placeholder binding arriving during dispose() must be ignored');
+    } finally {
+      await bridge.dispose();
+      (activeWs as import('node:stream').Duplex | null)?.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('detects main composer Stop button clicks and host Redux RUN_STATE_CANCELLING transitions cleanly', () => {
+    const doc = new FakeDoc();
+    const convView = doc.createElement('div');
+    convView.setAttribute('data-testid', 'conversation-view');
+    const composer = doc.createElement('div');
+    composer.className = 'surface-composer-card';
+    const input = doc.createElement('textarea');
+    input.setAttribute('aria-label', 'Message input');
+    const stopBtn = doc.createElement('button');
+    stopBtn.setAttribute('aria-label', 'Stop generating');
+    const stopBtnIcon = doc.createElement('span');
+    stopBtn.appendChild(stopBtnIcon);
+    const stopZhBtn = doc.createElement('button');
+    stopZhBtn.setAttribute('title', '停止');
+    const voiceStopBtn = doc.createElement('button');
+    voiceStopBtn.setAttribute('aria-label', 'Stop Recording');
+    const editStopBtn = doc.createElement('button');
+    editStopBtn.setAttribute('aria-label', 'Stop Editing');
+
+    composer.appendChild(input);
+    composer.appendChild(stopBtn);
+    composer.appendChild(stopZhBtn);
+    composer.appendChild(voiceStopBtn);
+    composer.appendChild(editStopBtn);
+    convView.appendChild(composer);
+    doc.body.appendChild(convView);
+
+    const subagentTab = doc.createElement('div');
+    subagentTab.setAttribute('data-testid', 'subagent-tab-conversation');
+    const subagentStopBtn = doc.createElement('button');
+    subagentStopBtn.setAttribute('aria-label', 'Stop');
+    subagentTab.appendChild(subagentStopBtn);
+    doc.body.appendChild(subagentTab);
+
+    const dialog = doc.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    const dialogStopBtn = doc.createElement('button');
+    dialogStopBtn.setAttribute('aria-label', 'Stop');
+    dialog.appendChild(dialogStopBtn);
+    doc.body.appendChild(dialog);
+
+    assert.equal(isMainConversationStopButton(stopBtnIcon as unknown as Element, doc as unknown as Document), true);
+    assert.equal(isMainConversationStopButton(stopZhBtn as unknown as Element, doc as unknown as Document), true);
+    assert.equal(isMainConversationStopButton(voiceStopBtn as unknown as Element, doc as unknown as Document), false);
+    assert.equal(isMainConversationStopButton(editStopBtn as unknown as Element, doc as unknown as Document), false);
+    assert.equal(isMainConversationStopButton(subagentStopBtn as unknown as Element, doc as unknown as Document), false);
+    assert.equal(isMainConversationStopButton(dialogStopBtn as unknown as Element, doc as unknown as Document), false);
+
+    // Attach mock Redux store provider on React Fiber chain of input
+    let currentState = {
+      trajectorySummaries: {
+        summaries: {
+          'conv-live-a': { status: 2 },
+          'conv-history-3': { status: 3 },
+        } as Record<string, { status: number; terminationReason?: string }>,
+      },
+    };
+    const storeSubscribers = new Set<() => void>();
+    const fakeStore = {
+      getState: () => currentState,
+      subscribe: (cb: () => void) => {
+        storeSubscribers.add(cb);
+        return () => storeSubscribers.delete(cb);
+      },
+    };
+    (input as unknown as Record<string, unknown>).__reactFiber$test = {
+      tag: 10,
+      memoizedProps: { value: { store: fakeStore } },
+      return: null,
+    };
+
+    const messages: Array<Record<string, unknown>> = [];
+    let nowMs = 1_000;
+    const controller = mountZeroGrokOverview({
+      doc: doc as unknown as Document,
+      win: {
+        location: { pathname: '/c/conv-live-a' },
+        addEventListener() {},
+        removeEventListener() {},
+      } as unknown as Window & typeof globalThis,
+      now: () => nowMs,
+      notifyHost: (msg) => messages.push(msg),
+    });
+
+    try {
+      // Initial seeded status=3 must NOT trigger a stop event.
+      assert.equal(messages.some((m) => m.type === 'conversation_stop'), false);
+
+      // Click stop button -> emits once and deduplicates within 500ms.
+      doc.dispatchClick(stopBtnIcon);
+      nowMs += 150;
+      doc.dispatchClick(stopBtnIcon);
+      assert.deepEqual(
+        messages.filter((m) => m.type === 'conversation_stop'),
+        [{ type: 'conversation_stop', conversationId: 'conv-live-a', source: 'stop_button' }],
+      );
+
+      // Normal 2 -> 1 completion must NOT emit stop.
+      currentState = {
+        trajectorySummaries: {
+          summaries: {
+            'conv-live-a': { status: 1, terminationReason: 'NO_TOOL_CALL' },
+            'conv-live-b': { status: 2 },
+            'conv-history-3': { status: 3 },
+          },
+        },
+      };
+      for (const cb of storeSubscribers) cb();
+      assert.equal(messages.filter((m) => m.type === 'conversation_stop').length, 1);
+
+      // 2 -> 3 transition for conv-live-b emits host_cancelling for conv-live-b only,
+      // while newly appearing status=3 historical entry does NOT false-trigger.
+      nowMs += 600;
+      currentState = {
+        trajectorySummaries: {
+          summaries: {
+            'conv-live-a': { status: 1, terminationReason: 'NO_TOOL_CALL' },
+            'conv-live-b': { status: 3 },
+            'conv-history-3': { status: 3 },
+            'conv-new-hist-3': { status: 3 },
+          },
+        },
+      };
+      for (const cb of storeSubscribers) cb();
+      assert.deepEqual(
+        messages.filter((m) => m.type === 'conversation_stop'),
+        [
+          { type: 'conversation_stop', conversationId: 'conv-live-a', source: 'stop_button' },
+          { type: 'conversation_stop', conversationId: 'conv-live-b', source: 'host_cancelling' },
+        ],
+      );
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('routes CDP conversation_stop bindings to onConversationStop and triggers runtime cancel-signal watcher', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'agb-stop-bridge-'));
+    const dataDir = path.join(tmp, 'data');
+    const appDataDir = path.join(tmp, 'app');
+    await mkdir(path.join(dataDir, '.hook-state'), { recursive: true });
+    await mkdir(path.join(appDataDir, 'brain'), { recursive: true });
+
+    let activeWs: import('node:stream').Duplex | null = null;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/list') {
+        const port = (server.address() as { port: number }).port;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify([
+            {
+              id: 'target-stop',
+              type: 'page',
+              url: `http://127.0.0.1:${port}/c/conv-bridge-stop`,
+              title: 'Antigravity',
+              webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/target-stop`,
+            },
+          ]),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    server.on('upgrade', (req, socket) => {
+      const key = req.headers['sec-websocket-key'];
+      const accept = crypto
+        .createHash('sha1')
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      activeWs = socket;
+      let recv = Buffer.alloc(0);
+      socket.on('data', (chunk: Buffer) => {
+        recv = Buffer.concat([recv, chunk]);
+        while (true) {
+          const frame = parseWsClientFrame(recv);
+          if (!frame) break;
+          recv = recv.subarray(frame.bytesConsumed);
+          if (frame.opcode !== 1) continue;
+          const rpc = JSON.parse(frame.text) as { id: number; method: string };
+          const result = rpc.method === 'Runtime.evaluate' ? { result: { value: true } } : {};
+          socket.write(encodeWsTextFrame(JSON.stringify({ id: rpc.id, result })));
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const portFile = path.join(tmp, 'DevToolsActivePort');
+    await writeFile(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+
+    const stoppedCalls: Array<{ conversationId: string; source?: string }> = [];
+    const bridge = new OverviewCdpBridge({
+      dataDir,
+      appDataDir,
+      portFile,
+      version: 'bridge-stop-1',
+      widgetSource: 'globalThis.__zeroGrokOverview={update(){},dispose(){}};',
+      allowHttpTargets: true,
+      activeIntervalMs: 120,
+      idleIntervalMs: 120,
+      onConversationStop: (conversationId, source) => {
+        stoppedCalls.push({ conversationId, source });
+      },
+    });
+
+    // Also test runtime cancel-signal watcher cancels matching conversation via BotRouter
+    const runtime = createBotRuntime({
+      dataDir,
+      antigravityAppDataDir: appDataDir,
+      overviewBridge: false,
+      conversationTitleResolver: false,
+      enableAutoUpdateScheduler: false,
+      ui: {
+        manager: '<!doctype html><html><body>M</body></html>',
+        inlineCard: '<!doctype html><html><body>C</body></html>',
+      },
+      buildId: 'test-build',
+      uiBuildId: 'test-ui',
+      loadedAt: new Date().toISOString(),
+    });
+
+    try {
+      bridge.start();
+      const wsDeadline = Date.now() + 3_000;
+      while (Date.now() < wsDeadline && !activeWs) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(activeWs);
+      await new Promise((r) => setTimeout(r, 60));
+
+      (activeWs as import('node:stream').Duplex).write(
+        encodeWsTextFrame(
+          JSON.stringify({
+            method: 'Runtime.bindingCalled',
+            params: {
+              name: '__zeroGrokOverviewHost',
+              payload: JSON.stringify({
+                type: 'conversation_stop',
+                conversationId: 'conv-bridge-stop',
+                source: 'stop_button',
+              }),
+            },
+          }),
+        ),
+      );
+      const stopDeadline = Date.now() + 2_000;
+      while (Date.now() < stopDeadline && stoppedCalls.length === 0) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.deepEqual(stoppedCalls, [{ conversationId: 'conv-bridge-stop', source: 'stop_button' }]);
+
+      // Exercise runtime.ts cancel-signal watcher path
+      const convSig = 'conv-signal-watch';
+      const bot = await runtime.store.createBot({
+        id: 'watch-bot',
+        name: 'Watch Bot',
+        agent: 'pi',
+        permissionMode: 'full',
+        routingPrompt: 'Watch',
+      });
+      await runtime.store.appendRun({
+        runId: '33333333-3333-4333-8333-333333333333',
+        conversationId: convSig,
+        botId: bot.id,
+        botName: bot.name,
+        agent: 'pi',
+        permissionMode: 'full',
+        cwd: tmp,
+        task: 'stale-owner task',
+        status: 'running',
+        ownerPid: 999_999_999,
+        exitCode: null,
+        output: '',
+        commandPreview: 'pi',
+        startedAt: new Date().toISOString(),
+      });
+      const sigName = conversationCancelSignalFileName(convSig);
+      assert.ok(sigName.startsWith(CONVERSATION_CANCEL_SIGNAL_PREFIX));
+      await writeFile(
+        path.join(dataDir, '.hook-state', sigName),
+        JSON.stringify({ conversationId: convSig, requestedAtMs: Date.now(), reason: 'user_canceled' }),
+        'utf8',
+      );
+      const watchDeadline = Date.now() + 3_000;
+      let runAfter = await runtime.store.getRun('33333333-3333-4333-8333-333333333333');
+      while (Date.now() < watchDeadline && runAfter?.status === 'running') {
+        await new Promise((r) => setTimeout(r, 30));
+        runAfter = await runtime.store.getRun('33333333-3333-4333-8333-333333333333');
+      }
+      assert.equal(runAfter?.status, 'cancelled');
+
+      // Rapid sequential cancel signal for another run in convSig should NOT be dropped by watcher lock.
+      await runtime.store.appendRun({
+        runId: '44444444-4444-4444-8444-444444444444',
+        conversationId: convSig,
+        botId: bot.id,
+        botName: bot.name,
+        agent: 'pi',
+        permissionMode: 'full',
+        cwd: path.join(tmp, 'cwd-sig-2'),
+        task: 'stale-owner task 2',
+        status: 'running',
+        ownerPid: 999_999_999,
+        exitCode: null,
+        output: '',
+        commandPreview: 'pi',
+        startedAt: new Date().toISOString(),
+      });
+      await writeFile(
+        path.join(dataDir, '.hook-state', sigName),
+        JSON.stringify({ conversationId: convSig, requestedAtMs: Date.now(), reason: 'user_canceled' }),
+        'utf8',
+      );
+      const watchDeadline2 = Date.now() + 3_000;
+      let runAfter2 = await runtime.store.getRun('44444444-4444-4444-8444-444444444444');
+      while (Date.now() < watchDeadline2 && runAfter2?.status === 'running') {
+        await new Promise((r) => setTimeout(r, 30));
+        runAfter2 = await runtime.store.getRun('44444444-4444-4444-8444-444444444444');
+      }
+      assert.equal(runAfter2?.status, 'cancelled');
+    } finally {
+      await runtime.dispose({ cancelActiveRuns: false });
+      await bridge.dispose();
+      (activeWs as import('node:stream').Duplex | null)?.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('lazily attaches runtime cancel-signal watcher when dataDir did not exist at startup', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'agb-lazy-watch-'));
+    const missingDataDir = path.join(tmp, 'fresh-plugin-data');
+    const appDataDir = path.join(tmp, 'app');
+    const workspaceDir = path.join(tmp, 'ws');
+    await Promise.all([mkdir(appDataDir, { recursive: true }), mkdir(workspaceDir, { recursive: true })]);
+
+    const runtime = createBotRuntime({
+      dataDir: missingDataDir,
+      antigravityAppDataDir: appDataDir,
+      overviewBridge: false,
+      conversationTitleResolver: false,
+      enableAutoUpdateScheduler: false,
+      runner: async (spec) =>
+        new Promise((resolve) => {
+          const finish = (exitCode: number | null) =>
+            resolve({ exitCode, stdout: '', stderr: '' });
+          if (spec.signal?.aborted) {
+            finish(null);
+            return;
+          }
+          spec.signal?.addEventListener('abort', () => finish(null), { once: true });
+        }),
+      ui: {
+        manager: '<!doctype html><html><body>M</body></html>',
+        inlineCard: '<!doctype html><html><body>C</body></html>',
+      },
+      buildId: 'test-build',
+      uiBuildId: 'test-ui',
+      loadedAt: new Date().toISOString(),
+    });
+
+    try {
+      const bot = await runtime.store.createBot({
+        id: 'lazy-bot',
+        name: 'Lazy Bot',
+        agent: 'pi',
+        permissionMode: 'plan',
+        routingPrompt: 'Lazy',
+      });
+      const convLazy = 'conv-lazy-watch';
+      // Trigger dispatch_bot via MCP callTool so ensureCancelSignalWatcher() runs now that dataDir exists.
+      const res = await runtime.callTool(
+        {
+          method: 'tools/call',
+          params: {
+            name: 'dispatch_bot',
+            arguments: {
+              botId: bot.id,
+              task: 'sleep',
+              cwd: workspaceDir,
+              conversationId: convLazy,
+              waitMs: 0,
+            },
+          },
+        },
+        { signal: new AbortController().signal } as never,
+      );
+      const runId = (res.structuredContent as { runId?: string } | undefined)?.runId;
+      assert.ok(runId);
+
+      await writeFile(
+        path.join(missingDataDir, '.hook-state', conversationCancelSignalFileName(convLazy)),
+        JSON.stringify({ conversationId: convLazy, requestedAtMs: Date.now(), reason: 'user_canceled' }),
+        'utf8',
+      );
+      const deadline = Date.now() + 3_000;
+      let runRec = await runtime.store.getRun(runId);
+      while (Date.now() < deadline && runRec?.status === 'running') {
+        await new Promise((r) => setTimeout(r, 30));
+        runRec = await runtime.store.getRun(runId);
+      }
+      assert.equal(runRec?.status, 'cancelled');
+    } finally {
+      await runtime.dispose({ cancelActiveRuns: false });
+      await rm(tmp, { recursive: true, force: true });
     }
   });
 });

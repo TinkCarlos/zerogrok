@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import {
   accessSync,
@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import type {
   AgentType,
   HandoffEnvelope,
@@ -122,6 +123,7 @@ export interface ZerogrokdCreateSlotRequest {
   maxEpochs?: number;
   transportTimeoutMs?: number;
   semanticTimeoutMs?: number;
+  skipMerge?: boolean;
   worker: ZerogrokdWorkerExecSpec;
 }
 
@@ -130,6 +132,7 @@ export interface ZerogrokdHotSwapRequest {
   newBotId?: string;
   newBotName?: string;
   revisedTask?: string;
+  inheritPriorSandbox?: boolean;
   worker: ZerogrokdWorkerExecSpec;
   reason?: string;
 }
@@ -148,6 +151,11 @@ export interface ZerogrokdSlotResolution {
   handoff?: ZerogrokdHandoffEnvelope;
   mergeOutcome?: {
     status: MergeStatus;
+    writeSet?: {
+      added: string[];
+      modified: string[];
+      deleted: string[];
+    };
     conflictFiles?: string[];
     conflictPatchPath?: string;
     detail?: string;
@@ -173,6 +181,8 @@ export interface ZerogrokdRunRow {
   startedAtMs: number;
   finishedAtMs?: number;
   durationMs?: number;
+  lastActivityAtMs?: number;
+  lastProgress?: string;
   pid?: number;
   parentRunId?: string;
   rootRunId: string;
@@ -226,9 +236,13 @@ export interface ZerogrokdCoordinatorEvent {
 export interface ZerogrokdPingResult {
   pid: number;
   version: string;
+  buildId?: string;
+  activeRuns?: number;
   dbPath: string;
   sandboxRoot: string;
 }
+
+const execFileAsync = promisify(execFile);
 
 export interface ZerogrokdResolveCodexResult {
   requestedCmd: string;
@@ -554,6 +568,7 @@ export class ZerogrokdClient {
   readonly sandboxRoot: string;
 
   private proc: ChildProcess | null = null;
+  private ready = false;
   private actualSocketPath?: string;
   private externalDaemon = false;
   private externalPid?: number;
@@ -561,6 +576,22 @@ export class ZerogrokdClient {
   private shutdownPromise: Promise<void> | null = null;
   private lastError?: string;
   private closed = false;
+  private expectedBuildIdPromise?: Promise<string | undefined>;
+
+  private getExpectedBuildId(): Promise<string | undefined> {
+    if (!this.expectedBuildIdPromise) {
+      this.expectedBuildIdPromise = execFileAsync(this.binaryPath, ['--build-id'], {
+        timeout: 2_000,
+        windowsHide: true,
+      })
+        .then(({ stdout }) => {
+          const id = stdout.trim();
+          return /^[0-9a-f]{64}$/i.test(id) ? id.toLowerCase() : undefined;
+        })
+        .catch(() => undefined);
+    }
+    return this.expectedBuildIdPromise;
+  }
 
   constructor(options: ZerogrokdClientOptions) {
     this.binaryPath = options.binaryPath;
@@ -576,7 +607,7 @@ export class ZerogrokdClient {
   }
 
   get isRunning(): boolean {
-    return this.externalDaemon || Boolean(this.proc && this.proc.exitCode === null && !this.proc.killed);
+    return this.externalDaemon || (this.ready && Boolean(this.proc && this.proc.exitCode === null && !this.proc.killed));
   }
 
   getDiagnosticsSnapshot(): {
@@ -617,6 +648,18 @@ export class ZerogrokdClient {
     try {
       const res = await this.sendRpcRaw<ZerogrokdPingResult>('daemon.ping', {}, { timeoutMs: 300 });
       if (typeof res?.pid !== 'number') return false;
+      const expectedBuildId = await this.getExpectedBuildId();
+      const remoteBuildId = typeof res.buildId === 'string' ? res.buildId.trim().toLowerCase() : undefined;
+      if (expectedBuildId && remoteBuildId !== expectedBuildId && (res.activeRuns ?? 0) === 0) {
+        await this.sendRpcRaw('daemon.shutdown', {}, { timeoutMs: 1_000 }).catch(() => {});
+        const deadline = Date.now() + 800;
+        while (Date.now() < deadline) {
+          const stillUp = await this.sendRpcRaw<ZerogrokdPingResult>('daemon.ping', {}, { timeoutMs: 150 }).catch(() => null);
+          if (!stillUp) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return false;
+      }
       this.externalDaemon = true;
       this.actualSocketPath = this.resolveConnectPath();
       this.externalPid = res.pid;
@@ -668,6 +711,7 @@ export class ZerogrokdClient {
       },
     );
     this.proc = child;
+    this.ready = false;
     this.externalDaemon = false;
     this.externalPid = undefined;
     this.lastError = undefined;
@@ -705,6 +749,7 @@ export class ZerogrokdClient {
           const parsed = JSON.parse(line) as { ready?: boolean; socket?: string };
           if (parsed.ready) {
             settled = true;
+            this.ready = true;
             clearTimeout(timer);
             cleanupListeners();
             if (typeof parsed.socket === 'string' && parsed.socket) {
@@ -765,6 +810,7 @@ export class ZerogrokdClient {
     child.once('exit', () => {
       if (this.proc === child) {
         this.proc = null;
+        this.ready = false;
         this.actualSocketPath = undefined;
       }
     });
@@ -917,7 +963,14 @@ export class ZerogrokdClient {
 
   hotSwapSlot(
     req: ZerogrokdHotSwapRequest,
-  ): Promise<{ newRunId: string; fencing: ZerogrokdFencingToken; oldRunId?: string }> {
+  ): Promise<{
+    newRunId: string;
+    fencing: ZerogrokdFencingToken;
+    oldRunId?: string;
+    inheritedPriorSandbox?: boolean;
+    inheritedChangedFiles?: string[];
+    relinkedChildRunIds?: string[];
+  }> {
     return this.call('slot.hot_swap', req as unknown as Record<string, unknown>, { timeoutMs: 15_000 });
   }
 
@@ -1000,6 +1053,7 @@ export class ZerogrokdClient {
         child.once('exit', onExit);
       });
       this.proc = null;
+      this.ready = false;
       this.actualSocketPath = undefined;
     })();
     return this.shutdownPromise;

@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { LocalPeerMcpBridge } from '../../../src/mcp/peer-bridge.ts';
 import { BotStore } from '../../../src/store/bot-store.ts';
+
+const execFileAsync = promisify(execFile);
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const PEER_CLI = path.join(REPO_ROOT, 'dist/cli/peer.mjs');
@@ -373,5 +377,316 @@ describe('ZeroGrok Peer CLI (dist/cli/peer.mjs)', () => {
     };
     assert.equal(slowBatchJson.summary.completed, 1);
     assert.equal(slowBatchJson.results[0]?.status, 'completed');
+
+    // 8. Failing peer call returns structured failureReport in JSON output
+    const scenarioPath = path.join(tmpDir, 'quota-fail-scenario.json');
+    await writeFile(
+      scenarioPath,
+      JSON.stringify({ exitCode: 1, stderr: "You've hit your usage limit" }),
+      'utf8',
+    );
+    const failedCallRes = spawnSync(
+      process.execPath,
+      [PEER_CLI, 'call', '--bot', 'qa-bot', '--task', 'Trigger CLI fail', '--cwd', tmpDir, '--json'],
+      {
+        cwd: tmpDir,
+        env: {
+          ...baseEnv,
+          MOCK_CLI_SCENARIO_FILE: scenarioPath,
+        },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(failedCallRes.status, 1);
+    const failedJson = JSON.parse(failedCallRes.stdout) as {
+      run: { status: string; failureReport?: { category: string; recommendedAction: string } };
+      failureReport?: { category: string; recommendedAction: string };
+    };
+    assert.equal(failedJson.run.status, 'failed');
+    assert.equal(failedJson.failureReport?.category, 'quota_or_rate_limit');
+    assert.equal(failedJson.failureReport?.recommendedAction, 'hot_swap_fallback_bot');
+  });
+
+  it('supports dispatch, wait, and hot-swap subcommands via ZEROGROK_BRIDGE_URL /cli-tool', async (t) => {
+    const { LocalPeerMcpBridge } = await import('../../../src/mcp/peer-bridge.ts');
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-peer-cli-bridge-'));
+    t.after(async () => {
+      await rm(tmpDir, { recursive: true, force: true });
+    });
+
+    const received: Array<{ tool: string; req: unknown }> = [];
+    const bridge = new LocalPeerMcpBridge({
+      listPeers: async () => [
+        {
+          id: 'bot-qa',
+          name: 'QA Bot',
+          agent: 'pi',
+          permissionMode: 'plan',
+          whenToUse: 'QA',
+          inCallChain: false,
+        },
+      ],
+      callPeer: async (_b, req) => ({ runId: 'r-sync', botId: req.botId, status: 'completed', durationMs: 5 }),
+      dispatchPeer: async (_b, req) => {
+        received.push({ tool: 'peer_dispatch', req });
+        return {
+          runId: 'r-async-1',
+          botId: req.botId,
+          agent: 'pi',
+          permissionMode: 'plan',
+          status: 'running',
+          startedAt: '2026-12-03T10:00:00.000Z',
+        };
+      },
+      waitPeers: async (_b, req) => {
+        received.push({ tool: 'peer_wait', req });
+        return {
+          settled: true,
+          summary: { total: 1, running: 0, completed: 1, failed: 0, blocked: 0 },
+          results: [{ runId: 'r-async-1', botId: 'bot-qa', status: 'completed', durationMs: 12 }],
+        };
+      },
+      readOutput: async (_b, req) => ({
+        runId: req.runId,
+        offset: 0,
+        nextOffset: null,
+        totalChars: 0,
+        totalBytes: 0,
+        text: '',
+      }),
+      hotSwapPeer: async (_b, req) => {
+        received.push({ tool: 'peer_hot_swap', req });
+        return {
+          slotId: 'slot-qa',
+          epoch: 2,
+          oldRunId: req.runId ?? 'r-async-1',
+          newRunId: 'r-async-2',
+          botId: req.newBotId ?? 'bot-qa',
+          botName: 'QA Bot',
+          status: 'completed',
+          inheritedPriorSandbox: true,
+          relinkedChildRunIds: ['child-test-1'],
+        };
+      },
+    });
+
+    const spec = await bridge.registerRun(
+      {
+        runId: 'parent-cli-run',
+        botId: 'bot-dev',
+        rootRunId: 'parent-cli-run',
+        callDepth: 0,
+        callChain: ['bot-dev'],
+        cwd: tmpDir,
+        canCallPeers: true,
+        onSubmitHandoff: async () => {},
+      },
+      3600,
+    );
+    const bridgeEnv = {
+      ...process.env,
+      AGENT_BOTS_DATA_DIR: tmpDir,
+      ZEROGROK_BRIDGE_URL: spec.url.replace(/\/mcp$/, '/cli-tool'),
+      ZEROGROK_BRIDGE_TOKEN: spec.token,
+    };
+
+    try {
+      const disp = await execFileAsync(
+        process.execPath,
+        [PEER_CLI, 'dispatch', '--bot', 'bot-qa', '--task', 'Async QA', '--json'],
+        { cwd: tmpDir, env: bridgeEnv, encoding: 'utf8' },
+      );
+      assert.equal(JSON.parse(disp.stdout).runId, 'r-async-1');
+
+      const waitRes = await execFileAsync(
+        process.execPath,
+        [PEER_CLI, 'wait', '--run-id', 'r-async-1', '--mode', 'all', '--wait-ms', '5000', '--json'],
+        { cwd: tmpDir, env: bridgeEnv, encoding: 'utf8' },
+      );
+      assert.equal(JSON.parse(waitRes.stdout).settled, true);
+
+      const swapRes = await execFileAsync(
+        process.execPath,
+        [
+          PEER_CLI,
+          'hot-swap',
+          '--run-id',
+          'r-async-1',
+          '--progress-summary',
+          'Keep half-written tests',
+          '--inherit-sandbox',
+          'true',
+          '--json',
+        ],
+        { cwd: tmpDir, env: bridgeEnv, encoding: 'utf8' },
+      );
+      const swapJson = JSON.parse(swapRes.stdout) as { newRunId: string; inheritedPriorSandbox: boolean };
+      assert.equal(swapJson.newRunId, 'r-async-2');
+      assert.equal(swapJson.inheritedPriorSandbox, true);
+      assert.equal((received[2]?.req as { progressSummary?: string })?.progressSummary, 'Keep half-written tests');
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('forwards --multi-model and --model flags via peer call and lists extraModels in peer list', async () => {
+    const received: Array<{ tool: string; req: Record<string, unknown> }> = [];
+    const bridge = new LocalPeerMcpBridge({
+      listPeers: async () => [
+        {
+          id: 'reviewer',
+          name: 'Reviewer',
+          agent: 'pi',
+          model: 'm1',
+          extraModels: ['codex/m2'],
+          permissionMode: 'plan',
+          whenToUse: 'Review',
+          inCallChain: false,
+        },
+      ],
+      callPeer: async (_binding, req) => {
+        received.push({ tool: 'peer_call', req: req as unknown as Record<string, unknown> });
+        return {
+          runId: 'cli-mm-1',
+          botId: req.botId,
+          status: 'completed',
+          durationMs: 25,
+          multiModel: true,
+          multiModelGroupId: 'grp-cli-1',
+          runIds: ['cli-mm-1', 'cli-mm-2'],
+          runs: [
+            { runId: 'cli-mm-1', agent: 'pi', modelProfileKey: 'pi:m1', status: 'completed', durationMs: 12 },
+            { runId: 'cli-mm-2', agent: 'codex', modelProfileKey: 'codex:m2', status: 'completed', durationMs: 25 },
+          ],
+        };
+      },
+      readOutput: async () => assert.fail('No read expected'),
+    });
+    const spec = await bridge.registerRun({
+      runId: 'cli-caller-mm',
+      rootRunId: 'cli-caller-mm',
+      botId: 'web',
+      callDepth: 0,
+      callChain: ['web'],
+      cwd: tmpDir,
+      canCallPeers: true,
+      onSubmitHandoff: async () => {},
+    });
+    const bridgeEnv = {
+      ...process.env,
+      AGENT_BOTS_DATA_DIR: tmpDir,
+      ZEROGROK_BRIDGE_URL: spec.url.replace(/\/mcp$/, '/cli-tool'),
+      ZEROGROK_BRIDGE_TOKEN: spec.token,
+    };
+
+    try {
+      const listRes = await execFileAsync(process.execPath, [PEER_CLI, 'list'], {
+        cwd: tmpDir,
+        env: bridgeEnv,
+        encoding: 'utf8',
+      });
+      assert.match(listRes.stdout, /extra_models=codex\/m2/);
+
+      const callRes = await execFileAsync(
+        process.execPath,
+        [
+          PEER_CLI,
+          'call',
+          '--bot',
+          'reviewer',
+          '--task',
+          'Audit critical PR',
+          '--multi-model',
+          '--model',
+          'pi:m1[ctx=200k,effort=high]',
+          '--model',
+          'codex:m2',
+          '--json',
+        ],
+        { cwd: tmpDir, env: bridgeEnv, encoding: 'utf8' },
+      );
+      const parsed = JSON.parse(callRes.stdout) as { multiModel?: boolean; runIds?: string[] };
+      assert.equal(parsed.multiModel, true);
+      assert.deepEqual(parsed.runIds, ['cli-mm-1', 'cli-mm-2']);
+      assert.equal(received[0]?.req.multiModel, true);
+      assert.deepEqual(received[0]?.req.models, ['pi:m1[ctx=200k,effort=high]', 'codex:m2']);
+
+      const batchRes = await execFileAsync(
+        process.execPath,
+        [
+          PEER_CLI,
+          'batch',
+          '--spec-json',
+          JSON.stringify({
+            calls: [{ bot: 'reviewer', task: 'Audit batch PR', multiModel: true }],
+          }),
+        ],
+        { cwd: tmpDir, env: bridgeEnv, encoding: 'utf8' },
+      );
+      assert.match(batchRes.stdout, /ZeroGrok Peer Multi-Model Batch Item/);
+      assert.match(batchRes.stdout, /pi:m1/);
+      assert.match(batchRes.stdout, /codex:m2/);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('rejects empty models:[] in non-bridge peer batch and outputs runId/runIds/status in non-bridge peer call --multi-model --json', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    await store.createBot({
+      id: 'reviewer',
+      name: 'Reviewer',
+      agent: 'pi',
+      model: 'm1',
+      extraModels: [{ agent: 'codex', model: 'm2' }],
+      permissionMode: 'plan',
+      routingPrompt: 'Review',
+    });
+
+    const batchRes = await execFileAsync(
+      process.execPath,
+      [
+        PEER_CLI,
+        'batch',
+        '--spec-json',
+        JSON.stringify({ calls: [{ bot: 'reviewer', task: 'Empty models', models: [] }] }),
+        '--json',
+      ],
+      { cwd: tmpDir, env: { ...process.env, AGENT_BOTS_DATA_DIR: tmpDir }, encoding: 'utf8' },
+    ).then(
+      (ok) => ({ stdout: ok.stdout, code: 0 }),
+      (err: { stdout?: string; code?: number }) => ({ stdout: err.stdout ?? '', code: err.code ?? 1 }),
+    );
+    assert.notEqual(batchRes.code, 0);
+    const batchOut = JSON.parse(batchRes.stdout) as { results: Array<{ status: string; code?: string; multiModel?: boolean }> };
+    assert.equal(batchOut.results[0]?.status, 'failed');
+    assert.equal(batchOut.results[0]?.code, 'invalid_request');
+    assert.equal(batchOut.results[0]?.multiModel, undefined);
+
+    // Non-bridge peer call --multi-model --json includes runId, runIds, and status
+    const callOut = await execFileAsync(
+      process.execPath,
+      [
+        PEER_CLI,
+        'call',
+        '--bot',
+        'reviewer',
+        '--task',
+        'Audit non-bridge',
+        '--multi-model',
+        '--json',
+      ],
+      {
+        cwd: tmpDir,
+        env: { ...process.env, AGENT_BOTS_DATA_DIR: tmpDir, PATH: `${mockBinDir}:${process.env.PATH ?? ''}` },
+        encoding: 'utf8',
+      },
+    );
+    assert.ok(callOut.stdout.trim().length > 0, 'non-bridge peer call --multi-model --json must output JSON');
+    const parsed = JSON.parse(callOut.stdout) as { runId?: string; runIds?: string[]; status?: string };
+    assert.equal(typeof parsed.runId, 'string');
+    assert.ok(parsed.runId && parsed.runId.length > 0);
+    assert.ok(Array.isArray(parsed.runIds) && parsed.runIds.length === 2);
+    assert.equal(parsed.status, 'completed');
   });
 });

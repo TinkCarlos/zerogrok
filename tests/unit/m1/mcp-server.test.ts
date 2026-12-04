@@ -771,4 +771,81 @@ describe('MCP Server & Resource Contract', () => {
       await server.close();
     }
   });
+
+  it('supports extraModels via bots_create/list_bots/bots_update and multiModel dispatch_bot over MCP', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const capabilities = Object.fromEntries(
+      PERMISSION_MODES.map((m) => [m, { supported: true, enforcement: `mock-${m}` }]),
+    ) as Record<PermissionMode, { supported: boolean; enforcement: string }>;
+    const makeAdapter = (agent: 'pi' | 'codex'): AgentAdapter => ({
+      agent,
+      async checkHealth() {
+        return { agent, installed: true, authenticated: true, authDetail: 'OK', capabilities };
+      },
+      buildInvocation(bot, req) {
+        return { cmd: agent, args: ['-p', req.task], cwd: req.cwd, enforcementNote: `${agent}:${bot.permissionMode}` };
+      },
+      async execute(bot, req) {
+        return {
+          status: 'completed',
+          output: `${agent}/${bot.model ?? 'default'}:${req.task}`,
+          stderr: '',
+          exitCode: 0,
+          commandPreview: `${agent}`,
+          enforcementNote: `${agent}:${bot.permissionMode}`,
+        };
+      },
+    });
+    const registry = new AdapterRegistry();
+    registry.register(makeAdapter('pi'));
+    registry.register(makeAdapter('codex'));
+    const { server } = await createBotMcpServer({ dataDir: tmpDir, store, registry });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    try {
+      const created = await client.callTool({
+        name: 'bots_create',
+        arguments: {
+          id: 'rev',
+          name: 'Reviewer',
+          agent: 'pi',
+          model: 'm1',
+          extraModels: [{ agent: 'codex', model: 'm2' }],
+          routingPrompt: 'Review',
+          permissionMode: 'plan',
+        },
+      });
+      assert.notEqual(created.isError, true);
+
+      const listed = await client.callTool({ name: 'list_bots', arguments: {} });
+      const listJson = listed.structuredContent as { bots: Array<{ id: string; modelCount?: number; extraModels?: unknown[] }> };
+      const rev = listJson.bots.find((b) => b.id === 'rev');
+      assert.equal(rev?.modelCount, 2);
+      assert.equal(rev?.extraModels?.length, 1);
+
+      const dispatched = await client.callTool({
+        name: 'dispatch_bot',
+        arguments: { botId: 'rev', task: 'audit critical auth', multiModel: true },
+      });
+      assert.notEqual(dispatched.isError, true);
+      const dispJson = dispatched.structuredContent as { multiModel?: boolean; runs?: Array<{ agent: string }> };
+      assert.equal(dispJson.multiModel, true);
+      assert.deepEqual(dispJson.runs?.map((r) => r.agent).sort(), ['codex', 'pi']);
+
+      const updated = await client.callTool({
+        name: 'bots_update',
+        arguments: { id: 'rev', extraModels: null },
+      });
+      assert.notEqual(updated.isError, true);
+      const listedAfter = await client.callTool({ name: 'list_bots', arguments: {} });
+      const revAfter = (listedAfter.structuredContent as typeof listJson).bots.find((b) => b.id === 'rev');
+      assert.equal(revAfter?.extraModels, undefined);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });

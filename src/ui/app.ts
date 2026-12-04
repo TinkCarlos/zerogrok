@@ -11,22 +11,29 @@ import {
   DEFAULT_MAX_RUNS_RETAINED,
   MAX_CONCURRENT_ENGINE_LIMIT,
   MAX_CONCURRENT_GLOBAL_LIMIT,
+  ADAPTER_CAPABILITY_MATRIX,
   MAX_CONCURRENT_PER_BOT_LIMIT,
+  MAX_EXTRA_MODELS_PER_BOT,
   MAX_RUNS_RETAINED,
   MIN_RUNS_RETAINED,
   PERMISSION_MODES,
-  collectPreflightWarnings,
+  collectBotPreflightWarnings,
+  formatModelProfileLabel,
+  modelProfileKey,
+  normalizeModelProfile,
   type AgentModelOption,
   type AgentOptionChoice,
   type AgentOptionsCatalog,
   type AgentType,
   type BotConfig,
   type BotDispatchResult,
+  type BotModelProfile,
   type BotRunRecord,
   type CancelRunResult,
   type DiagnosticsReport,
   type HealthStatus,
   type HotSwapSlotResult,
+  type MultiModelDispatchResult,
   type PermissionMode,
   type PluginUpdateStatus,
   type ResolvedPluginSettings,
@@ -77,10 +84,18 @@ import { advanceLiveFocus, readLiveFocus, saveLiveFocus, type LiveFocus } from '
 import { computeDialogueBridgeLinks, type BridgeSourceInput, type BridgeTargetInput } from './dialogue-bridge.ts';
 import {
   createTelemetrySpotlightState,
-  stepTelemetrySpotlight,
   syncTelemetrySpotlight,
   type TelemetrySpotlightState,
 } from './telemetry-spotlight.ts';
+import {
+  createChevronSvg,
+  createCustomSelect,
+  createCustomSelectRegistry,
+  hideTopLayerPopover,
+  positionFloatingPopover,
+  showTopLayerPopover,
+  type CustomSelectExternalController,
+} from './custom-select.ts';
 
 export {
   getAgentSummaries,
@@ -391,6 +406,14 @@ function isImeComposingKeyEvent(ev: Event, composingFlag = false): boolean {
 
 type LocalizableText = string | ((t: UiMessages) => string);
 
+interface FormExtraModelDraft {
+  agent: AgentType;
+  model: string;
+  contextWindow: string;
+  reasoningEffort: string;
+  speedMode: string;
+}
+
 interface FormDraft {
   mode: 'create' | 'edit';
   originalId?: string;
@@ -408,6 +431,8 @@ interface FormDraft {
   contextWindow: string;
   reasoningEffort: string;
   speedMode: string;
+  extraModels: FormExtraModelDraft[];
+  extraModelsTouched?: boolean;
   timeoutMs: string;
   idleTimeoutMs: string;
   idleTimeoutTouched?: boolean;
@@ -424,9 +449,11 @@ interface TestDraft {
   botId: string;
   task: string;
   cwd: string;
+  multiModel?: boolean;
   running: boolean;
   error?: LocalizableText;
   result?: BotDispatchResult;
+  multiModelResult?: MultiModelDispatchResult;
 }
 
 type EnrichedRunRecord = BotRunRecord & { enforcementNote?: string };
@@ -664,6 +691,13 @@ function createEmptyForm(mode: 'create' | 'edit', bot?: BotConfig): FormDraft {
       contextWindow: bot.contextWindow ?? '',
       reasoningEffort: bot.reasoningEffort ?? '',
       speedMode: bot.speedMode ?? '',
+      extraModels: (bot.extraModels ?? []).map((m) => ({
+        agent: m.agent,
+        model: m.model ?? '',
+        contextWindow: m.contextWindow ?? '',
+        reasoningEffort: m.reasoningEffort ?? '',
+        speedMode: m.speedMode ?? '',
+      })),
       timeoutMs: bot.timeoutMs !== undefined ? String(bot.timeoutMs) : '',
       idleTimeoutMs: bot.idleTimeoutMs !== undefined ? String(bot.idleTimeoutMs) : '',
       allowedPeerIds: bot.allowedPeerIds?.join(', ') ?? '',
@@ -688,6 +722,7 @@ function createEmptyForm(mode: 'create' | 'edit', bot?: BotConfig): FormDraft {
     contextWindow: '',
     reasoningEffort: '',
     speedMode: '',
+    extraModels: [],
     timeoutMs: '',
     idleTimeoutMs: '',
     allowedPeerIds: '',
@@ -1091,6 +1126,8 @@ export async function mountManagerApp(
   let catalogEpoch = 0;
   let healthInFlight: Promise<void> | undefined;
   let refreshAllInFlight: Promise<void> | undefined;
+  let foregroundSyncPending: Promise<void> | undefined;
+  let lastForegroundSyncAt = -Infinity;
   let controlsPending: 'bot' | 'bulk' | 'plugin' | 'reload' | undefined;
   let deletingBot = false;
   const pluginPaused = () => state.pluginStatusLoaded && (!state.pluginEnabled || !!state.settingsError);
@@ -1114,6 +1151,7 @@ export async function mountManagerApp(
   let hostConvWatchSupported = false;
   let lastSeenHostConvSeq = 0;
   let lastHandledHostConvSeq = 0;
+  let missingScopedRootId: string | null = null;
   let hostConvWatchController: AbortController | null = null;
   let hostConvWatchTimer: ReturnType<typeof setTimeout> | undefined;
   let liveSignature = '';
@@ -1211,15 +1249,18 @@ export async function mountManagerApp(
   let streamFilterRunId: string | null = null;
   let streamMode: 'all' | 'dialogue' = 'all';
   let streamAutoFollow = true;
+  let pendingStreamAutoScrollRafId: number | null = null;
   let eventsCapability: 'unknown' | 'modern' | 'legacy' = 'unknown';
   const streamEventsByRun = new Map<string, RunStreamEvent[]>();
   const streamCursorByRun = new Map<string, number>();
   const streamScrollByKey = new Map<string, number>();
   const expandedToolsRunIds = new Set<string>();
   let telemetrySpotlight: TelemetrySpotlightState = createTelemetrySpotlightState();
-  let telemetryRotateTimer: ReturnType<typeof setTimeout> | undefined;
   let telemetryAnimClearTimer: ReturnType<typeof setTimeout> | undefined;
   let telemetryBridgeFollowTimer: ReturnType<typeof setTimeout> | undefined;
+  let telemetryFlipTimer: ReturnType<typeof setTimeout> | undefined;
+  let telemetryFlipPlayRafId: number | null = null;
+  let telemetryBridgeFlipRafId: number | null = null;
   let pendingPromoteLockedRunId: string | null = null;
   let bridgeRootRunId: string | null = null;
   const seenBridgeLinkKeys = new Set<string>();
@@ -1250,6 +1291,19 @@ export async function mountManagerApp(
   let lastHostContext: HostContext | undefined;
   let botFormDialog: HTMLDialogElement | null = null;
   let settingsDialog: HTMLDialogElement | null = null;
+  const dropdownRegistry = createCustomSelectRegistry();
+  let modelPickerExternalController: CustomSelectExternalController | null = null;
+  let cleanupModelPickerWindowListeners: (() => void) | null = null;
+  const syncBotFormClosedBy = (): void => {
+    if (!botFormDialog || !state.form) return;
+    const closedBy = state.form.submitting
+      ? 'none'
+      : state.form.modelPickerOpen || dropdownRegistry.hasOpen()
+        ? 'closerequest'
+        : 'any';
+    botFormDialog.setAttribute('closedby', closedBy);
+  };
+  dropdownRegistry.onOpenStateChange = syncBotFormClosedBy;
   let lastSettingsOpen = false;
   let formReturnFocus: { action: string; botId?: string } | null = null;
   let settingsReturnFocus = false;
@@ -1468,6 +1522,7 @@ export async function mountManagerApp(
       state.pluginEnabled = data.pluginEnabled;
       state.pluginStatusLoaded = true;
       state.settingsError = data.settingsError;
+      if (!state.pluginEnabled) confirmDisablePending = false;
     }
     if (typeof data.buildId === 'string' && historyBuildId !== data.buildId) {
       if (historyBuildId !== undefined) historyCapability = undefined;
@@ -1516,7 +1571,8 @@ export async function mountManagerApp(
   async function loadHealth(): Promise<void> {
     if (healthInFlight) return healthInFlight;
     state.healthRefreshing = true;
-    const task = (async () => {
+    let task!: Promise<void>;
+    task = (async () => {
       try {
         const data = await callTool<{ statuses: HealthStatus[] }>('bots_check_health', {});
         state.health = Array.isArray(data.statuses) ? data.statuses : [];
@@ -1566,7 +1622,53 @@ export async function mountManagerApp(
     projects?: RunProjectSummary[];
     trees?: ProjectRunTree[];
     hostConversation?: HostConversationInfo;
+    pluginEnabled?: boolean;
+    settingsError?: string;
   };
+
+  function applyPluginStatusFromHistory(data: { pluginEnabled?: boolean; settingsError?: string }): boolean {
+    if (typeof data.pluginEnabled !== 'boolean' || controlsBusy()) return false;
+    const changed = !state.pluginStatusLoaded ||
+      state.pluginEnabled !== data.pluginEnabled ||
+      state.settingsError !== data.settingsError;
+    state.pluginEnabled = data.pluginEnabled;
+    state.pluginStatusLoaded = true;
+    state.settingsError = data.settingsError;
+    if (!state.pluginEnabled) confirmDisablePending = false;
+    return changed;
+  }
+
+  function syncRosterOnForeground(): Promise<void> {
+    if (tornDown || !state.connected || controlsBusy() || foregroundSyncPending) {
+      return foregroundSyncPending ?? Promise.resolve();
+    }
+    const now = Date.now();
+    if (now - lastForegroundSyncAt < 500) return Promise.resolve();
+    lastForegroundSyncAt = now;
+    const prevStatusLoaded = state.pluginStatusLoaded;
+    const prevPluginEnabled = state.pluginEnabled;
+    const prevSettingsError = state.settingsError;
+    const prevBotsSig = JSON.stringify(state.bots);
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        await loadBots();
+        if (tornDown) return;
+        const changed =
+          state.pluginStatusLoaded !== prevStatusLoaded ||
+          state.pluginEnabled !== prevPluginEnabled ||
+          state.settingsError !== prevSettingsError ||
+          JSON.stringify(state.bots) !== prevBotsSig;
+        if (changed) render();
+      } catch {
+        // Ignore transient foreground-sync errors; explicit refresh surfaces errors.
+      } finally {
+        if (foregroundSyncPending === task) foregroundSyncPending = undefined;
+      }
+    })();
+    foregroundSyncPending = task;
+    return task;
+  }
 
   function workspaceProject(projects: RunProjectSummary[]): string | undefined {
     const host = bridge.getHostContext();
@@ -1646,6 +1748,7 @@ export async function mountManagerApp(
       });
     }
     state.runsLoaded = true;
+    applyPluginStatusFromHistory(data);
   }
 
   function stopHostConversationWatch(): void {
@@ -1706,10 +1809,18 @@ export async function mountManagerApp(
               name: 'bots_run_history',
               arguments: { afterHostConversationSeq: lastSeenHostConvSeq, waitMs: 15_000 },
             });
-        const payload = unwrapToolResult<{ changed?: boolean; hostConversation?: HostConversationInfo }>(res, false);
+        const payload = unwrapToolResult<{
+          changed?: boolean;
+          hostConversation?: HostConversationInfo;
+          pluginEnabled?: boolean;
+          settingsError?: string;
+        }>(res, false);
         if (tornDown || hostConvWatchController !== ctrl) {
           nextDelayMs = null;
           return;
+        }
+        if (applyPluginStatusFromHistory(payload)) {
+          render();
         }
         if (payload.hostConversation && payload.hostConversation.seq > lastSeenHostConvSeq) {
           lastSeenHostConvSeq = payload.hostConversation.seq;
@@ -1756,14 +1867,21 @@ export async function mountManagerApp(
         const data = await fetchHistory(scope, historyCapability === 'modern' ? 1 : 50);
         if (seq !== pollSeq) return;
         if (!Array.isArray(data.runs)) throw new Error(getMessages(state.locale).toolFailedBanner);
+        const pluginStatusChanged = applyPluginStatusFromHistory(data);
         if (data.hostConversation) {
           hostConvWatchSupported = true;
           const hc = data.hostConversation;
           if (hc.seq > lastSeenHostConvSeq) {
             lastSeenHostConvSeq = hc.seq;
           }
-          if (hc.hasRuns && hc.projectId && hc.rootRunId && hc.seq > lastHandledHostConvSeq) {
-            lastHandledHostConvSeq = hc.seq;
+          const isNewHostConv = hc.seq > lastHandledHostConvSeq;
+          const selectedRootId = state.focus.overviewRootRunId ?? state.focus.activeRootRunId;
+          const selectedHostProjectMoved =
+            scope !== ALL_PROJECTS &&
+            selectedRootId === hc.rootRunId &&
+            scope !== hc.projectId;
+          if (hc.hasRuns && hc.projectId && hc.rootRunId && (isNewHostConv || selectedHostProjectMoved)) {
+            if (isNewHostConv) lastHandledHostConvSeq = hc.seq;
             if (state.focus.projectScope !== hc.projectId || state.focus.activeRootRunId !== hc.rootRunId) {
               selectLiveFocus(
                 { projectScope: hc.projectId, activeRootRunId: null, overviewRootRunId: hc.rootRunId },
@@ -1776,6 +1894,27 @@ export async function mountManagerApp(
         const fallback = data.trees ? undefined : buildRunTrees(data.runs);
         const allTrees = data.trees ?? fallback!;
         const projects = data.projects ?? summarizeProjects(allTrees);
+        const trackedRootId = state.focus.overviewRootRunId ?? state.focus.activeRootRunId;
+        if (scope !== ALL_PROJECTS && Array.isArray(data.trees) && trackedRootId) {
+          if (data.trees.some((tree) => tree.rootRunId === trackedRootId)) {
+            missingScopedRootId = null;
+          } else if (
+            missingScopedRootId !== trackedRootId &&
+            projects.some((project) => project.projectId !== scope && project.totalTreeCount > 0)
+          ) {
+            const globalData = await fetchHistory(ALL_PROJECTS, 1);
+            if (seq !== pollSeq) return;
+            const movedTree = globalData.trees?.find((tree) => tree.rootRunId === trackedRootId);
+            if (movedTree && movedTree.projectId !== scope) {
+              selectLiveFocus(
+                { projectScope: movedTree.projectId, activeRootRunId: null, overviewRootRunId: movedTree.rootRunId },
+                { markHostOverride: false },
+              );
+              return;
+            }
+            missingScopedRootId = trackedRootId;
+          }
+        }
         const retainedRootId = state.liveRuns.length && state.liveRuns.every((run) => run.status !== 'running')
           ? state.focus.activeRootRunId ?? undefined : undefined;
         const focus = advanceLiveFocus(state.focus, projects, allTrees, workspaceProject(projects), retainedRootId);
@@ -1934,7 +2073,9 @@ export async function mountManagerApp(
         liveSignature = signature;
         liveError = undefined;
         saveLiveFocus(focus);
-        if (state.view === 'live' && (contentChanged || projectsChanged || treesChanged)) {
+        if (pluginStatusChanged) {
+          render();
+        } else if (state.view === 'live' && (contentChanged || projectsChanged || treesChanged)) {
           repaintLive(0, true, !contentChanged);
         }
       } catch (err) {
@@ -1973,6 +2114,7 @@ export async function mountManagerApp(
     state.focus = focus;
     saveLiveFocus(focus);
     if (projectChanged || treeChanged) {
+      missingScopedRootId = null;
       state.liveRuns = [];
       state.liveLoaded = false;
       selectedLiveRunId = null;
@@ -2040,6 +2182,8 @@ export async function mountManagerApp(
             if (state.form && state.form.agent === agent) {
               syncFormVariantFromModel(cleanCatalog, state.form);
               formStructureRev += 1;
+            } else if (state.form?.extraModels.some((m) => m.agent === agent)) {
+              formStructureRev += 1;
             }
           } else if (refresh && hasPrevModels && (catalog.error !== undefined || catalog.models.length === 0)) {
             state.agentCatalogRefreshErrors[agent] = catalog.error ?? '';
@@ -2048,6 +2192,8 @@ export async function mountManagerApp(
             delete state.agentCatalogRefreshErrors[agent];
             if (state.form && state.form.agent === agent) {
               syncFormVariantFromModel(catalog, state.form);
+              formStructureRev += 1;
+            } else if (state.form?.extraModels.some((m) => m.agent === agent)) {
               formStructureRev += 1;
             }
           }
@@ -2096,9 +2242,21 @@ export async function mountManagerApp(
     }
     state.settingsOpen = false;
     state.form = draft;
+    const extraAgents = Array.from(
+      new Set(draft.extraModels.map((m) => m.agent).filter((a) => a !== draft.agent)),
+    );
+    let triggeredFetch = false;
     if (state.connected && !state.agentCatalogLoading[draft.agent] && !hasSavedModels(state.agentCatalogs[draft.agent])) {
       ensureAgentCatalog(draft.agent);
-    } else {
+      triggeredFetch = true;
+    }
+    for (const extraAgent of extraAgents) {
+      if (state.connected && !state.agentCatalogLoading[extraAgent] && !hasSavedModels(state.agentCatalogs[extraAgent])) {
+        ensureAgentCatalog(extraAgent);
+        triggeredFetch = true;
+      }
+    }
+    if (!triggeredFetch) {
       render();
     }
   }
@@ -2118,7 +2276,8 @@ export async function mountManagerApp(
     if (refreshAllInFlight) return refreshAllInFlight;
     state.loading = true;
     render();
-    const task = (async () => {
+    let task!: Promise<void>;
+    task = (async () => {
       const liveRefresh = state.view === 'live' ? refreshLive() : undefined;
       let failed = false;
       try {
@@ -2462,6 +2621,7 @@ export async function mountManagerApp(
       hostConvWatchSupported = false;
       lastSeenHostConvSeq = 0;
       lastHandledHostConvSeq = 0;
+      missingScopedRootId = null;
       catalogEpoch += 1;
       state.agentCatalogs = {};
       state.agentCatalogLoading = {};
@@ -3003,6 +3163,34 @@ export async function mountManagerApp(
       return;
     }
 
+    const normalizedExtraModels: BotModelProfile[] = [];
+    const primaryProfile = normalizeModelProfile({
+      agent: form.agent,
+      model,
+      contextWindow,
+      reasoningEffort,
+      speedMode,
+    });
+    const seenProfileKeys = new Set<string>([modelProfileKey(primaryProfile)]);
+    for (const row of form.extraModels) {
+      const normalized = normalizeModelProfile({
+        agent: row.agent,
+        model: row.model,
+        contextWindow: row.contextWindow,
+        reasoningEffort: row.reasoningEffort,
+        speedMode: row.speedMode,
+      });
+      const key = modelProfileKey(normalized);
+      if (seenProfileKeys.has(key)) {
+        const label = formatModelProfileLabel(normalized);
+        form.error = (t) => t.errDuplicateExtraModel(label);
+        render();
+        return;
+      }
+      seenProfileKeys.add(key);
+      normalizedExtraModels.push(normalized);
+    }
+
     form.error = undefined;
     form.submitting = true;
     render();
@@ -3021,6 +3209,7 @@ export async function mountManagerApp(
         if (contextWindow) payload.contextWindow = contextWindow;
         if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
         if (speedMode) payload.speedMode = speedMode;
+        if (normalizedExtraModels.length > 0) payload.extraModels = normalizedExtraModels;
         if (systemPrompt) payload.systemPrompt = systemPrompt;
         if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
         if (idleTimeoutMs !== undefined) payload.idleTimeoutMs = idleTimeoutMs;
@@ -3037,6 +3226,9 @@ export async function mountManagerApp(
         const origBot = state.bots.find((b) => b.id === targetId);
         const includeIdle = Boolean(form.idleTimeoutTouched || origBot?.idleTimeoutMs !== undefined || idleTimeoutMs !== undefined);
         const includePeers = Boolean(form.allowedPeersTouched || origBot?.allowedPeerIds !== undefined || parsedAllowedPeers.length > 0);
+        const includeExtraModels = Boolean(
+          form.extraModelsTouched || (origBot?.extraModels?.length ?? 0) > 0 || normalizedExtraModels.length > 0,
+        );
         const payload: Record<string, unknown> = {
           id: targetId,
           name,
@@ -3048,6 +3240,9 @@ export async function mountManagerApp(
           contextWindow: contextWindow ? contextWindow : null,
           reasoningEffort: reasoningEffort ? reasoningEffort : null,
           speedMode: speedMode ? speedMode : null,
+          ...(includeExtraModels
+            ? { extraModels: normalizedExtraModels.length > 0 ? normalizedExtraModels : null }
+            : {}),
           systemPrompt: systemPrompt ? systemPrompt : null,
           timeoutMs: timeoutMs !== undefined ? timeoutMs : null,
           ...(includeIdle ? { idleTimeoutMs: idleTimeoutMs !== undefined ? idleTimeoutMs : null } : {}),
@@ -3099,6 +3294,7 @@ export async function mountManagerApp(
     test.error = undefined;
     test.running = true;
     test.result = undefined;
+    test.multiModelResult = undefined;
     renderBotsOnly();
 
     try {
@@ -3107,47 +3303,160 @@ export async function mountManagerApp(
         task,
       };
       if (test.cwd.trim()) payload.cwd = test.cwd.trim();
-      let current = await callTool<BotDispatchResult>('bots_test_dispatch', payload, true, controller.signal);
+      if (test.multiModel) payload.multiModel = true;
+      const rawRes = await callTool<BotDispatchResult | MultiModelDispatchResult>(
+        'bots_test_dispatch',
+        payload,
+        true,
+        controller.signal,
+      );
       if (tornDown || controller.signal.aborted || state.test !== test) return;
-      if (!current.runId) throw new Error(current.error ?? getMessages(state.locale).toolFailedBanner);
-      test.result = current;
-      renderBotsOnly();
-
-      for (let poll = 0; current.status === 'running' && poll < 450; poll += 1) {
-        if (tornDown || controller.signal.aborted || state.test !== test) return;
-        const hist = await callTool<{ runs: EnrichedRunRecord[] }>(
-          'bots_run_history',
-          {
-            runId: current.runId,
-            waitMs: 4_000,
-          },
-          false,
-          controller.signal,
-        );
-        if (tornDown || controller.signal.aborted || state.test !== test) return;
-        const run = Array.isArray(hist.runs) ? hist.runs[0] : undefined;
-        if (!run) break;
-        current = {
-          runId: run.runId,
-          botId: run.botId,
-          agent: run.agent,
-          permissionMode: run.permissionMode,
-          executedBy: 'external_cli',
-          status: run.status,
-          exitCode: run.exitCode,
-          output: run.output || run.error || current.output,
-          durationMs: run.durationMs ?? current.durationMs,
-          enforcementNote: run.enforcementNote ?? current.enforcementNote,
-          ...(run.pid !== undefined ? { pid: run.pid } : {}),
-          ...(run.alive !== undefined ? { alive: run.alive } : {}),
-          ...(run.lastActivityAt !== undefined ? { lastActivityAt: run.lastActivityAt } : {}),
-          ...(run.idleMs !== undefined ? { idleMs: run.idleMs } : {}),
-          ...(run.lastProgress !== undefined ? { lastProgress: run.lastProgress } : {}),
-          ...(run.recentStderr !== undefined ? { recentStderr: run.recentStderr } : {}),
-        };
-        test.result = current;
-        if (run.status !== 'running' || run.alive === false) break;
+      if ('multiModel' in rawRes && rawRes.multiModel === true) {
+        let mmState: MultiModelDispatchResult = rawRes;
+        test.multiModelResult = mmState;
         renderBotsOnly();
+        if (mmState.status === 'running' && mmState.runIds.length > 0) {
+          for (let poll = 0; poll < 450; poll += 1) {
+            if (tornDown || controller.signal.aborted || state.test !== test) return;
+            const firstRunning = mmState.runs.find((r) => r.status === 'running');
+            if (!firstRunning) break;
+            // Long-poll an active child runId first (queryRunsPayload only waits when runId is specified).
+            await callTool<{ runs: EnrichedRunRecord[] }>(
+              'bots_run_history',
+              { runId: firstRunning.runId, waitMs: 4_000 },
+              false,
+              controller.signal,
+            );
+            if (tornDown || controller.signal.aborted || state.test !== test) return;
+            const hist = await callTool<{ runs: EnrichedRunRecord[] }>(
+              'bots_run_history',
+              { rootRunId: mmState.multiModelGroupId },
+              false,
+              controller.signal,
+            );
+            if (tornDown || controller.signal.aborted || state.test !== test) return;
+            let progressed = false;
+            if (Array.isArray(hist.runs) && hist.runs.length > 0) {
+              const byId = new Map(hist.runs.map((r) => [r.runId, r]));
+              const resolveLatest = (startId: string): EnrichedRunRecord | undefined => {
+                let cur = byId.get(startId);
+                const seen = new Set<string>();
+                while (cur?.supersededByRunId && !seen.has(cur.runId)) {
+                  seen.add(cur.runId);
+                  const next = byId.get(cur.supersededByRunId);
+                  if (!next) break;
+                  cur = next;
+                }
+                return cur;
+              };
+              const nextRuns = mmState.runs.map((item) => {
+                const live = resolveLatest(item.runId);
+                if (!live) return item;
+                if (
+                  live.runId !== item.runId ||
+                  live.status !== item.status ||
+                  live.diffPatchPath !== item.diffPatchPath ||
+                  live.error !== item.error
+                ) {
+                  progressed = true;
+                }
+                return {
+                  runId: live.runId,
+                  botId: live.botId,
+                  agent: live.agent,
+                  ...(live.telemetry?.requestedModel ? { model: live.telemetry.requestedModel } : item.model ? { model: item.model } : {}),
+                  modelProfileKey: live.modelProfileKey ?? item.modelProfileKey,
+                  permissionMode: live.permissionMode,
+                  status: live.status,
+                  exitCode: live.exitCode,
+                  output: live.output || live.error || '',
+                  durationMs: live.durationMs ?? item.durationMs,
+                  ...(live.handoff ? { handoff: live.handoff } : {}),
+                  ...(live.failureReport ? { failureReport: live.failureReport } : {}),
+                  ...(live.mergeStatus ? { mergeStatus: live.mergeStatus } : {}),
+                  ...(live.diffPatchPath ? { diffPatchPath: live.diffPatchPath } : {}),
+                  ...(live.changedFiles ? { changedFiles: live.changedFiles } : {}),
+                  ...(live.error ? { error: live.error } : {}),
+                };
+              });
+              const stillRunning = nextRuns.some((r) => r.status === 'running');
+              mmState = {
+                ...mmState,
+                runs: nextRuns,
+                runIds: nextRuns.map((r) => r.runId),
+                status: stillRunning
+                  ? 'running'
+                  : nextRuns.every((r) => r.status === 'completed')
+                    ? 'completed'
+                    : nextRuns.every((r) => r.status === 'denied')
+                      ? 'denied'
+                      : nextRuns.every((r) => r.status === 'timeout')
+                        ? 'timeout'
+                        : nextRuns.every((r) => r.status === 'cancelled')
+                          ? 'cancelled'
+                          : 'failed',
+              };
+              test.multiModelResult = mmState;
+              if (!stillRunning) break;
+              renderBotsOnly();
+            }
+            if (!progressed) {
+              await new Promise<void>((resolve) => {
+                const onAbort = () => {
+                  clearTimeout(timer);
+                  resolve();
+                };
+                const timer = setTimeout(() => {
+                  controller.signal.removeEventListener('abort', onAbort);
+                  resolve();
+                }, 400);
+                controller.signal.addEventListener('abort', onAbort, { once: true });
+              });
+            }
+          }
+        }
+      } else {
+        let current = rawRes as BotDispatchResult;
+        if (!current.runId) throw new Error(current.error ?? getMessages(state.locale).toolFailedBanner);
+        test.result = current;
+        renderBotsOnly();
+
+        for (let poll = 0; current.status === 'running' && poll < 450; poll += 1) {
+          if (tornDown || controller.signal.aborted || state.test !== test) return;
+          const hist = await callTool<{ runs: EnrichedRunRecord[] }>(
+            'bots_run_history',
+            {
+              runId: current.runId,
+              waitMs: 4_000,
+            },
+            false,
+            controller.signal,
+          );
+          if (tornDown || controller.signal.aborted || state.test !== test) return;
+          const run = Array.isArray(hist.runs) ? hist.runs[0] : undefined;
+          if (!run) break;
+          current = {
+            runId: run.runId,
+            botId: run.botId,
+            agent: run.agent,
+            permissionMode: run.permissionMode,
+            executedBy: 'external_cli',
+            status: run.status,
+            exitCode: run.exitCode,
+            output: run.output || run.error || current.output,
+            durationMs: run.durationMs ?? current.durationMs,
+            enforcementNote: run.enforcementNote ?? current.enforcementNote,
+            ...(run.pid !== undefined ? { pid: run.pid } : {}),
+            ...(run.alive !== undefined ? { alive: run.alive } : {}),
+            ...(run.lastActivityAt !== undefined ? { lastActivityAt: run.lastActivityAt } : {}),
+            ...(run.idleMs !== undefined ? { idleMs: run.idleMs } : {}),
+            ...(run.lastProgress !== undefined ? { lastProgress: run.lastProgress } : {}),
+            ...(run.recentStderr !== undefined ? { recentStderr: run.recentStderr } : {}),
+          };
+          test.result = current;
+          if (run.status !== 'running' || run.alive === false) break;
+          renderBotsOnly();
+        }
       }
 
       if (tornDown || controller.signal.aborted || state.test !== test) return;
@@ -3253,60 +3562,85 @@ export async function mountManagerApp(
     );
 
     // Agent
-    const agentSelect = el('select', { name: 'agent' });
-    for (const agent of AGENT_TYPES) {
-      const opt = el('option', { value: agent }, [`${agentSummaries[agent].label} (${agentSummaries[agent].cli})`]);
-      if (form.agent === agent) opt.selected = true;
-      agentSelect.appendChild(opt);
-    }
-    agentSelect.value = form.agent;
+    const agentSelect = createCustomSelect({
+      doc,
+      registry: dropdownRegistry,
+      name: 'agent',
+      id: 'bot-form-agent',
+      value: form.agent,
+      options: AGENT_TYPES.map((agent) => ({
+        value: agent,
+        label: `${agentSummaries[agent].label} (${agentSummaries[agent].cli})`,
+      })),
+      onChange: (nextVal) => {
+        form.agent = nextVal as AgentType;
+        form.model = '';
+        form.catalogModelKey = '';
+        form.modelPickerOpen = false;
+        form.modelSearchQuery = '';
+        form.contextWindow = '';
+        form.reasoningEffort = '';
+        form.speedMode = '';
+        formStructureRev += 1;
+        delete state.agentCatalogRefreshErrors[form.agent];
+        ensureAgentCatalog(form.agent);
+        render();
+      },
+    });
 
     // Permission Mode
-    const permSelect = el('select', { name: 'permissionMode' });
-    for (const mode of PERMISSION_MODES) {
-      const opt = el('option', { value: mode }, [t.permissionOptionLabel(mode)]);
-      if (form.permissionMode === mode) opt.selected = true;
-      permSelect.appendChild(opt);
-    }
-    permSelect.value = form.permissionMode;
+    let agentSummaryBox!: HTMLElement;
+    let permSummaryBox!: HTMLElement;
+    let syncFormPreflight!: () => void;
+
+    const permSelect = createCustomSelect({
+      doc,
+      registry: dropdownRegistry,
+      name: 'permissionMode',
+      id: 'bot-form-permission',
+      value: form.permissionMode,
+      options: PERMISSION_MODES.map((mode) => ({
+        value: mode,
+        label: t.permissionOptionLabel(mode),
+      })),
+      onChange: (nextVal) => {
+        form.permissionMode = nextVal as PermissionMode;
+        agentSummaryBox.textContent = formatAgentHint(form.agent, form.permissionMode);
+        permSummaryBox.textContent = permDescriptions[form.permissionMode].summary;
+        syncFormPreflight();
+      },
+    });
 
     const formatAgentHint = (agent: AgentType, mode: PermissionMode): string =>
       `${agentSummaries[agent].summary} ${t.formModeHintPrefix(mode)} ${agentSummaries[agent].modes[mode]}`;
 
-    const agentSummaryBox = el('div', { className: 'hint-box agent-summary' }, [
+    agentSummaryBox = el('div', { className: 'hint-box agent-summary' }, [
       formatAgentHint(form.agent, form.permissionMode),
     ]);
-    const permSummaryBox = el('div', { className: 'hint-box permission-summary' }, [
+    permSummaryBox = el('div', { className: 'hint-box permission-summary' }, [
       permDescriptions[form.permissionMode].summary,
     ]);
 
-    agentSelect.addEventListener('change', () => {
-      form.agent = agentSelect.value as AgentType;
-      form.model = '';
-      form.catalogModelKey = '';
-      form.modelPickerOpen = false;
-      form.modelSearchQuery = '';
-      form.contextWindow = '';
-      form.reasoningEffort = '';
-      form.speedMode = '';
-      formStructureRev += 1;
-      delete state.agentCatalogRefreshErrors[form.agent];
-      ensureAgentCatalog(form.agent);
-      render();
-    });
     const preflightHost = el('div', { className: 'form-preflight-host' });
-    const syncFormPreflight = (): void => {
+    syncFormPreflight = (): void => {
       const peerIds = form.allowedPeerIds
         .split(/[,，\s]+/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const warnings = collectPreflightWarnings({
+      const warnings = collectBotPreflightWarnings({
         agent: form.agent,
         model: form.model || undefined,
         permissionMode: form.permissionMode,
         contextWindow: form.contextWindow || undefined,
         reasoningEffort: form.reasoningEffort || undefined,
         speedMode: form.speedMode || undefined,
+        extraModels: form.extraModels.map((m) => ({
+          agent: m.agent,
+          ...(m.model.trim() ? { model: m.model.trim() } : {}),
+          ...(m.contextWindow.trim() ? { contextWindow: m.contextWindow.trim() } : {}),
+          ...(m.reasoningEffort.trim() ? { reasoningEffort: m.reasoningEffort.trim() } : {}),
+          ...(m.speedMode.trim() ? { speedMode: m.speedMode.trim() } : {}),
+        })),
         ...(peerIds.length > 0 ? { allowedPeerIds: peerIds } : {}),
       });
       if (warnings.length === 0) {
@@ -3321,18 +3655,19 @@ export async function mountManagerApp(
       );
     };
 
-    permSelect.addEventListener('change', () => {
-      form.permissionMode = permSelect.value as PermissionMode;
-      agentSummaryBox.textContent = formatAgentHint(form.agent, form.permissionMode);
-      permSummaryBox.textContent = permDescriptions[form.permissionMode].summary;
-      syncFormPreflight();
-    });
-
     grid.appendChild(
-      el('label', { className: 'field' }, [el('span', { className: 'field-label' }, [t.formAgentLabel]), agentSelect, agentSummaryBox]),
+      el('div', { className: 'field' }, [
+        el('label', { className: 'field-label', for: 'bot-form-agent' }, [t.formAgentLabel]),
+        agentSelect,
+        agentSummaryBox,
+      ]),
     );
     grid.appendChild(
-      el('label', { className: 'field' }, [el('span', { className: 'field-label' }, [t.formPermissionLabel]), permSelect, permSummaryBox]),
+      el('div', { className: 'field' }, [
+        el('label', { className: 'field-label', for: 'bot-form-permission' }, [t.formPermissionLabel]),
+        permSelect,
+        permSummaryBox,
+      ]),
     );
 
     // Model selector + editable full model ID + Timeout
@@ -3363,11 +3698,13 @@ export async function mountManagerApp(
       modelHeaderRow.appendChild(refreshModelsBtn);
     }
 
+    let modelPickerTriggerRef: HTMLElement | undefined;
     const selectModelValue = (picked: string): void => {
       form.modelPickerOpen = false;
       form.modelSearchQuery = '';
       modelSearchComposing = false;
       formStructureRev += 1;
+      modelPickerTriggerRef?.focus?.({ preventScroll: true });
       if (picked === '') {
         form.catalogModelKey = '';
         form.model = '';
@@ -3421,6 +3758,10 @@ export async function mountManagerApp(
           ? form.model.trim()
           : t.formModelSelectDefault;
 
+      const caretNode = el('span', { className: 'zg-select-caret', 'aria-hidden': 'true' });
+      const chevron = createChevronSvg(doc);
+      if (typeof chevron === 'string') caretNode.textContent = chevron;
+      else caretNode.appendChild(chevron);
       const triggerBtn = el(
         'button',
         {
@@ -3433,13 +3774,17 @@ export async function mountManagerApp(
         },
         [
           el('span', { className: 'model-picker-trigger-text' }, [triggerText]),
-          el('span', { className: 'model-picker-caret' }, [form.modelPickerOpen ? '▴' : '▾']),
+          caretNode,
         ],
       );
-      triggerBtn.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation?.();
-        form.modelPickerOpen = !form.modelPickerOpen;
+      modelPickerTriggerRef = triggerBtn;
+      const toggleModelPicker = (forceOpen?: boolean): void => {
+        const nextOpen = forceOpen ?? !form.modelPickerOpen;
+        if (nextOpen === form.modelPickerOpen) return;
+        if (nextOpen) {
+          dropdownRegistry.close(false);
+        }
+        form.modelPickerOpen = nextOpen;
         if (!form.modelPickerOpen) {
           form.modelSearchQuery = '';
           modelSearchComposing = false;
@@ -3451,6 +3796,18 @@ export async function mountManagerApp(
             searchEl?.focus?.();
           });
         }
+      };
+      triggerBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation?.();
+        toggleModelPicker();
+      });
+      triggerBtn.addEventListener('keydown', (ev) => {
+        const key = (ev as KeyboardEvent).key;
+        if (key === 'ArrowDown' || key === 'ArrowUp') {
+          ev.preventDefault();
+          toggleModelPicker(true);
+        }
       });
       picker.appendChild(triggerBtn);
 
@@ -3459,6 +3816,9 @@ export async function mountManagerApp(
           className: animFlags.popoverEnter ? 'model-picker-popover anim-popover-enter' : 'model-picker-popover',
           'data-role': 'model-picker-popover',
         });
+        popover.addEventListener('pointerdown', (ev) => ev.stopPropagation?.());
+        popover.addEventListener('pointerup', (ev) => ev.stopPropagation?.());
+        popover.addEventListener('click', (ev) => ev.stopPropagation?.());
         const searchInput = el('input', {
           type: 'text',
           className: 'model-picker-search',
@@ -3475,10 +3835,47 @@ export async function mountManagerApp(
           'data-role': 'model-picker-list',
         });
 
-        let firstMatchedValue: string | undefined;
+        let optionEntries: Array<{ value: string; btn: HTMLElement }> = [];
+        let highlightedIdx = -1;
+        const updatePickerHighlight = (): void => {
+          optionEntries.forEach((entry, idx) => {
+            const active = entry.btn.getAttribute('aria-selected') === 'true';
+            entry.btn.className = [
+              'model-picker-option',
+              active ? 'active' : '',
+              idx === highlightedIdx ? 'highlighted' : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
+          });
+          const activeBtn = optionEntries[highlightedIdx]?.btn as (HTMLElement & { scrollIntoView?: (arg: { block: string }) => void }) | undefined;
+          activeBtn?.scrollIntoView?.({ block: 'nearest' });
+        };
+
+        const closeModelPickerPopover = (restoreFocus = false): void => {
+          cleanupModelPickerWindowListeners?.();
+          cleanupModelPickerWindowListeners = null;
+          if (modelPickerExternalController) {
+            const ctrl = modelPickerExternalController;
+            modelPickerExternalController = null;
+            dropdownRegistry.clearExternalOpen(ctrl);
+          }
+          hideTopLayerPopover(popover);
+          if (form.modelPickerOpen) {
+            form.modelPickerOpen = false;
+            form.modelSearchQuery = '';
+            modelSearchComposing = false;
+            render();
+            if (restoreFocus) {
+              const btn = root.querySelector?.('[data-action="toggle-model-picker"]') as HTMLElement | null | undefined;
+              btn?.focus?.({ preventScroll: true });
+            }
+          }
+        };
+
         const populateOptions = (): void => {
           const items: HTMLElement[] = [];
-          firstMatchedValue = undefined;
+          optionEntries = [];
           const q = form.modelSearchQuery.trim().toLowerCase();
           if (!q || t.formModelSelectDefault.toLowerCase().includes(q)) {
             const isDefaultActive = !form.model.trim() && !selectedCatalogEntry;
@@ -3495,8 +3892,15 @@ export async function mountManagerApp(
               [t.formModelSelectDefault],
             );
             defaultBtn.addEventListener('click', () => selectModelValue(''));
+            const entryIdx = optionEntries.length;
+            defaultBtn.addEventListener('pointerenter', () => {
+              if (highlightedIdx !== entryIdx) {
+                highlightedIdx = entryIdx;
+                updatePickerHighlight();
+              }
+            });
             items.push(defaultBtn);
-            firstMatchedValue = '';
+            optionEntries.push({ value: '', btn: defaultBtn });
           }
 
           const matchedModels = filterCatalogModels(catalog.models, form.modelSearchQuery);
@@ -3515,19 +3919,45 @@ export async function mountManagerApp(
               [m.label],
             );
             optBtn.addEventListener('click', () => selectModelValue(m.id));
+            const entryIdx = optionEntries.length;
+            optBtn.addEventListener('pointerenter', () => {
+              if (highlightedIdx !== entryIdx) {
+                highlightedIdx = entryIdx;
+                updatePickerHighlight();
+              }
+            });
             items.push(optBtn);
-            if (firstMatchedValue === undefined) {
-              firstMatchedValue = m.id;
-            }
+            optionEntries.push({ value: m.id, btn: optBtn });
           }
 
           if (items.length === 0) {
+            highlightedIdx = -1;
             items.push(el('div', { className: 'model-picker-empty' }, [t.formModelSearchEmpty]));
+          } else {
+            const activeIdx = optionEntries.findIndex((e) => e.btn.getAttribute('aria-selected') === 'true');
+            highlightedIdx = !q && activeIdx >= 0 ? activeIdx : 0;
           }
           listEl.replaceChildren(...items);
+          updatePickerHighlight();
         };
 
         populateOptions();
+
+        let modelPickerLockedSide: 'bottom' | 'top' | undefined;
+        const repositionModelPicker = (): void => {
+          if (!form.modelPickerOpen) return;
+          const placement = positionFloatingPopover(triggerBtn, popover, {
+            maxHeight: 300,
+            preferredSide: modelPickerLockedSide,
+          });
+          if (placement === 'hidden') {
+            closeModelPickerPopover(false);
+            return;
+          }
+          if (!modelPickerLockedSide) {
+            modelPickerLockedSide = placement;
+          }
+        };
 
         searchInput.addEventListener('compositionstart', () => {
           modelSearchComposing = true;
@@ -3536,6 +3966,7 @@ export async function mountManagerApp(
           modelSearchComposing = false;
           form.modelSearchQuery = searchInput.value;
           populateOptions();
+          repositionModelPicker();
           flushPendingFormSync();
         });
         searchInput.addEventListener('blur', () => {
@@ -3545,29 +3976,110 @@ export async function mountManagerApp(
         searchInput.addEventListener('input', () => {
           form.modelSearchQuery = searchInput.value;
           populateOptions();
+          repositionModelPicker();
         });
         searchInput.addEventListener('keydown', (ev) => {
           if (isImeComposingKeyEvent(ev, modelSearchComposing)) {
             return;
           }
           const key = (ev as KeyboardEvent).key;
-          if (key === 'Escape') {
+          if (key === 'ArrowDown') {
+            ev.preventDefault();
+            if (optionEntries.length > 0) {
+              highlightedIdx = highlightedIdx < 0 ? 0 : (highlightedIdx + 1) % optionEntries.length;
+              updatePickerHighlight();
+            }
+          } else if (key === 'ArrowUp') {
+            ev.preventDefault();
+            if (optionEntries.length > 0) {
+              highlightedIdx = highlightedIdx < 0
+                ? optionEntries.length - 1
+                : (highlightedIdx - 1 + optionEntries.length) % optionEntries.length;
+              updatePickerHighlight();
+            }
+          } else if (key === 'Escape') {
             ev.preventDefault();
             ev.stopPropagation?.();
-            form.modelPickerOpen = false;
-            form.modelSearchQuery = '';
-            render();
+            closeModelPickerPopover(true);
           } else if (key === 'Enter') {
             ev.preventDefault();
-            if (firstMatchedValue !== undefined) {
-              selectModelValue(firstMatchedValue);
+            const picked =
+              (highlightedIdx >= 0 ? optionEntries[highlightedIdx]?.value : undefined) ??
+              optionEntries[0]?.value;
+            if (picked !== undefined) {
+              selectModelValue(picked);
             }
+          } else if (key === 'Tab') {
+            queueMicrotask(() => closeModelPickerPopover(false));
           }
         });
 
         popover.appendChild(el('div', { className: 'model-picker-search-wrap' }, [searchInput]));
         popover.appendChild(listEl);
         picker.appendChild(popover);
+
+        const pickerController: CustomSelectExternalController = {
+          close: (restoreFocus = false) => {
+            closeModelPickerPopover(restoreFocus);
+          },
+          containsTarget: (target) => {
+            if (!target) return false;
+            const tNode = target as { closest?: (sel: string) => unknown };
+            if (typeof tNode.closest === 'function') {
+              return Boolean(tNode.closest('[data-role="model-picker"]'));
+            }
+            return target === (picker as unknown) || target === (popover as unknown);
+          },
+          isInsideContainer: (container) => {
+            if (typeof container.contains === 'function') {
+              try {
+                return container.contains(picker);
+              } catch {
+                return false;
+              }
+            }
+            const withFind = container as Element & { findOne?: (pred: (n: unknown) => boolean) => unknown };
+            return Boolean(withFind.findOne?.((n) => n === picker));
+          },
+          reposition: () => repositionModelPicker(),
+        };
+        modelPickerExternalController = pickerController;
+        dropdownRegistry.registerExternalOpen(pickerController);
+
+        queueMicrotask(() => {
+          if (!form.modelPickerOpen) return;
+          showTopLayerPopover(popover);
+          repositionModelPicker();
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => {
+              if (form.modelPickerOpen) repositionModelPicker();
+            });
+          }
+          cleanupModelPickerWindowListeners?.();
+          if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            const onScroll = (ev: Event): void => {
+              if (!form.modelPickerOpen) return;
+              const tNode = ev.target as Node | null;
+              if (tNode && typeof popover.contains === 'function' && popover.contains(tNode)) return;
+              repositionModelPicker();
+            };
+            const onResize = (): void => repositionModelPicker();
+            const dialogHost = typeof triggerBtn.closest === 'function' ? triggerBtn.closest('dialog') : null;
+            const onDialogAnimEnd = (): void => {
+              if (form.modelPickerOpen) repositionModelPicker();
+            };
+            window.addEventListener('scroll', onScroll, true);
+            window.addEventListener('resize', onResize);
+            dialogHost?.addEventListener?.('animationend', onDialogAnimEnd, { once: true });
+            cleanupModelPickerWindowListeners = () => {
+              if (typeof window.removeEventListener === 'function') {
+                window.removeEventListener('scroll', onScroll, true);
+                window.removeEventListener('resize', onResize);
+              }
+              dialogHost?.removeEventListener?.('animationend', onDialogAnimEnd);
+            };
+          }
+        });
       }
 
       modelStack.appendChild(picker);
@@ -3616,30 +4128,25 @@ export async function mountManagerApp(
     grid.appendChild(el('div', { className: 'field' }, [modelHeaderRow, modelStack]));
 
     // Context Window + Thinking Effort + Speed Mode + Timeout
-    const contextSelect = el('select', {
+    const contextOptions = !caps.supportsContext
+      ? [{ value: '', label: t.formContextUnsupportedOption }]
+      : [
+          { value: '', label: t.formContextDefaultOption(caps.defaultContext) },
+          ...caps.contexts.map((cw) => ({ value: cw.value, label: cw.label })),
+          ...(form.contextWindow && !caps.contexts.some((c) => c.value === form.contextWindow)
+            ? [{ value: form.contextWindow, label: form.contextWindow }]
+            : []),
+        ];
+    const contextSelect = createCustomSelect({
+      doc,
+      registry: dropdownRegistry,
       name: 'contextWindow',
+      id: 'bot-form-context',
       disabled: !caps.supportsContext,
-    });
-    if (!caps.supportsContext) {
-      contextSelect.appendChild(el('option', { value: '' }, [t.formContextUnsupportedOption]));
-      contextSelect.value = '';
-    } else {
-      const defCtxOpt = el('option', { value: '' }, [t.formContextDefaultOption(caps.defaultContext)]);
-      if (!form.contextWindow) defCtxOpt.selected = true;
-      contextSelect.appendChild(defCtxOpt);
-      for (const cw of caps.contexts) {
-        const opt = el('option', { value: cw.value }, [cw.label]);
-        if (form.contextWindow === cw.value) opt.selected = true;
-        contextSelect.appendChild(opt);
-      }
-      if (form.contextWindow && !caps.contexts.some((c) => c.value === form.contextWindow)) {
-        const legacyCtxOpt = el('option', { value: form.contextWindow }, [form.contextWindow]);
-        legacyCtxOpt.selected = true;
-        contextSelect.appendChild(legacyCtxOpt);
-      }
-      contextSelect.value = form.contextWindow;
-      contextSelect.addEventListener('change', () => {
-        form.contextWindow = contextSelect.value;
+      value: caps.supportsContext ? form.contextWindow : '',
+      options: contextOptions,
+      onChange: (nextVal) => {
+        form.contextWindow = nextVal;
         if (selectedCatalogEntry && (selectedCatalogEntry.variantModelIds || selectedCatalogEntry.cursorParamMeta)) {
           const resolved = resolveCursorModelSelection(
             selectedCatalogEntry,
@@ -3653,12 +4160,12 @@ export async function mountManagerApp(
         }
         formStructureRev += 1;
         render();
-      });
-    }
+      },
+    });
     const contextHint = t.agentOptionHint(form.agent, 'context', caps.supportsContext);
     grid.appendChild(
-      el('label', { className: 'field' }, [
-        el('span', { className: 'field-label' }, [t.formContextLabel]),
+      el('div', { className: 'field' }, [
+        el('label', { className: 'field-label', for: 'bot-form-context' }, [t.formContextLabel]),
         contextSelect,
         el('div', { className: 'hint-box' }, [contextHint]),
       ]),
@@ -3678,30 +4185,25 @@ export async function mountManagerApp(
     grid.appendChild(el('label', { className: 'field' }, [el('span', { className: 'field-label' }, [t.formTimeoutLabel]), timeoutInput]));
 
     // Reasoning Effort & Speed Mode
-    const reasoningSelect = el('select', {
+    const reasoningOptions = !caps.supportsEffort
+      ? [{ value: '', label: t.formReasoningUnsupportedOption }]
+      : [
+          { value: '', label: t.formReasoningDefaultOption(caps.defaultEffort) },
+          ...caps.efforts.map((eff) => ({ value: eff, label: t.effortOptionLabel(eff) })),
+          ...(form.reasoningEffort && !caps.efforts.includes(form.reasoningEffort)
+            ? [{ value: form.reasoningEffort, label: t.effortOptionLabel(form.reasoningEffort) }]
+            : []),
+        ];
+    const reasoningSelect = createCustomSelect({
+      doc,
+      registry: dropdownRegistry,
       name: 'reasoningEffort',
+      id: 'bot-form-reasoning',
       disabled: !caps.supportsEffort,
-    });
-    if (!caps.supportsEffort) {
-      reasoningSelect.appendChild(el('option', { value: '' }, [t.formReasoningUnsupportedOption]));
-      reasoningSelect.value = '';
-    } else {
-      const defOpt = el('option', { value: '' }, [t.formReasoningDefaultOption(caps.defaultEffort)]);
-      if (!form.reasoningEffort) defOpt.selected = true;
-      reasoningSelect.appendChild(defOpt);
-      for (const eff of caps.efforts) {
-        const opt = el('option', { value: eff }, [t.effortOptionLabel(eff)]);
-        if (form.reasoningEffort === eff) opt.selected = true;
-        reasoningSelect.appendChild(opt);
-      }
-      if (form.reasoningEffort && !caps.efforts.includes(form.reasoningEffort)) {
-        const legacyOpt = el('option', { value: form.reasoningEffort }, [t.effortOptionLabel(form.reasoningEffort)]);
-        legacyOpt.selected = true;
-        reasoningSelect.appendChild(legacyOpt);
-      }
-      reasoningSelect.value = form.reasoningEffort;
-      reasoningSelect.addEventListener('change', () => {
-        form.reasoningEffort = reasoningSelect.value;
+      value: caps.supportsEffort ? form.reasoningEffort : '',
+      options: reasoningOptions,
+      onChange: (nextVal) => {
+        form.reasoningEffort = nextVal;
         if (selectedCatalogEntry && (selectedCatalogEntry.variantModelIds || selectedCatalogEntry.cursorParamMeta)) {
           const resolved = resolveCursorModelSelection(
             selectedCatalogEntry,
@@ -3714,41 +4216,36 @@ export async function mountManagerApp(
         }
         formStructureRev += 1;
         render();
-      });
-    }
+      },
+    });
     const reasoningHint = t.agentOptionHint(form.agent, 'reasoning', caps.supportsEffort);
     grid.appendChild(
-      el('label', { className: 'field' }, [
-        el('span', { className: 'field-label' }, [t.formReasoningLabel]),
+      el('div', { className: 'field' }, [
+        el('label', { className: 'field-label', for: 'bot-form-reasoning' }, [t.formReasoningLabel]),
         reasoningSelect,
         el('div', { className: 'hint-box' }, [reasoningHint]),
       ]),
     );
 
-    const speedSelect = el('select', {
+    const speedOptions = !caps.supportsSpeed
+      ? [{ value: '', label: t.formSpeedUnsupportedOption }]
+      : [
+          { value: '', label: t.formSpeedDefaultOption },
+          ...caps.speeds.map((sp) => ({ value: sp.value, label: t.speedOptionLabel(sp.value, sp.label) })),
+          ...(form.speedMode && !caps.speeds.some((s) => s.value === form.speedMode)
+            ? [{ value: form.speedMode, label: t.speedOptionLabel(form.speedMode, form.speedMode) }]
+            : []),
+        ];
+    const speedSelect = createCustomSelect({
+      doc,
+      registry: dropdownRegistry,
       name: 'speedMode',
+      id: 'bot-form-speed',
       disabled: !caps.supportsSpeed,
-    });
-    if (!caps.supportsSpeed) {
-      speedSelect.appendChild(el('option', { value: '' }, [t.formSpeedUnsupportedOption]));
-      speedSelect.value = '';
-    } else {
-      const defSpeedOpt = el('option', { value: '' }, [t.formSpeedDefaultOption]);
-      if (!form.speedMode) defSpeedOpt.selected = true;
-      speedSelect.appendChild(defSpeedOpt);
-      for (const sp of caps.speeds) {
-        const opt = el('option', { value: sp.value }, [t.speedOptionLabel(sp.value, sp.label)]);
-        if (form.speedMode === sp.value) opt.selected = true;
-        speedSelect.appendChild(opt);
-      }
-      if (form.speedMode && !caps.speeds.some((s) => s.value === form.speedMode)) {
-        const legacySpeedOpt = el('option', { value: form.speedMode }, [t.speedOptionLabel(form.speedMode, form.speedMode)]);
-        legacySpeedOpt.selected = true;
-        speedSelect.appendChild(legacySpeedOpt);
-      }
-      speedSelect.value = form.speedMode;
-      speedSelect.addEventListener('change', () => {
-        form.speedMode = speedSelect.value;
+      value: caps.supportsSpeed ? form.speedMode : '',
+      options: speedOptions,
+      onChange: (nextVal) => {
+        form.speedMode = nextVal;
         if (selectedCatalogEntry && (selectedCatalogEntry.variantModelIds || selectedCatalogEntry.cursorParamMeta)) {
           const resolved = resolveCursorModelSelection(
             selectedCatalogEntry,
@@ -3761,16 +4258,367 @@ export async function mountManagerApp(
         }
         formStructureRev += 1;
         render();
-      });
-    }
+      },
+    });
     const speedHint = t.agentOptionHint(form.agent, 'speed', caps.supportsSpeed);
     grid.appendChild(
-      el('label', { className: 'field' }, [
-        el('span', { className: 'field-label' }, [t.formSpeedLabel]),
+      el('div', { className: 'field' }, [
+        el('label', { className: 'field-label', for: 'bot-form-speed' }, [t.formSpeedLabel]),
         speedSelect,
         el('div', { className: 'hint-box' }, [speedHint]),
       ]),
     );
+
+    // Additional cross-engine models for important same-task fan-out
+    const addExtraBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn-xs',
+        'data-action': 'add-extra-model',
+        disabled: form.extraModels.length >= MAX_EXTRA_MODELS_PER_BOT || form.submitting,
+      },
+      [t.formAddExtraModelButton],
+    );
+    addExtraBtn.addEventListener('click', () => {
+      if (form.extraModels.length >= MAX_EXTRA_MODELS_PER_BOT) return;
+      const defaultAgent =
+        AGENT_TYPES.find((a) => a !== form.agent && !form.extraModels.some((m) => m.agent === a)) ??
+        form.agent;
+      form.extraModels.push({
+        agent: defaultAgent,
+        model: '',
+        contextWindow: '',
+        reasoningEffort: '',
+        speedMode: '',
+      });
+      form.extraModelsTouched = true;
+      formStructureRev += 1;
+      if (state.connected && !state.agentCatalogLoading[defaultAgent] && !hasSavedModels(state.agentCatalogs[defaultAgent])) {
+        ensureAgentCatalog(defaultAgent);
+      } else {
+        render();
+      }
+    });
+
+    const extraSection = el('div', { className: 'field field-full extra-models-section', 'data-role': 'extra-models-section' }, [
+      el('div', { className: 'field-label-row' }, [
+        el('span', { className: 'field-label' }, [t.formExtraModelsLabel]),
+        addExtraBtn,
+      ]),
+      el('div', { className: 'hint-box' }, [t.formExtraModelsHint(MAX_EXTRA_MODELS_PER_BOT)]),
+    ]);
+
+    if (form.extraModels.length > 0) {
+      const rowsList = el('div', { className: 'extra-models-list' });
+      form.extraModels.forEach((row, idx) => {
+        const rowCatalog = state.agentCatalogs[row.agent];
+        const pruneExtraRowIncompatibleParams = () => {
+          const entry = rowCatalog?.models.find((m) => m.id === row.model);
+          const efforts = entry?.reasoningEfforts ?? rowCatalog?.defaultReasoningEfforts ?? [];
+          if (efforts.length > 0 && row.reasoningEffort && !efforts.includes(row.reasoningEffort)) {
+            row.reasoningEffort = '';
+          }
+          const ctxChoices = entry?.contextWindows ?? rowCatalog?.defaultContextWindows ?? [];
+          const supportsCtx = Boolean(ADAPTER_CAPABILITY_MATRIX[row.agent]?.supportsContextWindow || ctxChoices.length > 0);
+          if (row.contextWindow && (!supportsCtx || (ctxChoices.length > 0 && !ctxChoices.some((c) => c.value === row.contextWindow)))) {
+            row.contextWindow = '';
+          }
+          const spdChoices = entry?.speedModes ?? rowCatalog?.defaultSpeedModes ?? [];
+          const supportsSpd = Boolean(ADAPTER_CAPABILITY_MATRIX[row.agent]?.supportsSpeedMode || spdChoices.length > 0);
+          if (row.speedMode && (!supportsSpd || (spdChoices.length > 0 && !spdChoices.some((s) => s.value === row.speedMode)))) {
+            row.speedMode = '';
+          }
+        };
+        const rowAgentSelect = createCustomSelect({
+          doc,
+          registry: dropdownRegistry,
+          name: `extraModelAgent_${idx}`,
+          id: `extra-model-agent-${idx}`,
+          dataAction: 'extra-model-agent',
+          dataIndex: String(idx),
+          value: row.agent,
+          options: AGENT_TYPES.map((ag) => ({
+            value: ag,
+            label: `${agentSummaries[ag].label} (${agentSummaries[ag].cli})`,
+          })),
+          onChange: (nextVal) => {
+            row.agent = nextVal as AgentType;
+            row.model = '';
+            row.contextWindow = '';
+            row.reasoningEffort = '';
+            row.speedMode = '';
+            form.extraModelsTouched = true;
+            formStructureRev += 1;
+            if (state.connected && !state.agentCatalogLoading[row.agent] && !hasSavedModels(state.agentCatalogs[row.agent])) {
+              ensureAgentCatalog(row.agent);
+            } else {
+              render();
+            }
+          },
+        });
+
+        const rowModelInput = el('input', {
+          type: 'text',
+          id: `extra-model-input-${idx}`,
+          name: `extraModel_${idx}`,
+          'data-action': 'extra-model-input',
+          'data-index': String(idx),
+          placeholder: t.formModelPlaceholder,
+        });
+        rowModelInput.value = row.model;
+        rowModelInput.addEventListener('input', () => {
+          row.model = rowModelInput.value;
+          form.extraModelsTouched = true;
+          syncFormPreflight();
+        });
+        rowModelInput.addEventListener('change', () => {
+          row.model = rowModelInput.value;
+          pruneExtraRowIncompatibleParams();
+          form.extraModelsTouched = true;
+          formStructureRev += 1;
+          render();
+        });
+
+        const rowControls: Array<Element> = [];
+        if (rowCatalog && rowCatalog.models.length > 0) {
+          const pickedVal = rowCatalog.models.some((m) => m.id === row.model) ? row.model : '';
+          const quickPick = createCustomSelect({
+            doc,
+            registry: dropdownRegistry,
+            name: `extraModelPick_${idx}`,
+            id: `extra-model-pick-${idx}`,
+            dataAction: 'extra-model-pick',
+            dataIndex: String(idx),
+            value: pickedVal,
+            searchable: true,
+            searchPlaceholder: t.formModelSearchPlaceholder,
+            emptyText: t.formModelSearchEmpty,
+            minMenuWidth: 260,
+            options: [
+              { value: '', label: t.formModelSelectDefault },
+              ...rowCatalog.models.map((m) => ({
+                value: m.id,
+                label: m.label,
+                title: m.id,
+                searchText: [m.id, m.label, m.provider ?? '', ...Object.values(m.variantModelIds ?? {})].join(' '),
+              })),
+            ],
+            onChange: (nextVal) => {
+              row.model = nextVal;
+              rowModelInput.value = nextVal;
+              pruneExtraRowIncompatibleParams();
+              form.extraModelsTouched = true;
+              formStructureRev += 1;
+              render();
+            },
+          });
+          rowControls.push(quickPick);
+        }
+        rowControls.push(rowModelInput);
+
+        const effortOpts =
+          rowCatalog?.models.find((m) => m.id === row.model)?.reasoningEfforts ??
+          rowCatalog?.defaultReasoningEfforts ??
+          [];
+        const rowEffortEl =
+          effortOpts.length > 0
+            ? createCustomSelect({
+                doc,
+                registry: dropdownRegistry,
+                name: `extraModelEffort_${idx}`,
+                id: `extra-model-effort-${idx}`,
+                dataAction: 'extra-model-effort',
+                dataIndex: String(idx),
+                value: row.reasoningEffort,
+                options: [
+                  { value: '', label: t.formReasoningDefaultOption() },
+                  ...effortOpts.map((eff) => ({ value: eff, label: t.effortOptionLabel(eff) })),
+                  ...(row.reasoningEffort && !effortOpts.includes(row.reasoningEffort)
+                    ? [{ value: row.reasoningEffort, label: row.reasoningEffort }]
+                    : []),
+                ],
+                onChange: (nextVal) => {
+                  row.reasoningEffort = nextVal;
+                  form.extraModelsTouched = true;
+                  syncFormPreflight();
+                },
+              })
+            : (() => {
+                const inp = el('input', {
+                  type: 'text',
+                  id: `extra-model-effort-${idx}`,
+                  name: `extraModelEffort_${idx}`,
+                  placeholder: 'high / xhigh',
+                });
+                inp.value = row.reasoningEffort;
+                inp.addEventListener('input', () => {
+                  row.reasoningEffort = inp.value;
+                  form.extraModelsTouched = true;
+                  syncFormPreflight();
+                });
+                return inp;
+              })();
+
+        const removeBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-xs btn-ghost btn-danger-outline',
+            'data-action': 'remove-extra-model',
+            'data-index': String(idx),
+            'aria-label': t.formRemoveExtraModelAria(idx + 1),
+          },
+          ['×'],
+        );
+        removeBtn.addEventListener('click', () => {
+          form.extraModels.splice(idx, 1);
+          form.extraModelsTouched = true;
+          formStructureRev += 1;
+          render();
+        });
+
+        const rowCatalogEntry = rowCatalog?.models.find((m) => m.id === row.model);
+        const contextChoices = rowCatalogEntry?.contextWindows ?? rowCatalog?.defaultContextWindows ?? [];
+        const supportsRowContext =
+          ADAPTER_CAPABILITY_MATRIX[row.agent]?.supportsContextWindow ||
+          contextChoices.length > 0 ||
+          Boolean(row.contextWindow);
+        const rowContextField = supportsRowContext
+          ? (() => {
+              if (contextChoices.length > 0) {
+                return createCustomSelect({
+                  doc,
+                  registry: dropdownRegistry,
+                  name: `extraModelContext_${idx}`,
+                  id: `extra-model-context-${idx}`,
+                  dataAction: 'extra-model-context',
+                  dataIndex: String(idx),
+                  value: row.contextWindow,
+                  options: [
+                    { value: '', label: t.formContextDefaultOption() },
+                    ...contextChoices.map((cw) => ({ value: cw.value, label: cw.label })),
+                    ...(row.contextWindow && !contextChoices.some((c) => c.value === row.contextWindow)
+                      ? [{ value: row.contextWindow, label: row.contextWindow }]
+                      : []),
+                  ],
+                  onChange: (nextVal) => {
+                    row.contextWindow = nextVal;
+                    form.extraModelsTouched = true;
+                    syncFormPreflight();
+                  },
+                });
+              }
+              const inp = el('input', {
+                type: 'text',
+                id: `extra-model-context-${idx}`,
+                name: `extraModelContext_${idx}`,
+                placeholder: '200k / 1m',
+              });
+              inp.value = row.contextWindow;
+              inp.addEventListener('input', () => {
+                row.contextWindow = inp.value;
+                form.extraModelsTouched = true;
+                syncFormPreflight();
+              });
+              return inp;
+            })()
+          : null;
+
+        const speedChoices = rowCatalogEntry?.speedModes ?? rowCatalog?.defaultSpeedModes ?? [];
+        const supportsRowSpeed =
+          ADAPTER_CAPABILITY_MATRIX[row.agent]?.supportsSpeedMode ||
+          speedChoices.length > 0 ||
+          Boolean(row.speedMode);
+        const rowSpeedField = supportsRowSpeed
+          ? (() => {
+              if (speedChoices.length > 0) {
+                return createCustomSelect({
+                  doc,
+                  registry: dropdownRegistry,
+                  name: `extraModelSpeed_${idx}`,
+                  id: `extra-model-speed-${idx}`,
+                  dataAction: 'extra-model-speed',
+                  dataIndex: String(idx),
+                  value: row.speedMode,
+                  options: [
+                    { value: '', label: t.formSpeedDefaultOption },
+                    ...speedChoices.map((sp) => ({
+                      value: sp.value,
+                      label: t.speedOptionLabel(sp.value, sp.label),
+                    })),
+                    ...(row.speedMode && !speedChoices.some((s) => s.value === row.speedMode)
+                      ? [{ value: row.speedMode, label: row.speedMode }]
+                      : []),
+                  ],
+                  onChange: (nextVal) => {
+                    row.speedMode = nextVal;
+                    form.extraModelsTouched = true;
+                    syncFormPreflight();
+                  },
+                });
+              }
+              const inp = el('input', {
+                type: 'text',
+                id: `extra-model-speed-${idx}`,
+                name: `extraModelSpeed_${idx}`,
+                placeholder: 'default / priority',
+              });
+              inp.value = row.speedMode;
+              inp.addEventListener('input', () => {
+                row.speedMode = inp.value;
+                form.extraModelsTouched = true;
+                syncFormPreflight();
+              });
+              return inp;
+            })()
+          : null;
+
+        rowsList.appendChild(
+          el('div', { className: 'extra-model-row', 'data-index': String(idx) }, [
+            el('div', { className: 'extra-model-row-head' }, [
+              el('span', { className: 'extra-model-index' }, [`#${idx + 2}`]),
+              removeBtn,
+            ]),
+            el('div', { className: 'extra-model-fields' }, [
+              el('div', { className: 'field' }, [
+                el('label', { className: 'field-label', for: `extra-model-agent-${idx}` }, [t.formExtraModelAgentLabel]),
+                rowAgentSelect,
+              ]),
+              el('div', { className: 'field' }, [
+                el('label', {
+                  className: 'field-label',
+                  for: rowCatalog && rowCatalog.models.length > 0 ? `extra-model-pick-${idx}` : `extra-model-input-${idx}`,
+                }, [t.formExtraModelIdLabel]),
+                el('div', { className: 'model-control-stack' }, rowControls),
+              ]),
+              el('div', { className: 'field' }, [
+                el('label', { className: 'field-label', for: `extra-model-effort-${idx}` }, [t.formExtraModelEffortLabel]),
+                rowEffortEl,
+              ]),
+              ...(rowContextField
+                ? [
+                    el('div', { className: 'field' }, [
+                      el('label', { className: 'field-label', for: `extra-model-context-${idx}` }, [t.formExtraModelContextLabel]),
+                      rowContextField,
+                    ]),
+                  ]
+                : []),
+              ...(rowSpeedField
+                ? [
+                    el('div', { className: 'field' }, [
+                      el('label', { className: 'field-label', for: `extra-model-speed-${idx}` }, [t.formExtraModelSpeedLabel]),
+                      rowSpeedField,
+                    ]),
+                  ]
+                : []),
+            ]),
+          ]),
+        );
+      });
+      extraSection.appendChild(rowsList);
+    }
+    grid.appendChild(extraSection);
 
     // Extra CLI Args
     const extraArgsInput = el('input', {
@@ -3921,15 +4769,24 @@ export async function mountManagerApp(
       formEl.appendChild(el('div', { className: 'banner banner-error', role: 'alert' }, [resolveText(test.error, t)]));
     }
 
-    const botSelect = el('select', { name: 'testBotId' });
-    for (const bot of state.bots) {
-      const opt = el('option', { value: bot.id }, [`${bot.name} (${bot.agent} · ${bot.permissionMode})`]);
-      if (bot.id === test.botId) opt.selected = true;
-      botSelect.appendChild(opt);
-    }
-    botSelect.value = test.botId;
-    botSelect.addEventListener('change', () => {
-      test.botId = botSelect.value;
+    const botSelect = createCustomSelect({
+      doc,
+      registry: dropdownRegistry,
+      name: 'testBotId',
+      id: 'test-bot-id',
+      value: test.botId,
+      options: state.bots.map((bot) => ({
+        value: bot.id,
+        label: `${bot.name} (${bot.agent} · ${bot.permissionMode})`,
+      })),
+      onChange: (nextVal) => {
+        test.botId = nextVal;
+        const nextBot = state.bots.find((b) => b.id === test.botId);
+        if (!nextBot?.extraModels?.length) {
+          test.multiModel = false;
+        }
+        render();
+      },
     });
 
     const taskInput = el('textarea', {
@@ -3953,9 +4810,26 @@ export async function mountManagerApp(
       test.cwd = cwdInput.value;
     });
 
-    formEl.appendChild(el('label', { className: 'field' }, [el('span', { className: 'field-label' }, [t.testTargetBotLabel]), botSelect]));
+    formEl.appendChild(
+      el('div', { className: 'field' }, [
+        el('label', { className: 'field-label', for: 'test-bot-id' }, [t.testTargetBotLabel]),
+        botSelect,
+      ]),
+    );
     formEl.appendChild(el('label', { className: 'field' }, [el('span', { className: 'field-label' }, [t.testTaskLabel]), taskInput]));
     formEl.appendChild(el('label', { className: 'field' }, [el('span', { className: 'field-label' }, [t.testCwdLabel]), cwdInput]));
+
+    const selectedTestBot = state.bots.find((b) => b.id === test.botId);
+    if (selectedTestBot?.extraModels?.length) {
+      const mmCheck = el('input', { type: 'checkbox', name: 'testMultiModel' });
+      mmCheck.checked = Boolean(test.multiModel);
+      mmCheck.addEventListener('change', () => {
+        test.multiModel = mmCheck.checked;
+      });
+      formEl.appendChild(
+        el('label', { className: 'checkbox-field' }, [mmCheck, el('span', {}, [t.testMultiModelLabel])]),
+      );
+    }
 
     const actions = el('div', { className: 'form-actions' }, [
       el('button', {
@@ -3989,6 +4863,32 @@ export async function mountManagerApp(
       }
       resultChildren.push(el('pre', { className: 'output-pre' }, [r.output || t.noOutputText]));
       formEl.appendChild(el('div', { className: 'test-result' }, resultChildren));
+    }
+
+    if (test.multiModelResult) {
+      const mm = test.multiModelResult;
+      const rows = mm.runs.map((item) =>
+        el('div', { className: 'test-mm-row' }, [
+          el('div', { className: 'badge-row' }, [
+            badge(item.modelProfileKey, 'info'),
+            badge(t.runStatusLabels[item.status] ?? item.status, `status-${item.status}`),
+            badge(`${item.durationMs}ms`, 'neutral'),
+            ...(item.diffPatchPath ? [badge(t.liveSkipMergeBadge, 'neutral')] : []),
+          ]),
+          ...(item.diffPatchPath ? [el('div', { className: 'meta-line' }, [`${t.liveDiffPatchLabel}: ${item.diffPatchPath}`])] : []),
+          el('pre', { className: 'output-pre' }, [item.handoff?.summary || item.output || item.error || t.noOutputText]),
+        ]),
+      );
+      formEl.appendChild(
+        el('div', { className: 'test-result test-multimodel-summary' }, [
+          el('div', { className: 'badge-row' }, [
+            badge(t.runStatusLabels[mm.status] ?? mm.status, `status-${mm.status}`),
+            badge(`${mm.runs.length} models`, 'info'),
+            ...(mm.skipMerge ? [badge(t.liveSkipMergeBadge, 'neutral')] : []),
+          ]),
+          ...rows,
+        ]),
+      );
     }
 
     return formEl;
@@ -4116,6 +5016,7 @@ export async function mountManagerApp(
           badge(bot.enabled ? t.botEnabledBadge : t.botPausedBadge, bot.enabled ? 'enabled' : 'paused'),
           badge(bot.agent, 'agent'),
           badge(bot.permissionMode, 'mode'),
+          ...(bot.extraModels?.length ? [badge(t.botMultiModelBadge(bot.extraModels.length), 'multimodel')] : []),
         ]),
         el('p', { className: 'routing-preview' }, [bot.routingPrompt]),
       ]);
@@ -4125,6 +5026,9 @@ export async function mountManagerApp(
       if (bot.contextWindow) metaParts.push(t.botMetaContext(bot.contextWindow));
       if (bot.reasoningEffort) metaParts.push(t.botMetaEffort(bot.reasoningEffort));
       if (bot.speedMode) metaParts.push(t.botMetaSpeed(bot.speedMode));
+      if (bot.extraModels?.length) {
+        metaParts.push(t.botMetaExtraModels(bot.extraModels.map((m) => formatModelProfileLabel(m))));
+      }
       if (bot.timeoutMs !== undefined) metaParts.push(t.botMetaTimeout(bot.timeoutMs));
       if (bot.extraArgs && bot.extraArgs.length > 0) metaParts.push(t.botMetaArgs(bot.extraArgs.length));
       if (metaParts.length > 0) {
@@ -4560,6 +5464,9 @@ export async function mountManagerApp(
     }
     if (nextId) {
       pendingPromoteLockedRunId = nextId;
+    } else {
+      streamAutoFollow = true;
+      streamScrollByKey.delete('__all__');
     }
     if (hotSwapOpenForRunId && hotSwapOpenForRunId !== nextId) {
       hotSwapOpenForRunId = null;
@@ -4572,7 +5479,7 @@ export async function mountManagerApp(
   function selectStreamFilterRun(runId: string | null, promoteSpotlight = false): void {
     const prevKey = streamFilterRunId ?? '__all__';
     const viewport = livePanel?.querySelector?.<HTMLElement>('.flow-stream-viewport');
-    if (viewport && typeof viewport.scrollTop === 'number') {
+    if (viewport && typeof viewport.scrollTop === 'number' && prevKey !== '__all__') {
       streamScrollByKey.set(prevKey, viewport.scrollTop);
     }
     streamFilterRunId = runId;
@@ -4580,6 +5487,8 @@ export async function mountManagerApp(
       pendingPromoteLockedRunId = runId;
     } else if (!runId) {
       pendingPromoteLockedRunId = null;
+      streamAutoFollow = true;
+      streamScrollByKey.delete('__all__');
     }
     if (selectedLiveRunId && selectedLiveRunId !== runId) {
       selectedLiveRunId = runId;
@@ -4588,15 +5497,28 @@ export async function mountManagerApp(
     repaintLive(0, false, false, false);
   }
 
-  function closeLiveNodePopover(restoreFocus = false): void {
-    const prevId = selectedLiveRunId;
-    if (!prevId) return;
+  function clearLiveRunPin(restoreFocus = false): void {
+    const prevSelectedId = selectedLiveRunId;
+    if (!prevSelectedId && !streamFilterRunId && streamAutoFollow) return;
+    const prevKey = streamFilterRunId ?? '__all__';
+    const viewport = livePanel?.querySelector?.<HTMLElement>('.flow-stream-viewport');
+    if (viewport && typeof viewport.scrollTop === 'number' && prevKey !== '__all__') {
+      streamScrollByKey.set(prevKey, viewport.scrollTop);
+    }
     selectedLiveRunId = null;
+    streamFilterRunId = null;
+    pendingPromoteLockedRunId = null;
+    streamAutoFollow = true;
+    streamScrollByKey.delete('__all__');
     resetPopoverPositionState();
     hotSwapOpenForRunId = null;
     hotSwapTask = '';
     repaintLive(0, false, false, false);
-    if (restoreFocus) restoreLiveControlFocus(liveNodeFocusKey(prevId));
+    if (restoreFocus && prevSelectedId) restoreLiveControlFocus(liveNodeFocusKey(prevSelectedId));
+  }
+
+  function closeLiveNodePopover(restoreFocus = false): void {
+    clearLiveRunPin(restoreFocus);
   }
 
   function buildFlowArrowDefs(documentRef: Document): SVGElement {
@@ -5854,10 +6776,6 @@ export async function mountManagerApp(
   }
 
   function clearTelemetryTimers(): void {
-    if (telemetryRotateTimer !== undefined) {
-      clearTimeout(telemetryRotateTimer);
-      telemetryRotateTimer = undefined;
-    }
     if (telemetryAnimClearTimer !== undefined) {
       clearTimeout(telemetryAnimClearTimer);
       telemetryAnimClearTimer = undefined;
@@ -5866,21 +6784,62 @@ export async function mountManagerApp(
       clearTimeout(telemetryBridgeFollowTimer);
       telemetryBridgeFollowTimer = undefined;
     }
+    if (telemetryFlipTimer !== undefined) {
+      clearTimeout(telemetryFlipTimer);
+      telemetryFlipTimer = undefined;
+    }
+    if (telemetryFlipPlayRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(telemetryFlipPlayRafId);
+      telemetryFlipPlayRafId = null;
+    }
+    if (telemetryBridgeFlipRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(telemetryBridgeFlipRafId);
+      telemetryBridgeFlipRafId = null;
+    }
+  }
+
+  function isStreamEventVisible(ev: RunStreamEvent): boolean {
+    return streamMode !== 'dialogue'
+      || ev.kind === 'task'
+      || ev.kind === 'message'
+      || ev.kind === 'handoff'
+      || ev.kind === 'error';
+  }
+
+  function latestVisibleStreamEvent(runId: string): RunStreamEvent | undefined {
+    const events = streamEventsByRun.get(runId);
+    if (!events?.length) return undefined;
+    let latest: RunStreamEvent | undefined;
+    for (const ev of events) {
+      if (!isStreamEventVisible(ev)) continue;
+      if (!latest) {
+        latest = ev;
+        continue;
+      }
+      const timeCmp = compareRunTime(ev.at, latest.at);
+      if (timeCmp > 0 || (timeCmp === 0 && ev.seq > latest.seq)) {
+        latest = ev;
+      }
+    }
+    return latest;
   }
 
   function buildRunActivitySignature(run: BotRunRecord): string {
-    const events = streamEventsByRun.get(run.runId);
-    const lastEv = events && events.length > 0 ? events[events.length - 1] : undefined;
-    const tel = run.telemetry;
-    return [
-      run.status,
-      run.lastActivityAt ?? '',
-      run.lastProgress ?? '',
-      tel?.throughSeq ?? 0,
-      tel?.totalToolCalls ?? 0,
-      tel?.usage?.totalTokens ?? 0,
-      lastEv ? `${lastEv.seq}:${lastEv.at}:${lastEv.messageId ?? ''}:${lastEv.text.length}` : '',
-    ].join('|');
+    const lastEv = latestVisibleStreamEvent(run.runId);
+    return lastEv ? `${lastEv.seq}:${lastEv.at}:${lastEv.messageId ?? ''}:${lastEv.text.length}` : '';
+  }
+
+  function buildRunActivityTimeMs(run: BotRunRecord): number {
+    const lastEv = latestVisibleStreamEvent(run.runId);
+    return lastEv ? Date.parse(lastEv.at) || 0 : 0;
+  }
+
+  function rebaselineTelemetrySpotlight(): void {
+    for (const run of state.liveRuns) {
+      if (telemetrySpotlight.activitySigByRun.has(run.runId)) {
+        telemetrySpotlight.activitySigByRun.set(run.runId, buildRunActivitySignature(run));
+      }
+    }
   }
 
   function measurePopoverStageAndNode(
@@ -5984,6 +6943,7 @@ export async function mountManagerApp(
     setAttrIfChanged(popover, 'style', style);
     setAttrIfChanged(popover, 'data-popover-side', pos?.side ?? 'inline');
     setAttrIfChanged(popover, 'data-popover-dragged', pos?.side === 'dragged' ? 'true' : 'false');
+    dropdownRegistry.repositionOpen();
   }
 
   function positionFlowNodePopover(
@@ -6114,7 +7074,14 @@ export async function mountManagerApp(
           ]
         : []),
       ...(run.mergeStatus
-        ? [badge(t.mergeStatusLabels[run.mergeStatus] ?? run.mergeStatus, mergeBadgeVariant)]
+        ? [
+            badge(
+              run.mergeStatus === 'skipped' && run.diffPatchPath
+                ? t.liveSkipMergeBadge
+                : t.mergeStatusLabels[run.mergeStatus] ?? run.mergeStatus,
+              run.mergeStatus === 'skipped' && run.diffPatchPath ? 'info' : mergeBadgeVariant,
+            ),
+          ]
         : []),
       ...(run.supersededByRunId ? [badge(t.supersededBadge, 'superseded')] : []),
       ...(run.slotId ? [badge(run.slotId.slice(0, 14), 'neutral')] : []),
@@ -6197,20 +7164,23 @@ export async function mountManagerApp(
           ? enabledBots
           : [{ id: run.botId, name: run.botName } as BotConfig, ...enabledBots];
         const selectedBotId = hotSwapBotId || run.botId;
-        const botSelect = el(
-          'select',
-          {
-            className: 'input input-sm',
-            'data-action': 'hotswap-bot',
-            'aria-label': t.hotSwapTargetBotLabel,
-            disabled: hotSwapPending,
+        const hotSwapBotSelectId = `hotswap-bot-${run.runId}`;
+        const botSelect = createCustomSelect({
+          doc,
+          registry: dropdownRegistry,
+          id: hotSwapBotSelectId,
+          triggerClassName: 'zg-select-trigger-sm',
+          dataAction: 'hotswap-bot',
+          ariaLabel: t.hotSwapTargetBotLabel,
+          disabled: hotSwapPending,
+          value: selectedBotId,
+          options: optionsList.map((b) => ({
+            value: b.id,
+            label: `${b.name} (${b.id})`,
+          })),
+          onChange: (nextVal) => {
+            hotSwapBotId = nextVal;
           },
-          optionsList.map((b) =>
-            el('option', { value: b.id, selected: b.id === selectedBotId }, [`${b.name} (${b.id})`]),
-          ),
-        ) as HTMLSelectElement;
-        botSelect.addEventListener('change', () => {
-          hotSwapBotId = botSelect.value;
         });
 
         const taskInput = el('input', {
@@ -6252,8 +7222,8 @@ export async function mountManagerApp(
 
         body.push(
           el('div', { className: 'flow-hotswap-form' }, [
-            el('label', { className: 'flow-hotswap-row' }, [
-              el('span', { className: 'flow-popover-label' }, [t.hotSwapTargetBotLabel]),
+            el('div', { className: 'flow-hotswap-row' }, [
+              el('label', { className: 'flow-popover-label', for: hotSwapBotSelectId }, [t.hotSwapTargetBotLabel]),
               botSelect,
             ]),
             taskInput,
@@ -6358,6 +7328,25 @@ export async function mountManagerApp(
       body.push(el('div', { className: 'flow-popover-section flow-popover-result' }, resultChildren));
     }
 
+    if (run.diffPatchPath || run.changedFiles?.length) {
+      const diffChildren: Array<Element | string | null> = [
+        el('div', { className: 'flow-popover-label' }, [
+          t.liveDiffPatchLabel,
+          ...(run.mergeStatus === 'skipped' ? [badge(t.liveSkipMergeBadge, 'info')] : []),
+        ]),
+      ];
+      if (run.diffPatchPath) {
+        diffChildren.push(el('p', { className: 'flow-popover-sub' }, [run.diffPatchPath]));
+      }
+      if (run.changedFiles?.length) {
+        diffChildren.push(el('div', { className: 'flow-popover-label' }, [t.liveChangedFilesLabel(run.changedFiles.length)]));
+        const fileItems = run.changedFiles.slice(0, 8).map((f) => el('li', {}, [truncateText(f, 160)]));
+        if (run.changedFiles.length > 8) fileItems.push(el('li', {}, [`+${run.changedFiles.length - 8}`]));
+        diffChildren.push(el('ul', { className: 'flow-popover-list' }, fileItems));
+      }
+      body.push(el('div', { className: 'flow-popover-section flow-popover-diff' }, diffChildren));
+    }
+
     if (run.task.trim()) {
       body.push(el('div', { className: 'flow-popover-section flow-popover-task' }, [
         el('div', { className: 'flow-popover-label' }, [t.live.popoverTaskLabel]),
@@ -6380,6 +7369,7 @@ export async function mountManagerApp(
     if (!run) {
       selectedLiveRunId = null;
       resetPopoverPositionState();
+      dropdownRegistry.closeInside(stage, false);
       syncElementChildren(stage, [scroller]);
       return;
     }
@@ -6398,11 +7388,13 @@ export async function mountManagerApp(
           hotSwapOpenForRunId = null;
           hotSwapTask = '';
         }
+        dropdownRegistry.closeInside(popover, false);
         const content = buildPopoverContent(t, run, slotOf, runningInTree);
         popover.replaceChildren(...content);
       }
     } else {
       isFreshPopover = true;
+      dropdownRegistry.closeInside(stage, false);
       if (popoverManualPos && popoverManualPos.runId !== run.runId) {
         popoverManualPos = null;
       }
@@ -6496,16 +7488,28 @@ export async function mountManagerApp(
     const stepsText = tel?.steps?.partial ? `${stepsVal}*` : String(stepsVal);
     const tools = normalizeDisplayTools(tel?.tools ?? []);
     const totalToolCalls = tel?.totalToolCalls ?? 0;
-    const runningTool = tools.find((item) => item.running > 0);
+    const isRunActive = run.status === 'running';
+    const runningTool = isRunActive ? tools.find((item) => item.running > 0) : undefined;
     const errorTotal = tools.reduce((sum, item) => sum + item.errors, 0);
+    const isAbnormalTerminal =
+      run.status === 'cancelled' ||
+      run.status === 'failed' ||
+      run.status === 'timeout' ||
+      run.status === 'denied';
     const toolStatusLabel = runningTool
       ? t.live.toolsRunningNote
       : errorTotal > 0
         ? t.live.toolsErrorCount(errorTotal)
         : tools.length > 0
-          ? t.live.toolsAllOk
+          ? (isAbnormalTerminal ? t.live.toolsNoErrors : t.live.toolsAllOk)
           : '';
-    const toolStatusClass = runningTool ? 'is-running' : errorTotal > 0 ? 'is-error' : 'is-ok';
+    const toolStatusClass = runningTool
+      ? 'is-running'
+      : errorTotal > 0
+        ? 'is-error'
+        : isAbnormalTerminal
+          ? 'is-muted'
+          : 'is-ok';
     const modelHintText = [modelLabel ?? t.live.cliDefaultModel, effortLabel].filter(Boolean).join(' · ');
     const modelHintTitle = [
       modelLabel ?? t.live.cliDefaultModel,
@@ -6556,7 +7560,8 @@ export async function mountManagerApp(
 
     const toolsListEl = isToolsExpanded
       ? el('div', { className: 'tc-tools-list' }, tools.slice(0, 8).map((tool) => {
-          const chipClass = tool.running > 0
+          const isToolRunning = isRunActive && tool.running > 0;
+          const chipClass = isToolRunning
             ? 'tc-tool-chip is-running'
             : tool.errors > 0
               ? 'tc-tool-chip is-error'
@@ -6564,7 +7569,7 @@ export async function mountManagerApp(
                 ? 'tc-tool-chip is-handoff'
                 : 'tc-tool-chip';
           return el('span', { className: chipClass }, [
-            tool.running > 0 ? '● ' : '',
+            isToolRunning ? '● ' : '',
             tool.name,
             el('span', { className: 'tc-tool-cnt' }, [`×${tool.count}`]),
           ]);
@@ -6619,7 +7624,9 @@ export async function mountManagerApp(
             stepsText,
             el('span', { className: 'tc-m-unit' }, [stepsUnit]),
           ]),
-          el('div', { className: 'tc-m-sub' }, [stepStatusText]),
+          el('div', { className: 'tc-m-sub tc-m-status-row' }, [
+            el('span', { className: `tc-status-pill flow-status-${run.status}`, title: stepStatusText }, [stepStatusText]),
+          ]),
         ]),
       ]),
       el('div', { className: 'tc-tools-wrap' }, [
@@ -6662,18 +7669,6 @@ export async function mountManagerApp(
     }, 650);
   }
 
-  function scheduleTelemetryRotateTimer(delayMs: number | null): void {
-    if (telemetryRotateTimer !== undefined) {
-      clearTimeout(telemetryRotateTimer);
-      telemetryRotateTimer = undefined;
-    }
-    if (delayMs === null || tornDown || state.view !== 'live') return;
-    telemetryRotateTimer = setTimeout(() => {
-      telemetryRotateTimer = undefined;
-      advanceTelemetrySpotlightTick();
-    }, Math.max(0, delayMs));
-  }
-
   function applyTelemetryGridResult(
     sectionEl: HTMLElement,
     t: UiMessages,
@@ -6682,6 +7677,26 @@ export async function mountManagerApp(
     result: ReturnType<typeof syncTelemetrySpotlight>,
     lockedRunId: string | null,
   ): void {
+    let gridEl = sectionEl.querySelector<HTMLElement>('.flow-telemetry-grid');
+    const allowMotion = !prefersReducedMotion();
+
+    // FLIP First: capture current visual positions and existing DOM cards (supports mid-flight retargeting & DOM reuse).
+    const firstRects = new Map<string, { left: number; top: number }>();
+    const existingCardsById = new Map<string, HTMLElement>();
+    if (gridEl) {
+      for (const existingCard of Array.from(gridEl.querySelectorAll<HTMLElement>('.flow-telemetry-card'))) {
+        const rid = existingCard.getAttribute('data-run-id');
+        if (!rid) continue;
+        existingCardsById.set(rid, existingCard);
+        if (allowMotion && typeof existingCard.getBoundingClientRect === 'function') {
+          const rect = existingCard.getBoundingClientRect();
+          if (rect && Number.isFinite(rect.left) && Number.isFinite(rect.top)) {
+            firstRects.set(rid, { left: rect.left, top: rect.top });
+          }
+        }
+      }
+    }
+
     const children: HTMLElement[] = [];
     const totalCount = result.orderedRuns.length;
 
@@ -6695,15 +7710,34 @@ export async function mountManagerApp(
         ]));
       }
       const slotIndex = result.slotIndexByRunId.get(run.runId) ?? null;
-      const animKind = result.recentSwap && result.recentSwap.runId === run.runId ? result.recentSwap.kind : null;
-      children.push(buildTelemetryCard(run, t, slotOf, {
+      const rawAnimKind = result.recentSwap && result.recentSwap.runId === run.runId ? result.recentSwap.kind : null;
+      // Existing cards moving positions use FLIP transform glide instead of conflicting keyframe transform animations.
+      const animKind = rawAnimKind === 'swap' && firstRects.has(run.runId) ? null : rawAnimKind;
+      const nextCard = buildTelemetryCard(run, t, slotOf, {
         slotIndex,
         isLocked: lockedRunId === run.runId,
         animKind,
-      }));
+      });
+      const existingCard = existingCardsById.get(run.runId);
+      if (existingCard) {
+        const wasFlipMoving = existingCard.className.includes('is-flip-moving');
+        const wasFlipPromoted = existingCard.className.includes('is-flip-promoted');
+        if (existingCard.className !== nextCard.className) {
+          existingCard.className = nextCard.className;
+        }
+        if (wasFlipMoving) setFlowClassFlag(existingCard, 'is-flip-moving', true);
+        if (wasFlipPromoted) setFlowClassFlag(existingCard, 'is-flip-promoted', true);
+        for (const attr of ['data-live-focus', 'data-spotlight-slot', 'data-spotlight-locked', 'aria-pressed'] as const) {
+          const val = nextCard.getAttribute(attr);
+          if (val !== null) setAttrIfChanged(existingCard, attr, val);
+        }
+        existingCard.replaceChildren(...Array.from(nextCard.children));
+        children.push(existingCard);
+      } else {
+        children.push(nextCard);
+      }
     }
 
-    let gridEl = sectionEl.querySelector<HTMLElement>('.flow-telemetry-grid');
     if (gridEl) {
       gridEl.replaceChildren(...children);
       if (sectionEl.children.length !== 1 || sectionEl.children[0] !== gridEl) {
@@ -6718,27 +7752,105 @@ export async function mountManagerApp(
     if (result.recentSwap) {
       scheduleTelemetryAnimClear(gridEl);
     }
-    scheduleTelemetryRotateTimer(result.nextDelayMs);
-  }
 
-  function advanceTelemetrySpotlightTick(): void {
-    if (tornDown || state.view !== 'live' || !livePanel) return;
-    const isAllProjects = state.focus.projectScope === ALL_PROJECTS && state.trees.length > 0;
-    const tree = !isAllProjects ? buildRunTrees(state.liveRuns)[0] : undefined;
-    const sectionEl = livePanel.querySelector<HTMLElement>('.flow-telemetry-section');
-    if (!tree || !sectionEl) return;
+    const movedCards: Array<{ card: HTMLElement; dy: number; promoted: boolean }> = [];
+    if (allowMotion && firstRects.size > 0) {
+      for (const card of Array.from(gridEl.querySelectorAll<HTMLElement>('.flow-telemetry-card'))) {
+        const rid = card.getAttribute('data-run-id');
+        if (!rid) continue;
+        const first = firstRects.get(rid);
+        if (!first || typeof card.getBoundingClientRect !== 'function' || !card.style) continue;
+        const last = card.getBoundingClientRect();
+        if (!last || !Number.isFinite(last.left) || !Number.isFinite(last.top)) continue;
+        const dx = first.left - last.left;
+        const dy = first.top - last.top;
+        if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) continue;
 
-    const slots = assignAvatarSlots(state.bots);
-    const slotOf = (id: string) => slots.get(id) ?? slotForUnknown(id);
-    const lockedRunId = streamFilterRunId ?? selectedLiveRunId;
-    const result = stepTelemetrySpotlight(telemetrySpotlight, {
-      runs: tree.runs,
-      lockedRunId,
-      nowMs: Date.now(),
-    });
-    applyTelemetryGridResult(sectionEl, getMessages(state.locale), tree, slotOf, result, lockedRunId);
-    scheduleDialogueBridgeSync();
-    if (result.swapped) {
+        const promoted = Boolean(
+          (result.recentSwap?.kind === 'swap' && result.recentSwap.runId === rid) || dy > 1,
+        );
+        setFlowClassFlag(card, 'is-flip-moving', true);
+        setFlowClassFlag(card, 'is-flip-promoted', promoted);
+        card.style.transition = 'none';
+        card.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+        movedCards.push({ card, dy, promoted });
+      }
+    }
+
+    if (movedCards.length > 0) {
+      if (telemetryFlipTimer !== undefined) {
+        clearTimeout(telemetryFlipTimer);
+        telemetryFlipTimer = undefined;
+      }
+      if (telemetryFlipPlayRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(telemetryFlipPlayRafId);
+        telemetryFlipPlayRafId = null;
+      }
+      if (telemetryBridgeFlipRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(telemetryBridgeFlipRafId);
+        telemetryBridgeFlipRafId = null;
+      }
+      // Force single layout reflow so inverted transform commits before transitioning to identity.
+      void gridEl.offsetHeight;
+      const cleanupMoved = (card: HTMLElement) => {
+        setFlowClassFlag(card, 'is-flip-moving', false);
+        setFlowClassFlag(card, 'is-flip-promoted', false);
+        if (card.style) {
+          card.style.transition = '';
+          card.style.transform = '';
+        }
+      };
+      const startPlay = () => {
+        if (tornDown) return;
+        for (const { card } of movedCards) {
+          if (card.style) {
+            card.style.transition = '';
+            card.style.transform = '';
+          }
+          if (typeof card.addEventListener === 'function') {
+            const onEnd = (ev: Event) => {
+              const prop = (ev as TransitionEvent).propertyName;
+              if (prop && prop !== 'transform') return;
+              if (typeof card.removeEventListener === 'function') {
+                card.removeEventListener('transitionend', onEnd);
+              }
+              cleanupMoved(card);
+            };
+            card.addEventListener('transitionend', onEnd);
+          }
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        telemetryFlipPlayRafId = requestAnimationFrame(() => {
+          if (tornDown) {
+            telemetryFlipPlayRafId = null;
+            return;
+          }
+          telemetryFlipPlayRafId = requestAnimationFrame(() => {
+            telemetryFlipPlayRafId = null;
+            startPlay();
+          });
+        });
+        const glideEndAt = Date.now() + 500;
+        const stepBridge = () => {
+          telemetryBridgeFlipRafId = null;
+          if (tornDown || state.view !== 'live') return;
+          syncDialogueBridge();
+          if (Date.now() < glideEndAt) {
+            telemetryBridgeFlipRafId = requestAnimationFrame(stepBridge);
+          }
+        };
+        telemetryBridgeFlipRafId = requestAnimationFrame(stepBridge);
+      } else {
+        startPlay();
+      }
+      telemetryFlipTimer = setTimeout(() => {
+        telemetryFlipTimer = undefined;
+        if (tornDown) return;
+        for (const { card } of movedCards) cleanupMoved(card);
+        if (state.view === 'live') scheduleDialogueBridgeSync();
+      }, 520);
+    } else if (result.swapped) {
       if (telemetryBridgeFollowTimer !== undefined) {
         clearTimeout(telemetryBridgeFollowTimer);
       }
@@ -6751,8 +7863,10 @@ export async function mountManagerApp(
 
   function syncTelemetrySection(sectionEl: HTMLElement, t: UiMessages, tree: RunTree, slotOf: (id: string) => number): void {
     const activityByRun = new Map<string, string>();
+    const activityTimeByRun = new Map<string, number>();
     for (const run of tree.runs) {
       activityByRun.set(run.runId, buildRunActivitySignature(run));
+      activityTimeByRun.set(run.runId, buildRunActivityTimeMs(run));
     }
     const lockedRunId = streamFilterRunId ?? selectedLiveRunId;
     const promoteLocked = Boolean(lockedRunId && pendingPromoteLockedRunId === lockedRunId);
@@ -6762,6 +7876,7 @@ export async function mountManagerApp(
       rootRunId: tree.rootRunId,
       runs: tree.runs,
       activityByRun,
+      activityTimeByRun,
       lockedRunId,
       promoteLocked,
       nowMs: Date.now(),
@@ -6845,9 +7960,7 @@ export async function mountManagerApp(
     }
     allEvents.sort((a, b) => compareRunTime(a.at, b.at) || a.seq - b.seq);
 
-    const visibleStreamEvents = streamMode === 'dialogue'
-      ? allEvents.filter((ev) => ev.kind === 'task' || ev.kind === 'message' || ev.kind === 'handoff' || ev.kind === 'error')
-      : allEvents;
+    const visibleStreamEvents = allEvents.filter(isStreamEventVisible);
 
     const instanceLabels = computeBotInstanceLabels(tree.runs);
     const multiRunBotIds = new Set<string>();
@@ -6863,48 +7976,8 @@ export async function mountManagerApp(
       }, [t.slotEpochBadge(run.slotEpoch)]);
     };
 
-    // Build sticky stream toolbar
+    // Build sticky stream toolbar (controls only; per-agent filter tabs removed per design)
     const allCount = tree.runs.reduce((sum, run) => sum + (streamEventsByRun.get(run.runId)?.length ?? 0), 0);
-    const tabs: HTMLElement[] = [
-      (() => {
-        const btn = el('button', {
-          type: 'button',
-          className: `flow-stream-tab${activeFilter === null ? ' is-active' : ''}`,
-          'data-live-focus': 'stream-tab:all',
-          'aria-pressed': String(activeFilter === null),
-        }, [
-          t.live.allAgentsTab,
-          allCount > 0 ? el('span', { className: 'flow-tab-count' }, [String(allCount)]) : null,
-        ]);
-        btn.addEventListener('click', (ev) => {
-          (ev as { stopPropagation?: () => void }).stopPropagation?.();
-          selectedLiveRunId = null;
-          selectStreamFilterRun(null);
-        });
-        return btn;
-      })(),
-      ...tree.runs.map((run) => {
-        const count = streamEventsByRun.get(run.runId)?.length ?? 0;
-        const instanceIndex = instanceLabels.get(run.runId);
-        const btn = el('button', {
-          type: 'button',
-          className: `flow-stream-tab${activeFilter === run.runId ? ' is-active' : ''}`,
-          'data-live-focus': `stream-tab:${run.runId}`,
-          'aria-pressed': String(activeFilter === run.runId),
-        }, [
-          el('span', { className: `tc-dot flow-status-${run.status}`, 'aria-hidden': 'true' }),
-          run.botName,
-          instanceIndex !== undefined ? el('span', { className: 'flow-tab-instance' }, [`#${instanceIndex}`]) : null,
-          buildEpochBadge(run),
-          el('span', { className: 'flow-tab-count' }, [String(count)]),
-        ]);
-        btn.addEventListener('click', (ev) => {
-          (ev as { stopPropagation?: () => void }).stopPropagation?.();
-          selectStreamFilterRun(run.runId, true);
-        });
-        return btn;
-      }),
-    ];
 
     const modeAllBtn = el('button', {
       type: 'button',
@@ -6912,9 +7985,11 @@ export async function mountManagerApp(
       'data-live-focus': 'stream-mode:all',
       'aria-pressed': String(streamMode === 'all'),
     }, [t.live.modeAllLabel]);
-    modeAllBtn.addEventListener('click', () => {
+    modeAllBtn.addEventListener('click', (ev) => {
+      (ev as { stopPropagation?: () => void }).stopPropagation?.();
       if (streamMode !== 'all') {
         streamMode = 'all';
+        rebaselineTelemetrySpotlight();
         repaintLive(0, false, false, false);
       }
     });
@@ -6924,9 +7999,11 @@ export async function mountManagerApp(
       'data-live-focus': 'stream-mode:dialogue',
       'aria-pressed': String(streamMode === 'dialogue'),
     }, [t.live.modeDialogueLabel]);
-    modeDialogueBtn.addEventListener('click', () => {
+    modeDialogueBtn.addEventListener('click', (ev) => {
+      (ev as { stopPropagation?: () => void }).stopPropagation?.();
       if (streamMode !== 'dialogue') {
         streamMode = 'dialogue';
+        rebaselineTelemetrySpotlight();
         repaintLive(0, false, false, false);
       }
     });
@@ -6940,13 +8017,13 @@ export async function mountManagerApp(
       el('span', { className: 'flow-live-dot', 'aria-hidden': 'true' }),
       streamAutoFollow ? t.live.autoFollowOn : t.live.autoFollowPaused,
     ]);
-    autoFollowBtn.addEventListener('click', () => {
+    autoFollowBtn.addEventListener('click', (ev) => {
+      (ev as { stopPropagation?: () => void }).stopPropagation?.();
       streamAutoFollow = !streamAutoFollow;
       repaintLive(0, false, false, false);
     });
 
     const toolbar = el('div', { className: 'flow-stream-toolbar' }, [
-      el('div', { className: 'flow-stream-tabs' }, tabs),
       el('div', { className: 'flow-stream-controls' }, [
         el('div', { className: 'flow-filter-seg', role: 'group' }, [modeAllBtn, modeDialogueBtn]),
         autoFollowBtn,
@@ -6971,6 +8048,7 @@ export async function mountManagerApp(
           scheduleDialogueBridgeSync();
           const vp = viewport as HTMLElement & { scrollHeight?: number; scrollTop?: number; clientHeight?: number };
           if (typeof vp.scrollHeight !== 'number' || typeof vp.scrollTop !== 'number' || typeof vp.clientHeight !== 'number') return;
+          if (vp.scrollHeight <= 0 || vp.clientHeight <= 0) return;
           const distFromBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
           const nextAuto = distFromBottom <= 24;
           streamScrollByKey.set(streamFilterRunId ?? '__all__', vp.scrollTop);
@@ -7204,14 +8282,32 @@ export async function mountManagerApp(
 
     syncElementChildren(termEl, [existingToolbar, viewport, footer]);
 
-    const vp = viewport as HTMLElement & { scrollHeight?: number; scrollTop?: number; clientHeight?: number };
-    if (typeof vp.scrollHeight === 'number' && typeof vp.scrollTop === 'number') {
-      if (streamAutoFollow) {
-        vp.scrollTop = vp.scrollHeight;
-      } else {
-        const saved = streamScrollByKey.get(activeFilter ?? '__all__');
-        if (saved !== undefined) vp.scrollTop = saved;
+    const vp = viewport as HTMLElement & { scrollHeight?: number; scrollTop?: number; clientHeight?: number; isConnected?: boolean };
+    if (streamAutoFollow) {
+      const canSyncNow = typeof vp.scrollHeight === 'number' && vp.scrollHeight > 0 && vp.isConnected !== false;
+      if (canSyncNow && typeof vp.scrollTop === 'number') {
+        vp.scrollTop = vp.scrollHeight!;
       }
+      if (!canSyncNow && typeof requestAnimationFrame === 'function') {
+        if (pendingStreamAutoScrollRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(pendingStreamAutoScrollRafId);
+        }
+        pendingStreamAutoScrollRafId = requestAnimationFrame(() => {
+          pendingStreamAutoScrollRafId = null;
+          if (tornDown || !streamAutoFollow) return;
+          const latestVp = livePanel?.querySelector?.<HTMLElement>('.flow-stream-viewport') as
+            | (HTMLElement & { scrollHeight?: number; scrollTop?: number })
+            | null
+            | undefined;
+          if (latestVp && typeof latestVp.scrollHeight === 'number') {
+            latestVp.scrollTop = latestVp.scrollHeight;
+            scheduleDialogueBridgeSync();
+          }
+        });
+      }
+    } else if (typeof vp.scrollHeight === 'number' && typeof vp.scrollTop === 'number') {
+      const saved = streamScrollByKey.get(activeFilter ?? '__all__');
+      if (saved !== undefined) vp.scrollTop = saved;
     }
   }
 
@@ -7658,21 +8754,31 @@ export async function mountManagerApp(
   }
 
   function renderProjectSelector(t: UiMessages): HTMLElement {
-    const select = el('select', { name: 'projectScope', id: 'project-scope' }, [
-      el('option', { value: ALL_PROJECTS }, [t.live.allProjects]),
-    ]);
     const scope = state.focus.projectScope ?? ALL_PROJECTS;
-    for (const project of state.projects) {
-      const name = projectLabel(project.projectId, t);
-      select.appendChild(el('option', { value: project.projectId, title: project.projectId }, [
-        project.activeTreeCount ? `${name} · ${t.live.activeProject}` : name,
-      ]));
-    }
-    if (scope !== ALL_PROJECTS && !state.projects.some((project) => project.projectId === scope)) {
-      select.appendChild(el('option', { value: scope, title: scope }, [projectLabel(scope, t)]));
-    }
-    select.value = scope;
-    select.addEventListener('change', () => selectProject(select.value));
+    const options = [
+      { value: ALL_PROJECTS, label: t.live.allProjects },
+      ...state.projects.map((project) => {
+        const name = projectLabel(project.projectId, t);
+        return {
+          value: project.projectId,
+          title: project.projectId,
+          label: project.activeTreeCount ? `${name} · ${t.live.activeProject}` : name,
+        };
+      }),
+      ...(scope !== ALL_PROJECTS && !state.projects.some((project) => project.projectId === scope)
+        ? [{ value: scope, title: scope, label: projectLabel(scope, t) }]
+        : []),
+    ];
+    const select = createCustomSelect({
+      doc,
+      registry: dropdownRegistry,
+      name: 'projectScope',
+      id: 'project-scope',
+      className: 'zg-select-project',
+      value: scope,
+      options,
+      onChange: (nextVal) => selectProject(nextVal),
+    });
     return el('div', { className: 'flow-selector' }, [
       el('label', { for: 'project-scope' }, [t.live.projectScope]), select,
     ]);
@@ -7794,33 +8900,16 @@ export async function mountManagerApp(
     if (scope !== ALL_PROJECTS && scopedTrees.length > 1) {
       const treeButtons = scopedTrees.map((tree) => {
         const isSelected = tree.rootRunId === (activeTree?.rootRunId ?? state.focus.activeRootRunId);
-        const statusTone = tree.runningCount > 0
-          ? 'running'
-          : tree.abnormalCount > 0
-            ? 'abnormal'
-            : tree.cancelledCount > 0 && tree.completedCount === 0
-              ? 'cancelled'
-              : 'completed';
-        const statusText = tree.runningCount > 0
-          ? t.runStatusLabels.running
-          : tree.abnormalCount > 0
-            ? `${t.live.abnormal}${tree.abnormalCount > 1 ? ` ${tree.abnormalCount}` : ''}`
-            : tree.cancelledCount > 0 && tree.completedCount === 0
-              ? t.runStatusLabels.cancelled
-              : t.runStatusLabels.completed;
+        const displayTitle = tree.conversationTitle?.trim() || shortTreeId(tree.rootRunId);
         const treeBtn = el('button', {
           type: 'button',
-          className: `btn btn-xs flow-tree-pill is-${statusTone}`,
+          className: 'btn btn-xs flow-tree-pill',
           'data-root-run-id': tree.rootRunId,
           'data-live-focus': `tree-pill:${tree.rootRunId}`,
           'aria-pressed': String(isSelected),
-          title: `${shortTreeId(tree.rootRunId)} · ${tree.botName} · ${statusText}`,
+          title: displayTitle,
         }, [
-          el('span', { className: `flow-tree-dot is-${statusTone}`, 'aria-hidden': 'true' }),
-          el('span', { className: 'flow-tree-id' }, [`${shortTreeId(tree.rootRunId)} · ${tree.botName}`]),
-          el('span', { className: `flow-tree-status is-${statusTone}` }, [
-            tree.nodeCount > 1 ? `${statusText} · ${t.live.treeNodeCount(tree.nodeCount)}` : statusText,
-          ]),
+          el('span', { className: 'flow-tree-title' }, [displayTitle]),
         ]);
         treeBtn.addEventListener('click', () => {
           selectLiveFocus({ projectScope: tree.projectId, activeRootRunId: null, overviewRootRunId: tree.rootRunId });
@@ -7953,7 +9042,7 @@ export async function mountManagerApp(
     const widthChanged = width !== undefined && Math.abs(width - (lastFlowContainerWidth ?? 0)) >= 2;
     const heightChanged = height !== undefined && Math.abs(height - (lastFlowContainerHeight ?? 0)) >= 4;
     if (wideChanged || (checkWidth && (widthChanged || heightChanged))) {
-      repaintLive(0, false, false, preserveEnter);
+      repaintLive(0, false, false, preserveEnter, true);
       return;
     }
 
@@ -7982,7 +9071,7 @@ export async function mountManagerApp(
     const heightsChanged = nextHeightsSig !== '' && nextHeightsSig !== lastMeasuredHeightsSig;
     lastMeasuredHeightsSig = nextHeightsSig;
     if (minRowHeight > lastFlowRowHeight || heightsChanged) {
-      repaintLive(Math.max(minRowHeight, lastFlowRowHeight), true, false, preserveEnter);
+      repaintLive(Math.max(minRowHeight, lastFlowRowHeight), true, false, preserveEnter, true);
       return;
     }
     scheduleDialogueBridgeSync();
@@ -7999,7 +9088,7 @@ export async function mountManagerApp(
       ?.focus({ preventScroll: true });
   }
 
-  function repaintLive(minRowHeight = 0, checkWidth = true, projectBarOnly = false, preserveEnter = false): void {
+  function repaintLive(minRowHeight = 0, checkWidth = true, projectBarOnly = false, preserveEnter = false, stageOnly = false): void {
     if (!livePanel) return;
     const hadFlowCanvas = Boolean(livePanel.querySelector?.('.flow-canvas'));
     if (!preserveEnter && !projectBarOnly && hadFlowCanvas) {
@@ -8061,9 +9150,12 @@ export async function mountManagerApp(
           && (!canRenderBridge || existingBridge) && sections[2].children.length === expectedWorkbenchChildren) {
           syncFlowGraph(existingScroll, messages, tree, slotOf, minRowHeight);
           syncFlowNodePopover(existingStage, messages, tree, slotOf);
-          syncTelemetrySection(existingTelemetry, messages, tree, slotOf);
-          syncFlowTerminal(existingTerm, messages, tree, slotOf, true);
+          if (!stageOnly) {
+            syncTelemetrySection(existingTelemetry, messages, tree, slotOf);
+            syncFlowTerminal(existingTerm, messages, tree, slotOf, true);
+          }
         } else {
+          dropdownRegistry.closeInside(sections[2], false);
           const nextChildren: Array<HTMLElement | Node> = [
             renderFlowStage(messages, tree, slotOf, minRowHeight),
             renderTelemetrySection(messages, tree, slotOf),
@@ -8076,6 +9168,7 @@ export async function mountManagerApp(
         bindWorkbenchBridgeEvents(sections[2]);
         scheduleDialogueBridgeSync();
       } else {
+        dropdownRegistry.closeInside(sections[2], false);
         selectedLiveRunId = null;
         streamFilterRunId = null;
         if (sections[1].className !== 'view-section') sections[1].className = 'view-section';
@@ -8116,22 +9209,26 @@ export async function mountManagerApp(
       el('h2', { className: 'panel-title' }, [t.runsTitle]),
     ]);
 
-    const filterSelect = el('select', { name: 'runsBotFilter' });
-    const allOpt = el('option', { value: '' }, [t.runsAllBotsOption]);
-    if (!state.runsBotFilter) allOpt.selected = true;
-    filterSelect.appendChild(allOpt);
-    for (const bot of state.bots) {
-      const opt = el('option', { value: bot.id }, [bot.name]);
-      if (state.runsBotFilter === bot.id) opt.selected = true;
-      filterSelect.appendChild(opt);
-    }
-    filterSelect.value = state.runsBotFilter;
-    filterSelect.addEventListener('change', () => {
-      state.runsBotFilter = filterSelect.value;
-      void loadRuns().then(render).catch((err) => {
-        state.banner = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
-        render();
-      });
+    const filterSelect = createCustomSelect({
+      doc,
+      registry: dropdownRegistry,
+      name: 'runsBotFilter',
+      className: 'zg-select-toolbar',
+      triggerClassName: 'zg-select-trigger-sm',
+      minMenuWidth: 180,
+      ariaLabel: t.runsAllBotsOption,
+      value: state.runsBotFilter,
+      options: [
+        { value: '', label: t.runsAllBotsOption },
+        ...state.bots.map((bot) => ({ value: bot.id, label: bot.name })),
+      ],
+      onChange: (nextVal) => {
+        state.runsBotFilter = nextVal;
+        void loadRuns().then(render).catch((err) => {
+          state.banner = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+          render();
+        });
+      },
     });
 
     const refreshRunsBtn = el(
@@ -8281,6 +9378,11 @@ export async function mountManagerApp(
         ev.preventDefault();
         return;
       }
+      if (dropdownRegistry.hasOpen()) {
+        ev.preventDefault();
+        dropdownRegistry.close(true);
+        return;
+      }
       if (state.form?.modelPickerOpen) {
         ev.preventDefault();
         state.form.modelPickerOpen = false;
@@ -8314,7 +9416,13 @@ export async function mountManagerApp(
         pressedOutside = outside(e as PointerEvent);
       });
       dialog.addEventListener('pointerup', (e) => {
-        if (!pressedOutside || !outside(e as PointerEvent) || tornDown || !state.form || state.form.submitting) return;
+        const wasPressedOutside = pressedOutside;
+        pressedOutside = false;
+        if (!wasPressedOutside || !outside(e as PointerEvent) || tornDown || !state.form || state.form.submitting) return;
+        if (dropdownRegistry.hasOpen()) {
+          dropdownRegistry.close(false);
+          return;
+        }
         if (state.form.modelPickerOpen) {
           state.form.modelPickerOpen = false;
           state.form.modelSearchQuery = '';
@@ -8339,10 +9447,16 @@ export async function mountManagerApp(
       ? dialog.contains(active)
       : Boolean(dlgWithFind.findOne?.((elNode) => elNode === active));
     if (!isInside) return null;
-    const actionAttr = active.getAttribute('data-action');
-    if (actionAttr && /^[a-z0-9-]+$/i.test(actionAttr)) return `[data-action="${actionAttr}"]`;
     const nameAttr = active.getAttribute('name');
     if (nameAttr && /^[a-z0-9_-]+$/i.test(nameAttr)) return `[name="${nameAttr}"]`;
+    const actionAttr = active.getAttribute('data-action');
+    if (actionAttr && /^[a-z0-9-]+$/i.test(actionAttr)) {
+      const indexAttr = active.getAttribute('data-index');
+      if (indexAttr && /^\d+$/.test(indexAttr)) {
+        return `[data-action="${actionAttr}"][data-index="${indexAttr}"]`;
+      }
+      return `[data-action="${actionAttr}"]`;
+    }
     const roleAttr = active.getAttribute('data-role');
     if (roleAttr && /^[a-z0-9-]+$/i.test(roleAttr)) return `[data-role="${roleAttr}"]`;
     return null;
@@ -8393,7 +9507,11 @@ export async function mountManagerApp(
   ): void {
     const shouldShow = state.view === 'bots' && Boolean(state.form);
     if (shouldShow && state.form) {
-      const closedByValue = state.form.submitting ? 'none' : state.form.modelPickerOpen ? 'closerequest' : 'any';
+      const closedByValue = state.form.submitting
+        ? 'none'
+        : state.form.modelPickerOpen || dropdownRegistry.hasOpen()
+          ? 'closerequest'
+          : 'any';
       const nextSig = getFormRenderSignature(t);
       if (!botFormDialog) {
         botFormDialog = createBotFormDialog();
@@ -8438,6 +9556,14 @@ export async function mountManagerApp(
           ? { start: activeText.selectionStart, end: activeText.selectionEnd, dir: activeText.selectionDirection ?? 'none' }
           : null;
         botFormDialog.className = 'bot-modal';
+        cleanupModelPickerWindowListeners?.();
+        cleanupModelPickerWindowListeners = null;
+        if (modelPickerExternalController) {
+          const ctrl = modelPickerExternalController;
+          modelPickerExternalController = null;
+          dropdownRegistry.clearExternalOpen(ctrl);
+        }
+        dropdownRegistry.closeInside(botFormDialog, false);
         botFormDialog.replaceChildren(renderForm(t, agentSummaries, permDescriptions));
         renderedFormSignature = nextSig;
         lastRenderedFormLocale = state.locale;
@@ -8472,6 +9598,14 @@ export async function mountManagerApp(
     if (botFormDialog) {
       const dlg = botFormDialog;
       botFormDialog = null;
+      cleanupModelPickerWindowListeners?.();
+      cleanupModelPickerWindowListeners = null;
+      if (modelPickerExternalController) {
+        const ctrl = modelPickerExternalController;
+        modelPickerExternalController = null;
+        dropdownRegistry.clearExternalOpen(ctrl);
+      }
+      dropdownRegistry.closeInside(dlg, false);
       lastFormError = undefined;
       renderedFormSignature = '';
       lastRenderedFormLocale = null;
@@ -9108,6 +10242,7 @@ export async function mountManagerApp(
       shell.appendChild(renderRunsView(t));
     }
 
+    dropdownRegistry.closeInside(shellHost, false);
     shellHost.replaceChildren(shell);
     syncBotFormDialog(t, agentSummaries, permDescriptions, Boolean(retainControlFocus), liveFocusKey);
     syncSettingsDialog(t, Boolean(retainControlFocus), liveFocusKey);
@@ -9171,19 +10306,31 @@ export async function mountManagerApp(
       return;
     }
     const target = ev.target as { closest?: (sel: string) => unknown } | null;
-    if (state.form?.modelPickerOpen) {
+    if (dropdownRegistry.hasOpen()) {
+      if (!dropdownRegistry.isEventInsideOpen(ev)) {
+        dropdownRegistry.close(false);
+        return;
+      }
+    } else if (state.form?.modelPickerOpen) {
       if (!(target && typeof target.closest === 'function' && target.closest('[data-role="model-picker"]'))) {
         state.form.modelPickerOpen = false;
         state.form.modelSearchQuery = '';
         render();
+        return;
       }
     }
-    if (selectedLiveRunId && state.view === 'live') {
-      const insidePopover = Boolean(target && typeof target.closest === 'function' && target.closest('.flow-node-popover'));
+    if (state.view === 'live') {
+      const insideTelemetryCard = Boolean(target && typeof target.closest === 'function' && target.closest('.flow-telemetry-card'));
       const insideNodeCard = Boolean(target && typeof target.closest === 'function' && target.closest('.flow-node-card'));
-      const insideViewportControls = Boolean(target && typeof target.closest === 'function' && target.closest('.flow-viewport-controls'));
-      if (!insidePopover && !insideNodeCard && !insideViewportControls) {
-        closeLiveNodePopover(false);
+      const insidePopover = Boolean(target && typeof target.closest === 'function' && target.closest('.flow-node-popover'));
+      const insideStreamControls = Boolean(target && typeof target.closest === 'function' && target.closest('.flow-stream-controls'));
+      const insideTerminal = Boolean(target && typeof target.closest === 'function' && target.closest('.flow-terminal'));
+      if (selectedLiveRunId || streamFilterRunId) {
+        if (!insideTelemetryCard && !insideNodeCard && !insidePopover && !insideStreamControls) {
+          clearLiveRunPin(false);
+        }
+      } else if (!streamAutoFollow && !insideTelemetryCard && !insideNodeCard && !insidePopover && !insideTerminal) {
+        clearLiveRunPin(false);
       }
     }
   };
@@ -9330,6 +10477,11 @@ export async function mountManagerApp(
   const onDocKeydown = (ev: Event): void => {
     if (tornDown || isImeComposingKeyEvent(ev, modelSearchComposing)) return;
     if ((ev as KeyboardEvent).key === 'Escape') {
+      if (dropdownRegistry.hasOpen()) {
+        ev.preventDefault();
+        dropdownRegistry.close(true);
+        return;
+      }
       if (state.form?.modelPickerOpen) {
         state.form.modelPickerOpen = false;
         state.form.modelSearchQuery = '';
@@ -9349,9 +10501,9 @@ export async function mountManagerApp(
         render();
         return;
       }
-      if (selectedLiveRunId && state.view === 'live') {
+      if ((selectedLiveRunId || streamFilterRunId) && state.view === 'live') {
         ev.preventDefault();
-        closeLiveNodePopover(true);
+        clearLiveRunPin(true);
       }
     }
   };
@@ -9364,6 +10516,19 @@ export async function mountManagerApp(
     }
     if (state.connected && state.view === 'live') {
       void refreshLive();
+    }
+    void syncRosterOnForeground();
+  };
+
+  const onWindowFocus = (): void => {
+    if (tornDown || (doc as { hidden?: boolean }).hidden) return;
+    void syncRosterOnForeground();
+  };
+
+  const onWindowBlur = (): void => {
+    if (tornDown || state.view !== 'live' || hotSwapOpenForRunId) return;
+    if (selectedLiveRunId || streamFilterRunId || !streamAutoFollow) {
+      clearLiveRunPin(false);
     }
   };
 
@@ -9383,6 +10548,8 @@ export async function mountManagerApp(
     }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('resize', onWindowResize);
+      window.addEventListener('focus', onWindowFocus);
+      window.addEventListener('blur', onWindowBlur);
     }
   }
 
@@ -9397,11 +10564,19 @@ export async function mountManagerApp(
     }
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('resize', onWindowResize);
+      window.removeEventListener('focus', onWindowFocus);
+      window.removeEventListener('blur', onWindowBlur);
     }
   }
 
   function disposeInstance(): void {
     tornDown = true;
+    cleanupModelPickerWindowListeners?.();
+    cleanupModelPickerWindowListeners = null;
+    modelPickerExternalController = null;
+    dropdownRegistry.close(false);
+    foregroundSyncPending = undefined;
+    lastForegroundSyncAt = -Infinity;
     cancelTestPolling();
     pollSeq++;
     stopLivePolling();
@@ -9410,6 +10585,10 @@ export async function mountManagerApp(
     if (flowAnnounceTimer !== undefined) {
       clearTimeout(flowAnnounceTimer);
       flowAnnounceTimer = undefined;
+    }
+    if (pendingStreamAutoScrollRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(pendingStreamAutoScrollRafId);
+      pendingStreamAutoScrollRafId = null;
     }
     resetPopoverPositionState();
     resetFlowViewport(true);

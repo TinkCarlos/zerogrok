@@ -168,6 +168,7 @@ describe('LocalPeerMcpBridge', () => {
             'peer_batch',
             'peer_call',
             'peer_dispatch',
+            'peer_hot_swap',
             'peer_list',
             'peer_read',
             'peer_wait',
@@ -247,6 +248,21 @@ describe('LocalPeerMcpBridge', () => {
           arguments: { runId: 'other-tree-run' },
         });
         assert.equal(deniedRead.isError, true);
+
+        // peer_hot_swap validates arguments & surfaces missing handler cleanly
+        const missingTarget = await client.callTool({
+          name: 'peer_hot_swap',
+          arguments: {},
+        });
+        assert.equal(missingTarget.isError, true);
+        assert.match(JSON.stringify(missingTarget.content), /Either slotId or runId is required/);
+
+        const unconfiguredSwap = await client.callTool({
+          name: 'peer_hot_swap',
+          arguments: { runId: 'child-1' },
+        });
+        assert.equal(unconfiguredSwap.isError, true);
+        assert.match(JSON.stringify(unconfiguredSwap.content), /not configured/);
       } finally {
         await client.close();
       }
@@ -570,6 +586,234 @@ describe('LocalPeerMcpBridge', () => {
         await client.close();
       }
     } finally {
+      await bridge.close();
+    }
+  });
+
+  it('exposes authenticated /cli-tool endpoint for peer_dispatch, peer_wait, and peer_hot_swap with progressSummary', async (t) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-bridge-cli-'));
+    t.after(async () => {
+      await rm(tmpDir, { recursive: true, force: true });
+    });
+
+    const hotSwapCalls: Array<Record<string, unknown>> = [];
+    const bridge = new LocalPeerMcpBridge({
+      listPeers: async () => [
+        {
+          id: 'bot-test',
+          name: '测试',
+          agent: 'pi',
+          permissionMode: 'plan',
+          whenToUse: 'Run tests',
+          inCallChain: false,
+        },
+      ],
+      callPeer: async (_b, req) => ({
+        runId: 'sync-cli-1',
+        botId: req.botId,
+        status: 'completed',
+        durationMs: 10,
+      }),
+      dispatchPeer: async (_b, req) => ({
+        runId: 'async-cli-1',
+        botId: req.botId,
+        agent: 'pi',
+        permissionMode: 'plan',
+        status: 'running',
+        startedAt: '2026-12-03T10:00:00.000Z',
+      }),
+      waitPeers: async () => ({
+        settled: true,
+        summary: { total: 1, running: 0, completed: 1, failed: 0, blocked: 0 },
+        results: [
+          {
+            runId: 'async-cli-1',
+            botId: 'bot-test',
+            status: 'completed',
+            durationMs: 25,
+          },
+        ],
+      }),
+      readOutput: async (_b, req) => ({
+        runId: req.runId,
+        offset: 0,
+        nextOffset: null,
+        totalChars: 2,
+        totalBytes: 2,
+        text: 'ok',
+      }),
+      hotSwapPeer: async (_b, req) => {
+        hotSwapCalls.push(req as Record<string, unknown>);
+        return {
+          slotId: 'slot-1',
+          epoch: 2,
+          oldRunId: req.runId ?? 'run-old',
+          newRunId: 'run-new',
+          botId: req.newBotId ?? 'bot-be',
+          botName: '后端开发',
+          status: 'completed',
+          inheritedPriorSandbox: true,
+          inheritedChangedFiles: ['+ api.ts'],
+          relinkedChildRunIds: ['async-cli-1'],
+        };
+      },
+    });
+
+    const spec = await bridge.registerRun(
+      {
+        runId: 'agy-parent-1',
+        botId: 'bot-680f2e1e',
+        rootRunId: 'agy-parent-1',
+        callDepth: 0,
+        callChain: ['bot-680f2e1e'],
+        cwd: tmpDir,
+        canCallPeers: true,
+        onSubmitHandoff: async () => {},
+      },
+      3600,
+    );
+    const cliUrl = spec.url.replace(/\/mcp$/, '/cli-tool');
+
+    try {
+      // Unauthenticated request rejected
+      const unauth = await fetch(cliUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tool: 'peer_list', args: {} }),
+      });
+      assert.equal(unauth.status, 401);
+
+      const dispResp = await fetch(cliUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${spec.token}` },
+        body: JSON.stringify({ tool: 'peer_dispatch', args: { botId: 'bot-test', task: 'Run tests' } }),
+      });
+      assert.equal(dispResp.status, 200);
+      const dispJson = (await dispResp.json()) as { ok: boolean; data: { runId: string } };
+      assert.equal(dispJson.ok, true);
+      assert.equal(dispJson.data.runId, 'async-cli-1');
+
+      const swapResp = await fetch(cliUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${spec.token}` },
+        body: JSON.stringify({
+          tool: 'peer_hot_swap',
+          args: {
+            runId: 'run-old',
+            progressSummary: 'Continue from api.ts',
+            inheritPriorSandbox: true,
+          },
+        }),
+      });
+      assert.equal(swapResp.status, 200);
+      const swapJson = (await swapResp.json()) as {
+        ok: boolean;
+        data: { newRunId: string; inheritedPriorSandbox: boolean; relinkedChildRunIds: string[] };
+      };
+      assert.equal(swapJson.ok, true);
+      assert.equal(swapJson.data.newRunId, 'run-new');
+      assert.equal(swapJson.data.inheritedPriorSandbox, true);
+      assert.deepEqual(swapJson.data.relinkedChildRunIds, ['async-cli-1']);
+      assert.equal(hotSwapCalls[0]?.progressSummary, 'Continue from api.ts');
+      assert.equal(hotSwapCalls[0]?.inheritPriorSandbox, true);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('supports multiModel and models in peer_call/peer_dispatch and enforces idempotency fingerprint on multiModel args', async () => {
+    const receivedCalls: Array<{ tool: string; multiModel?: boolean; models?: string[] }> = [];
+    const bridge = new LocalPeerMcpBridge({
+      listPeers: async () => [
+        {
+          id: 'reviewer',
+          name: 'Reviewer',
+          agent: 'pi',
+          extraModels: ['codex/gpt-6.1-terra'],
+          permissionMode: 'plan',
+          whenToUse: 'Review code',
+          inCallChain: false,
+        },
+      ],
+      callPeer: async (_binding, req) => {
+        receivedCalls.push({ tool: 'peer_call', multiModel: req.multiModel, models: req.models });
+        return {
+          runId: 'mm-run-1',
+          botId: req.botId,
+          status: 'completed',
+          durationMs: 12,
+          multiModel: true,
+          multiModelGroupId: 'grp-1',
+          runIds: ['mm-run-1', 'mm-run-2'],
+          runs: [
+            { runId: 'mm-run-1', agent: 'pi', modelProfileKey: 'pi:m1', status: 'completed', durationMs: 10 },
+            { runId: 'mm-run-2', agent: 'codex', modelProfileKey: 'codex:m2', status: 'completed', durationMs: 12 },
+          ],
+        };
+      },
+      dispatchPeer: async (_binding, req) => {
+        receivedCalls.push({ tool: 'peer_dispatch', multiModel: req.multiModel, models: req.models });
+        return {
+          runId: 'mm-disp-1',
+          botId: req.botId,
+          agent: 'pi',
+          permissionMode: 'plan',
+          status: 'running',
+          startedAt: new Date().toISOString(),
+          multiModel: true,
+          multiModelGroupId: 'grp-disp-1',
+          runIds: ['mm-disp-1', 'mm-disp-2'],
+        };
+      },
+      readOutput: async () => assert.fail('No read expected'),
+    });
+
+    const spec = await bridge.registerRun({
+      runId: 'caller-mm',
+      rootRunId: 'caller-mm',
+      botId: 'web',
+      callDepth: 0,
+      callChain: ['web'],
+      cwd: tmpDir,
+      canCallPeers: true,
+      onSubmitHandoff: async () => {},
+    });
+
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    const transport = new StreamableHTTPClientTransport(new URL(spec.url), {
+      requestInit: { headers: { authorization: `Bearer ${spec.token}` } },
+    });
+    try {
+      await client.connect(transport);
+      const listRes = await client.callTool({ name: 'peer_list', arguments: {} });
+      const listJson = listRes.structuredContent as { bots: Array<{ extraModels?: string[] }> };
+      assert.deepEqual(listJson.bots[0].extraModels, ['codex/gpt-6.1-terra']);
+
+      const callRes = await client.callTool({
+        name: 'peer_call',
+        arguments: { botId: 'reviewer', task: 'audit x', multiModel: true, idempotencyKey: 'k-mm-1' },
+      });
+      const callJson = callRes.structuredContent as { multiModel?: boolean; runIds?: string[] };
+      assert.equal(callJson.multiModel, true);
+      assert.deepEqual(callJson.runIds, ['mm-run-1', 'mm-run-2']);
+
+      // Reusing same idempotencyKey with different multiModel flag must reject
+      const conflictRes = await client.callTool({
+        name: 'peer_call',
+        arguments: { botId: 'reviewer', task: 'audit x', multiModel: false, idempotencyKey: 'k-mm-1' },
+      });
+      assert.equal(conflictRes.isError, true);
+
+      const dispRes = await client.callTool({
+        name: 'peer_dispatch',
+        arguments: { botId: 'reviewer', task: 'audit y', models: ['pi:m1', 'codex:m2'] },
+      });
+      const dispJson = dispRes.structuredContent as { multiModel?: boolean; runIds?: string[] };
+      assert.equal(dispJson.multiModel, true);
+      assert.deepEqual(dispJson.runIds, ['mm-disp-1', 'mm-disp-2']);
+      assert.equal(receivedCalls.length, 2);
+    } finally {
+      await client.close();
       await bridge.close();
     }
   });

@@ -11,7 +11,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { AdapterRegistry } from '../../../src/adapters/index.ts';
 import { createBotMcpServer } from '../../../src/mcp/server.ts';
 import { resolveProjectPath } from '../../../src/shared/project-path.ts';
-import { ALL_PROJECTS, UNATTRIBUTED_PROJECT, projectLabels, type RunProjectSummary } from '../../../src/shared/run-projects.ts';
+import { conversationHookStateFileName } from '../../../src/shared/plugin-data.ts';
+import { ALL_PROJECTS, UNATTRIBUTED_PROJECT, projectLabels, summarizeProjectTree, type RunProjectSummary } from '../../../src/shared/run-projects.ts';
 import type { BotRunRecord } from '../../../src/shared/types.ts';
 import { BotStore } from '../../../src/store/bot-store.ts';
 
@@ -397,4 +398,163 @@ test('bots_run_history resolves cross-project hostConversation and supports zero
     seq: 2,
     hasRuns: false,
   });
+});
+
+test('anchors conversationId tree to host workspace or earliest root run without majority drift and keeps events/cancel consistent', async (t) => {
+  const dir = await fixture(t);
+  const projHost = path.join(dir, '测试');
+  const projFirst = path.join(dir, 'first');
+  const projSkills = path.join(dir, 'skills');
+  await mkdir(path.join(projHost, 'sub'), { recursive: true });
+  await mkdir(path.join(projHost, '.git'), { recursive: true });
+  await mkdir(path.join(projFirst, '.git'), { recursive: true });
+  await mkdir(path.join(projSkills, 's1'), { recursive: true });
+  await mkdir(path.join(projSkills, 's2'), { recursive: true });
+  await mkdir(path.join(projSkills, 's3'), { recursive: true });
+  await mkdir(path.join(projSkills, '.git'), { recursive: true });
+  const realHost = await realpath(projHost);
+  const realFirst = await realpath(projFirst);
+  const realSkills = await realpath(projSkills);
+
+  const store = new BotStore({ dataDir: path.join(dir, 'data'), maxRuns: 600 });
+  const { server, router } = createBotMcpServer({ store, conversationIndex: false });
+  t.after(async () => {
+    await router.shutdownAsync();
+    await server.close();
+  });
+
+  const client = new Client({ name: 'conv-anchor-verifier', version: '1' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  t.after(async () => {
+    await client.close();
+  });
+
+  // Case A: Without hook workspace, 1 earliest root in projFirst + 3 later roots in projSkills stays anchored to realFirst
+  const convEarliest = 'conv-earliest-anchor';
+  await store.appendRun(run('r-first', {
+    conversationId: convEarliest, cwd: projFirst, projectId: realFirst,
+    startedAt: '2026-12-03T01:32:44.000Z', lastActivityAt: '2026-12-03T01:37:45.000Z', finishedAt: '2026-12-03T01:37:45.000Z',
+  }));
+  for (const [idx, sub] of ['s1', 's2', 's3'].entries()) {
+    const at = `2026-12-03T01:4${idx}:00.000Z`;
+    await store.appendRun(run(`r-skills-${idx}`, {
+      conversationId: convEarliest, cwd: path.join(projSkills, sub), projectId: realSkills,
+      startedAt: at, lastActivityAt: at, finishedAt: at,
+    }));
+  }
+
+  const histA = (await client.callTool({
+    name: 'bots_run_history', arguments: { projectId: ALL_PROJECTS },
+  })).structuredContent as { trees: Array<{ rootRunId: string; projectId: string; nodeCount: number }> };
+  const treeA = histA.trees.find((item) => item.rootRunId === `conv:${convEarliest}`);
+  assert.equal(treeA?.projectId, realFirst, 'Earliest attributed root wins despite 3:1 majority and newer activity in skills');
+  assert.equal(treeA?.nodeCount, 4);
+
+  const evFirst = (await client.callTool({
+    name: 'bots_run_events', arguments: { projectId: realFirst, rootRunId: `conv:${convEarliest}` },
+  })).structuredContent as { streams: Array<{ runId: string }> };
+  assert.equal(evFirst.streams.length, 4);
+  const evSkills = (await client.callTool({
+    name: 'bots_run_events', arguments: { projectId: realSkills, rootRunId: `conv:${convEarliest}` },
+  })).structuredContent as { streams: Array<{ runId: string }> };
+  assert.equal(evSkills.streams.length, 0);
+
+  // Case B: With host workspace recorded in .hook-state, even external-only dispatches anchor to realHost (including cancelAllActiveRuns)
+  const convHost = 'conv-host-anchor';
+  await mkdir(path.join(store.dataDir, '.hook-state'), { recursive: true });
+  await writeFile(
+    path.join(store.dataDir, '.hook-state', conversationHookStateFileName(convHost)),
+    JSON.stringify({ digest: 'ON_ROSTER(x)', count: 1, workspacePath: path.join(projHost, 'sub') }),
+  );
+  const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  t.after(() => sleeper.kill());
+  await store.appendRun(run('r-ext-live', {
+    conversationId: convHost, cwd: path.join(projSkills, 's1'), projectId: realSkills,
+    status: 'running', exitCode: null, pid: sleeper.pid!,
+    startedAt: '2026-12-03T01:45:00.000Z', lastActivityAt: '2026-12-03T01:45:00.000Z',
+  }));
+
+  const histB = (await client.callTool({
+    name: 'bots_run_history', arguments: { projectId: realHost },
+  })).structuredContent as { trees: Array<{ rootRunId: string; projectId: string }> };
+  assert.equal(histB.trees[0]?.rootRunId, `conv:${convHost}`);
+  assert.equal(histB.trees[0]?.projectId, realHost);
+
+  const evHost = (await client.callTool({
+    name: 'bots_run_events', arguments: { projectId: realHost, rootRunId: `conv:${convHost}` },
+  })).structuredContent as { streams: Array<{ runId: string }> };
+  assert.equal(evHost.streams.length, 1);
+
+  // Plain UUID rootRunId + projectId (including subpath normalization) matches conversation attribution while returning only physical subtree streams
+  const evUuidHost = (await client.callTool({
+    name: 'bots_run_events', arguments: { projectId: path.join(projHost, 'sub'), rootRunId: 'r-ext-live' },
+  })).structuredContent as { streams: Array<{ runId: string }> };
+  assert.equal(evUuidHost.streams.length, 1);
+  const evUuidWrong = (await client.callTool({
+    name: 'bots_run_events', arguments: { projectId: realSkills, rootRunId: 'r-ext-live' },
+  })).structuredContent as { streams: Array<{ runId: string }> };
+  assert.equal(evUuidWrong.streams.length, 0);
+
+  const wrongCancel = await router.cancelAllActiveRuns({ projectId: realSkills });
+  assert.equal(wrongCancel.cancelled, false, 'External cwd project does not cancel host-workspace conversation');
+  assert.deepEqual(wrongCancel.cancelledRunIds, []);
+  const rightCancel = await router.cancelAllActiveRuns({ projectId: realHost });
+  assert.equal(rightCancel.cancelled, true);
+  assert.deepEqual(rightCancel.cancelledRunIds, ['r-ext-live']);
+
+  // Case C: >500 retained runs between earliest root (realFirst) and active external shard (realSkills) still attributes cancelAllActiveRuns to realFirst
+  const convLong = 'conv-over-500';
+  const sleeper2 = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  t.after(() => sleeper2.kill());
+  const filler = Array.from({ length: 505 }, (_, i) => run(`r-filler-${i}`, {
+    cwd: projHost, projectId: realHost, startedAt: '2026-12-03T01:50:00.000Z',
+  }));
+  await writeFile(path.join(store.dataDir, 'runs.json'), JSON.stringify({
+    runs: [
+      ...filler,
+      run('r-long-live', {
+        conversationId: convLong, cwd: path.join(projSkills, 's2'), projectId: realSkills,
+        status: 'running', exitCode: null, pid: sleeper2.pid!,
+        startedAt: '2026-12-03T01:48:00.000Z', lastActivityAt: '2026-12-03T01:48:00.000Z',
+      }),
+      run('r-long-first', {
+        conversationId: convLong, cwd: projFirst, projectId: realFirst,
+        startedAt: '2026-12-03T01:00:00.000Z', lastActivityAt: '2026-12-03T01:01:00.000Z', finishedAt: '2026-12-03T01:01:00.000Z',
+      }),
+    ],
+  }));
+  const wrongLongCancel = await router.cancelAllActiveRuns({ projectId: realSkills });
+  assert.equal(wrongLongCancel.cancelled, false);
+  const rightLongCancel = await router.cancelAllActiveRuns({ projectId: realFirst });
+  assert.equal(rightLongCancel.cancelled, true);
+  assert.deepEqual(rightLongCancel.cancelledRunIds, ['r-long-live']);
+  assert.equal((await store.getRun('r-long-live'))?.status, 'cancelled');
+});
+
+test('summarizeProjectTree passes through single-line normalized conversationTitle when provided and omits it when blank', () => {
+  const sample = [
+    run('r-title-1', {
+      conversationId: 'conv-title-1',
+      projectId: '/workspace/demo',
+      startedAt: '2026-12-03T02:00:00.000Z',
+    }),
+  ];
+
+  const withoutTitle = summarizeProjectTree('conv:conv-title-1', sample, '/workspace/demo');
+  assert.equal(withoutTitle.conversationId, 'conv-title-1');
+  assert.equal(withoutTitle.conversationTitle, undefined);
+  assert.equal('conversationTitle' in withoutTitle, false);
+
+  const blankTitle = summarizeProjectTree('conv:conv-title-1', sample, '/workspace/demo', '   \n\t  ');
+  assert.equal(blankTitle.conversationTitle, undefined);
+  assert.equal('conversationTitle' in blankTitle, false);
+
+  const withTitle = summarizeProjectTree(
+    'conv:conv-title-1',
+    sample,
+    '/workspace/demo',
+    '  Refactor\n\tconversation   titles  ',
+  );
+  assert.equal(withTitle.conversationTitle, 'Refactor conversation titles');
 });

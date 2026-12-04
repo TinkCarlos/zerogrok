@@ -17,7 +17,7 @@ import {
 } from '../../../src/adapters/interface.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BotRouter, MAX_MCP_OUTPUT_BYTES, isProcessAlive, summarizeStreamEvent } from '../../../src/mcp/router.ts';
+import { BotRouter, BotRouterError, MAX_MCP_OUTPUT_BYTES, isProcessAlive, summarizeStreamEvent } from '../../../src/mcp/router.ts';
 import { AGENT_TYPES, PERMISSION_MODES, type AdapterMcpBridgeSpec, type AgentOptionsCatalog, type AgentType, type HealthStatus, type PermissionMode } from '../../../src/shared/types.ts';
 import { BotRunRecordSchema } from '../../../src/shared/validation.ts';
 import { BotStore } from '../../../src/store/bot-store.ts';
@@ -3042,5 +3042,1116 @@ describe('BotRouter & AdapterRegistry', () => {
 
     await router.dispatchBot({ botId: chatBot.id, task: 'Say hello', cwd: tmpDir });
     assert.doesNotMatch(capturedContexts.get(chatBot.id) ?? '', /\[ZeroGrok Handoff Contract\]/);
+  });
+
+  it('cancels all parallel roots, children, and stubborn SIGTERM-ignoring runs for one conversation without touching other conversations', {
+    skip: process.platform === 'win32',
+    timeout: 10_000,
+  }, async (t) => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    const childHolders: Array<() => void> = [];
+    const basePi = createMockAdapter('pi');
+    registry.register({
+      ...basePi,
+      async execute(bot, req) {
+        if (req.task === 'SIGKILL_DISK_FALLBACK') {
+          return {
+            status: 'completed',
+            output: 'stub',
+            stderr: '',
+            exitCode: 0,
+            commandPreview: 'node',
+            enforcementNote: 'mock:full',
+          };
+        }
+        return new Promise<ExecuteResult>((resolve) => {
+          const done = (status: ExecuteResult['status'], output: string) =>
+            resolve({
+              status,
+              output,
+              stderr: '',
+              exitCode: status === 'completed' ? 0 : null,
+              commandPreview: 'pi',
+              enforcementNote: `mock:${bot.permissionMode}`,
+            });
+          const onAbort = () => done('cancelled', 'cancelled-by-signal');
+          req.signal?.addEventListener('abort', onAbort, { once: true });
+          childHolders.push(() => {
+            req.signal?.removeEventListener('abort', onAbort);
+            done('completed', `finished:${req.task}`);
+          });
+        });
+      },
+    });
+
+    const appDataDir = path.join(tmpDir, 'agy-app-data');
+    const { ConversationRunIndex } = await import('../../../src/overview/conversation-runs.ts');
+    const conversationIndex = new ConversationRunIndex({ appDataDir, rescanIntervalMs: 50 });
+    const router = new BotRouter({ store, registry, zerogrokd: false, conversationIndex });
+    t.after(async () => {
+      for (const rel of childHolders) rel();
+      await router.shutdownAsync();
+    });
+
+    const botA = await store.createBot({
+      id: 'worker-a',
+      name: 'Worker A',
+      agent: 'pi',
+      permissionMode: 'full',
+      routingPrompt: 'Worker A',
+    });
+    const botB = await store.createBot({
+      id: 'worker-b',
+      name: 'Worker B',
+      agent: 'pi',
+      permissionMode: 'full',
+      routingPrompt: 'Worker B',
+    });
+
+    const convA = 'conv-stop-a';
+    const convB = 'conv-stop-b';
+    const cwdA1 = path.join(tmpDir, 'cwd-a1');
+    const cwdChildA1 = path.join(tmpDir, 'cwd-child-a1');
+    const cwdA2 = path.join(tmpDir, 'cwd-a2');
+    const cwdB = path.join(tmpDir, 'cwd-b');
+    const cwdDisk = path.join(tmpDir, 'cwd-disk');
+    await Promise.all([mkdir(cwdA1), mkdir(cwdChildA1), mkdir(cwdA2), mkdir(cwdB), mkdir(cwdDisk)]);
+
+    const rootA1 = await router.dispatchBot({
+      botId: botA.id,
+      task: 'A1',
+      cwd: cwdA1,
+      conversationId: convA,
+      waitMs: 10,
+    });
+    const childA1 = await router.dispatchBot({
+      botId: botB.id,
+      task: 'A1-child',
+      cwd: cwdChildA1,
+      parentRunId: rootA1.result.runId,
+      rootRunId: rootA1.result.runId,
+      callerBotId: botA.id,
+      callDepth: 1,
+      waitMs: 10,
+    });
+    // Simulate a detached/unattributed run whose conversationId is recovered via transcript.jsonl
+    const rootA2 = await router.dispatchBot({
+      botId: botA.id,
+      task: 'A2-unattributed',
+      cwd: cwdA2,
+      waitMs: 10,
+    });
+    const transcriptDir = path.join(appDataDir, 'brain', convA, '.system_generated', 'logs');
+    await mkdir(transcriptDir, { recursive: true });
+    await writeFile(
+      path.join(transcriptDir, 'transcript.jsonl'),
+      JSON.stringify({
+        tool_calls: [{ name: 'dispatch_bot', args: { botId: botA.id, cwd: cwdA2 } }],
+      }) + '\n' +
+      JSON.stringify({
+        content: JSON.stringify({
+          executedBy: 'external_cli',
+          runId: rootA2.result.runId,
+          rootRunId: rootA2.result.runId,
+          botId: botA.id,
+          agent: 'pi',
+          permissionMode: 'full',
+        }),
+      }) + '\n',
+      'utf8',
+    );
+
+    const rootB = await router.dispatchBot({
+      botId: botB.id,
+      task: 'B1-keep-running',
+      cwd: cwdB,
+      conversationId: convB,
+      waitMs: 10,
+    });
+
+    // Spawn a real stubborn process that ignores SIGTERM and register it as a disk-only running record for convA.
+    const stubborn = spawn(
+      process.execPath,
+      ['-e', "process.on('SIGTERM', () => {}); console.log('READY'); setInterval(() => {}, 1000);"],
+      { detached: true, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('stubborn process did not print READY')), 2_000);
+      stubborn.stdout?.once('data', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    const stubbornPid = stubborn.pid!;
+    const diskRunId = crypto.randomUUID();
+    await store.appendRun({
+      runId: diskRunId,
+      conversationId: convA,
+      botId: botA.id,
+      botName: botA.name,
+      agent: 'pi',
+      permissionMode: 'full',
+      cwd: cwdDisk,
+      task: 'stubborn disk process',
+      status: 'running',
+      ownerPid: 999_999_999,
+      pid: stubbornPid,
+      exitCode: null,
+      output: '',
+      commandPreview: 'node',
+      startedAt: new Date().toISOString(),
+    });
+    t.after(() => {
+      try {
+        process.kill(-stubbornPid, 'SIGKILL');
+      } catch {}
+    });
+
+    const cancelRes = await router.cancelConversationRuns(convA);
+    assert.equal(cancelRes.cancelled, true);
+    assert.ok(cancelRes.cancelledRunIds.includes(rootA1.result.runId));
+    assert.ok(cancelRes.cancelledRunIds.includes(childA1.result.runId));
+    assert.ok(cancelRes.cancelledRunIds.includes(rootA2.result.runId));
+    assert.ok(cancelRes.cancelledRunIds.includes(diskRunId));
+    assert.equal(cancelRes.cancelledRunIds.includes(rootB.result.runId), false);
+
+    // Stubborn SIGTERM-ignoring process must have been escalated to SIGKILL and died.
+    await delay(80);
+    assert.equal(isProcessAlive(stubbornPid), false);
+
+    // Other conversation's bot must still be running and able to finish cleanly.
+    const checkB = await store.getRun(rootB.result.runId);
+    assert.equal(checkB?.status, 'running');
+    for (const rel of childHolders) rel();
+    const doneB = await router.waitForRun(rootB.result.runId, 2_000);
+    assert.equal(doneB?.status, 'completed');
+  });
+
+  it('cancels a run that was still in admission when cancelConversationRuns fired and cascades in-flight dispatchBot abort to children', async (t) => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    const basePi = createMockAdapter('pi');
+    let parentAborted = false;
+    let childAborted = false;
+    registry.register({
+      ...basePi,
+      async execute(_bot, req) {
+        if (req.task === 'parent-inflight') {
+          return new Promise<ExecuteResult>((resolve) => {
+            req.signal?.addEventListener('abort', () => {
+              parentAborted = true;
+              resolve({ status: 'cancelled', output: '', stderr: '', exitCode: null, commandPreview: 'pi', enforcementNote: 'mock:full' });
+            }, { once: true });
+          });
+        }
+        return new Promise<ExecuteResult>((resolve) => {
+          req.signal?.addEventListener('abort', () => {
+            childAborted = true;
+            resolve({ status: 'cancelled', output: '', stderr: '', exitCode: null, commandPreview: 'pi', enforcementNote: 'mock:full' });
+          }, { once: true });
+        });
+      },
+    });
+
+    const router = new BotRouter({ store, registry, zerogrokd: false });
+    t.after(async () => {
+      await router.shutdownAsync();
+    });
+    const bot = await store.createBot({
+      id: 'race-bot',
+      name: 'Race Bot',
+      agent: 'pi',
+      permissionMode: 'full',
+      routingPrompt: 'Race test',
+    });
+    const raceChildBot = await store.createBot({
+      id: 'race-child-bot',
+      name: 'Race Child Bot',
+      agent: 'pi',
+      permissionMode: 'full',
+      routingPrompt: 'Race child test',
+    });
+    const cwdRaceParent = path.join(tmpDir, 'race-parent');
+    const cwdRaceChild = path.join(tmpDir, 'race-child');
+    await Promise.all([mkdir(cwdRaceParent), mkdir(cwdRaceChild)]);
+
+    // 1. Mid-admission race: pause inside store.listBots while cancelConversationRuns fires
+    const convRace = 'conv-mid-admission';
+    const origListBots = store.listBots.bind(store);
+    let releaseLookup!: () => void;
+    const lookupGate = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    let pausedOnce = false;
+    store.listBots = async () => {
+      const list = await origListBots();
+      if (!pausedOnce) {
+        pausedOnce = true;
+        await lookupGate;
+      }
+      return list;
+    };
+
+    try {
+      const inflightDispatch = router.dispatchBot({
+        botId: bot.id,
+        task: 'mid-admission-child',
+        cwd: tmpDir,
+        conversationId: convRace,
+        waitMs: 2_000,
+      });
+      await delay(20);
+      await router.cancelConversationRuns(convRace);
+      releaseLookup();
+      const raceResult = await inflightDispatch;
+      assert.equal(raceResult.result.status, 'cancelled');
+    } finally {
+      store.listBots = origListBots;
+    }
+
+    // 2. Pre-detach caller abort on parent must immediately cascade to child in same rootRunId
+    const parentAc = new AbortController();
+    const parentPromise = router.dispatchBot({
+      botId: bot.id,
+      task: 'parent-inflight',
+      cwd: cwdRaceParent,
+      conversationId: 'conv-parent-cascade',
+      waitMs: 5_000,
+      signal: parentAc.signal,
+    });
+    await delay(25);
+    const parentStored = (await store.listRuns()).find((r) => r.task === 'parent-inflight');
+    assert.ok(parentStored);
+    const childPromise = router.dispatchBot({
+      botId: raceChildBot.id,
+      task: 'child-inflight',
+      cwd: cwdRaceChild,
+      parentRunId: parentStored.runId,
+      rootRunId: parentStored.runId,
+      callerBotId: bot.id,
+      callDepth: 1,
+      waitMs: 5_000,
+    });
+    await delay(25);
+    parentAc.abort();
+    const [pRes, cRes] = await Promise.all([parentPromise, childPromise]);
+    assert.equal(pRes.result.status, 'cancelled');
+    assert.equal(cRes.result.status, 'cancelled');
+    assert.equal(parentAborted, true);
+    assert.equal(childAborted, true);
+  });
+
+  it('supports single-model default, cross-engine multiModel same-task fan-out, mismatch rejection, and model-preserving retry', async (t) => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), 'zg-mm-router-'));
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'zg-mm-work-'));
+    t.after(async () => {
+      await rm(dataDir, { recursive: true, force: true });
+      await rm(workDir, { recursive: true, force: true });
+    });
+
+    const store = new BotStore({ dataDir });
+    await store.createBot({
+      id: 'reviewer',
+      name: 'Code Reviewer',
+      agent: 'pi',
+      model: 'openai/gpt-6.2-sol',
+      reasoningEffort: 'xhigh',
+      extraModels: [
+        { agent: 'codex', model: 'gpt-6.1-terra', reasoningEffort: 'high' },
+        { agent: 'antigravity', model: 'gemini-4-carbon-high' },
+      ],
+      routingPrompt: 'Review code carefully',
+      permissionMode: 'plan',
+    });
+    await store.createBot({
+      id: 'single-bot',
+      name: 'Single Bot',
+      agent: 'pi',
+      model: 'm-only',
+      routingPrompt: 'Single',
+      permissionMode: 'plan',
+    });
+    await store.createBot({
+      id: 'writer-bot',
+      name: 'Writer Bot',
+      agent: 'pi',
+      model: 'm1',
+      extraModels: [{ agent: 'codex', model: 'm2' }],
+      routingPrompt: 'Write',
+      permissionMode: 'full',
+    });
+
+    const executions: Array<{ agent: AgentType; model?: string; task: string; waitMs?: number }> = [];
+    const makeSlowOrFastAdapter = (agent: AgentType): AgentAdapter => ({
+      ...createMockAdapter(agent),
+      async execute(bot, req) {
+        executions.push({ agent, model: bot.model, task: req.task });
+        if (req.task.includes('HOLD_OPEN')) {
+          await new Promise<void>((resolve) => {
+            if (req.signal?.aborted) return resolve();
+            req.signal?.addEventListener('abort', () => resolve(), { once: true });
+            setTimeout(resolve, 600);
+          });
+        }
+        return {
+          status: 'completed',
+          exitCode: 0,
+          output: `reviewed by ${agent}/${bot.model ?? 'default'} for ${req.task}`,
+          stderr: '',
+          commandPreview: `${agent} --model ${bot.model ?? ''}`,
+          enforcementNote: `${agent}:${bot.permissionMode}`,
+        };
+      },
+    });
+
+    const registry = new AdapterRegistry();
+    registry.register(makeSlowOrFastAdapter('pi'));
+    registry.register(makeSlowOrFastAdapter('codex'));
+    registry.register(makeSlowOrFastAdapter('antigravity'));
+    const router = new BotRouter({
+      store,
+      registry,
+      runner: defaultCommandRunner,
+      zerogrokd: false,
+    });
+    t.after(async () => {
+      await router.shutdownAsync();
+    });
+
+    // 1. Normal task runs ONLY the primary model (pi / openai/gpt-6.2-sol)
+    const normal = await router.dispatchBot({
+      botId: 'reviewer',
+      task: 'normal routine check',
+      cwd: workDir,
+      waitMs: 5_000,
+    });
+    assert.equal(normal.result.status, 'completed');
+    assert.equal(normal.result.agent, 'pi');
+    assert.equal(normal.result.requestedModel, 'openai/gpt-6.2-sol');
+    assert.equal(executions.length, 1);
+
+    // 2. Reject multiModel=true on single-model bot
+    await assert.rejects(
+      router.dispatchBotMultiModel({
+        botId: 'single-bot',
+        task: 'important task',
+        cwd: workDir,
+        multiModel: true,
+        waitMs: 5_000,
+      }),
+      (err: unknown) => err instanceof BotRouterError && err.code === 'invalid_request',
+    );
+
+    // 3. Reject writable multi-model when zerogrokd is unavailable
+    await assert.rejects(
+      router.dispatchBotMultiModel({
+        botId: 'writer-bot',
+        task: 'important write task',
+        cwd: workDir,
+        multiModel: true,
+        waitMs: 5_000,
+      }),
+      (err: unknown) => err instanceof BotRouterError && err.code === 'zerogrokd_required',
+    );
+
+    // 4. Important task with models subset (>= 2) runs concurrently across engines on the exact same task
+    executions.length = 0;
+    const subsetRes = await router.dispatchBotMultiModel({
+      botId: 'reviewer',
+      task: 'audit auth.ts',
+      cwd: workDir,
+      models: ['openai/gpt-6.2-sol', 'codex/gpt-6.1-terra'],
+      waitMs: 5_000,
+    });
+    assert.equal(subsetRes.isError, false);
+    assert.equal(subsetRes.result.multiModel, true);
+    assert.equal(subsetRes.result.runs.length, 2);
+    assert.deepEqual(
+      subsetRes.result.runs.map((r) => r.agent).sort(),
+      ['codex', 'pi'],
+    );
+    assert.ok(subsetRes.result.runs[0].output.includes('openai/gpt-6.2-sol'));
+    assert.ok(subsetRes.result.runs[1].output.includes('gpt-6.1-terra'));
+
+    // 5. While primary model is running HOLD_OPEN task, launching a DIFFERENT model for another task is rejected with multi_model_task_mismatch
+    const holdPromise = router.dispatchBot({
+      botId: 'reviewer',
+      task: 'HOLD_OPEN task A',
+      cwd: workDir,
+      waitMs: 5_000,
+    });
+    await delay(30);
+    await assert.rejects(
+      router.dispatchBotMultiModel({
+        botId: 'reviewer',
+        task: 'different task B',
+        cwd: workDir,
+        multiModel: true,
+        waitMs: 5_000,
+      }),
+      (err: unknown) => err instanceof BotRouterError && err.code === 'multi_model_task_mismatch',
+    );
+    await holdPromise;
+
+    // 6. retryRun preserves the non-primary extra model profile rather than reverting to primary
+    const codexItem = subsetRes.result.runs.find((r) => r.agent === 'codex')!;
+    const retried = await router.retryRun({ runId: codexItem.runId, waitMs: 5_000 });
+    assert.equal(retried.result.agent, 'codex');
+    assert.equal(retried.result.requestedModel, 'gpt-6.1-terra');
+    assert.equal(retried.result.modelProfileKey, codexItem.modelProfileKey);
+
+    // 7. retryRun drops old multiModelGroupId when cwdOverride points to a different directory,
+    // and rejects skipMerge without zerogrokd on writable multi-model runs
+    const otherDir = await mkdtemp(path.join(os.tmpdir(), 'zg-mm-other-'));
+    t.after(async () => rm(otherDir, { recursive: true, force: true }));
+    const retriedOtherCwd = await router.retryRun({
+      runId: codexItem.runId,
+      cwdOverride: otherDir,
+      waitMs: 5_000,
+    });
+    assert.equal(retriedOtherCwd.result.multiModelGroupId, undefined);
+    await store.appendRun({
+      runId: 'fake-writable-mm-run',
+      botId: 'writer-bot',
+      botName: 'Writer Bot',
+      agent: 'pi',
+      permissionMode: 'full',
+      cwd: workDir,
+      task: 'write x',
+      status: 'failed',
+      exitCode: 1,
+      output: '',
+      commandPreview: 'pi',
+      startedAt: new Date().toISOString(),
+      multiModelGroupId: 'grp-w1',
+      multiModelTaskHash: 'hash-w1',
+      modelProfileKey: 'pi:m1',
+    });
+    await assert.rejects(
+      router.retryRun({ runId: 'fake-writable-mm-run', waitMs: 5_000 }),
+      (err: unknown) => err instanceof BotRouterError && err.code === 'zerogrokd_required',
+    );
+  });
+
+  it('includes multi-model profile & diff fields in peer_wait and preserves denied status in peer_call', async (t) => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), 'zg-mm-peer-'));
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'zg-mm-peer-work-'));
+    t.after(async () => {
+      await rm(dataDir, { recursive: true, force: true });
+      await rm(workDir, { recursive: true, force: true });
+    });
+
+    const store = new BotStore({ dataDir });
+    await store.createBot({
+      id: 'parent',
+      name: 'Parent',
+      agent: 'pi',
+      routingPrompt: 'Lead',
+      permissionMode: 'agent',
+      allowedPeerIds: ['rev-mm', 'denied-mm'],
+    });
+    await store.createBot({
+      id: 'rev-mm',
+      name: 'Reviewer MM',
+      agent: 'pi',
+      model: 'm1',
+      extraModels: [{ agent: 'codex', model: 'm2' }],
+      routingPrompt: 'Review',
+      permissionMode: 'plan',
+    });
+    await store.createBot({
+      id: 'denied-mm',
+      name: 'Denied MM',
+      agent: 'pi',
+      model: 'm1',
+      extraModels: [{ agent: 'codex', model: 'm2' }],
+      routingPrompt: 'Denied',
+      permissionMode: 'plan',
+    });
+
+    const makeMock = (agent: AgentType, status: 'completed' | 'denied'): AgentAdapter => ({
+      ...createMockAdapter(agent),
+      mcpBridgeModes: ['agent', 'full'],
+      async execute(bot, req) {
+        if (bot.id === 'parent' && req.mcpBridge) {
+          const client = new Client({ name: 'parent-cli', version: '1.0.0' });
+          const transport = new StreamableHTTPClientTransport(new URL(req.mcpBridge.url), {
+            requestInit: { headers: { authorization: `Bearer ${req.mcpBridge.token}` } },
+          });
+          await client.connect(transport);
+          const disp = await client.callTool({
+            name: 'peer_dispatch',
+            arguments: { botId: 'rev-mm', task: 'check file', multiModel: true },
+          });
+          const dispJson = disp.structuredContent as { runIds: string[] };
+          const waited = await client.callTool({
+            name: 'peer_wait',
+            arguments: { runIds: dispJson.runIds, mode: 'all' },
+          });
+          const deniedCall = await client.callTool({
+            name: 'peer_call',
+            arguments: { botId: 'denied-mm', task: 'denied check', multiModel: true },
+          });
+          await client.callTool({
+            name: 'submit_handoff',
+            arguments: {
+              status: 'done',
+              summary: JSON.stringify({
+                waitResults: (waited.structuredContent as { results: unknown[] }).results,
+                deniedStatus: (deniedCall.structuredContent as { status: string }).status,
+              }),
+              artifacts: [],
+              evidence: ['checked'],
+            },
+          });
+          await client.close();
+          return {
+            status: 'completed',
+            exitCode: 0,
+            output: 'parent done',
+            stderr: '',
+            commandPreview: 'pi',
+            enforcementNote: 'pi:agent',
+          };
+        }
+        return {
+          status: bot.id === 'denied-mm' ? 'denied' : status,
+          exitCode: bot.id === 'denied-mm' ? 1 : 0,
+          output: `${agent}/${bot.model}`,
+          stderr: bot.id === 'denied-mm' ? 'denied by policy' : '',
+          commandPreview: agent,
+          enforcementNote: `${agent}:${bot.permissionMode}`,
+        };
+      },
+    });
+
+    const registry = new AdapterRegistry();
+    registry.register(makeMock('pi', 'completed'));
+    registry.register(makeMock('codex', 'completed'));
+    const router = new BotRouter({ store, registry, runner: defaultCommandRunner, zerogrokd: false });
+    t.after(async () => router.shutdownAsync());
+
+    const res = await router.dispatchBot({
+      botId: 'parent',
+      task: 'coordinate multi-model peers',
+      cwd: workDir,
+      waitMs: 10_000,
+    });
+    assert.equal(res.result.status, 'completed');
+    const summaryData = JSON.parse(res.result.handoff!.summary) as {
+      waitResults: Array<{ agent?: string; modelProfileKey?: string }>;
+      deniedStatus: string;
+    };
+    assert.equal(summaryData.waitResults.length, 2);
+    assert.deepEqual(
+      summaryData.waitResults.map((r) => r.modelProfileKey).sort(),
+      ['codex:m2', 'pi:m1'],
+    );
+    assert.equal(summaryData.deniedStatus, 'denied');
+  });
+
+  it('cancels spawned daemon slot and cleans up donePromise if hotSwapSlot appendRun rejects on race', async (t) => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), 'zg-swap-race-'));
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'zg-swap-race-w-'));
+    t.after(async () => {
+      await rm(dataDir, { recursive: true, force: true });
+      await rm(workDir, { recursive: true, force: true });
+    });
+
+    const store = new BotStore({ dataDir });
+    await store.createBot({
+      id: 'rev',
+      name: 'Reviewer',
+      agent: 'pi',
+      model: 'm1',
+      routingPrompt: 'Review',
+      permissionMode: 'plan',
+    });
+    await store.appendRun({
+      runId: 'src-swap-1',
+      botId: 'rev',
+      botName: 'Reviewer',
+      agent: 'pi',
+      permissionMode: 'plan',
+      cwd: workDir,
+      task: 'review x',
+      status: 'failed',
+      exitCode: 1,
+      output: '',
+      commandPreview: 'pi',
+      startedAt: new Date().toISOString(),
+      slotId: 'slot-race-1',
+      slotEpoch: 1,
+      modelProfileKey: 'pi:m1',
+    });
+
+    const cancelledDaemonIds: string[] = [];
+    const fakeDaemon = Object.create((await import('../../../src/mcp/zerogrokd-client.ts')).ZerogrokdClient.prototype) as {
+      hotSwapSlot: () => Promise<unknown>;
+      waitSlot: (_slotId: string, sig: AbortSignal) => Promise<undefined>;
+      cancelRun: (id: string) => Promise<void>;
+      waitForEvents: (_opts?: unknown, sig?: AbortSignal) => Promise<unknown>;
+      inspectDag: () => Promise<{ runs: [] }>;
+      shutdown: () => Promise<void>;
+    };
+    fakeDaemon.hotSwapSlot = async () => ({
+      newRunId: 'daemon-swap-2',
+      fencing: { epoch: 2 },
+    });
+    fakeDaemon.waitSlot = (_slotId: string, sig: AbortSignal) =>
+      new Promise((resolve) => {
+        if (sig.aborted) return resolve(undefined);
+        sig.addEventListener('abort', () => resolve(undefined), { once: true });
+      });
+    fakeDaemon.cancelRun = async (id: string) => {
+      cancelledDaemonIds.push(id);
+    };
+    fakeDaemon.waitForEvents = (_opts: unknown, sig?: AbortSignal) =>
+      new Promise((resolve) => {
+        if (sig?.aborted) return resolve(undefined);
+        sig?.addEventListener('abort', () => resolve(undefined), { once: true });
+      });
+    fakeDaemon.inspectDag = async () => ({ runs: [] });
+    fakeDaemon.shutdown = async () => {};
+
+    const registry = new AdapterRegistry();
+    registry.register(createMockAdapter('pi'));
+    const router = new BotRouter({
+      store,
+      registry,
+      zerogrokd: fakeDaemon as never,
+    });
+    t.after(async () => router.shutdownAsync());
+
+    const { RunAdmissionError } = await import('../../../src/store/bot-store.ts');
+    t.mock.method(store, 'appendRun', async () => {
+      throw new RunAdmissionError('multi_model_task_mismatch: simulated race');
+    });
+
+    await assert.rejects(
+      router.hotSwapSlot({ runId: 'src-swap-1', reason: 'race_test', waitMs: 0 }),
+      (err: unknown) => err instanceof BotRouterError && err.code === 'multi_model_task_mismatch',
+    );
+    assert.deepEqual(cancelledDaemonIds, ['daemon-swap-2']);
+  });
+
+  it('rejects hotSwapSlot with revisedTask when another multi-model sibling is active on the same bot', async (t: TestContext) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'zg-swap-rev-'));
+    t.after(async () => rm(tmpDir, { recursive: true, force: true }));
+
+    const store = new BotStore({ dataDir: tmpDir });
+    await store.createBot({
+      id: 'reviewer',
+      name: 'Reviewer',
+      agent: 'pi',
+      model: 'm1',
+      extraModels: [{ agent: 'codex', model: 'm2' }],
+      permissionMode: 'plan',
+      routingPrompt: 'Review',
+    });
+
+    await store.appendRun({
+      runId: 'mm-active-1',
+      botId: 'reviewer',
+      botName: 'Reviewer',
+      agent: 'pi',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 'Task A',
+      status: 'running',
+      ownerPid: process.pid,
+      exitCode: null,
+      output: '',
+      commandPreview: 'pi',
+      startedAt: new Date().toISOString(),
+      slotId: 'slot-mm-1',
+      slotEpoch: 1,
+      multiModelGroupId: 'grp-A',
+      multiModelTaskHash: 'hash-A',
+      modelProfileKey: 'pi:m1',
+    });
+    await store.appendRun({
+      runId: 'mm-failed-2',
+      botId: 'reviewer',
+      botName: 'Reviewer',
+      agent: 'codex',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 'Task A',
+      status: 'failed',
+      ownerPid: process.pid,
+      exitCode: 1,
+      output: '',
+      commandPreview: 'codex',
+      startedAt: new Date().toISOString(),
+      slotId: 'slot-mm-2',
+      slotEpoch: 1,
+      multiModelGroupId: 'grp-A',
+      multiModelTaskHash: 'hash-A',
+      modelProfileKey: 'codex:m2',
+    });
+
+    const fakeDaemon = Object.create((await import('../../../src/mcp/zerogrokd-client.ts')).ZerogrokdClient.prototype);
+    let swapCalls = 0;
+    fakeDaemon.hotSwapSlot = async () => {
+      swapCalls += 1;
+      return { newRunId: 'daemon-should-not-spawn', fencing: { epoch: 2 } };
+    };
+    fakeDaemon.waitSlot = async () => undefined;
+    fakeDaemon.cancelRun = async () => {};
+    fakeDaemon.waitForEvents = (_opts: unknown, sig?: AbortSignal) =>
+      new Promise((resolve) => {
+        if (sig?.aborted) return resolve(undefined);
+        sig?.addEventListener('abort', () => resolve(undefined), { once: true });
+      });
+    fakeDaemon.inspectDag = async () => ({ runs: [] });
+    fakeDaemon.shutdown = async () => {};
+
+    const registry = new AdapterRegistry();
+    registry.register(createMockAdapter('pi'));
+    registry.register(createMockAdapter('codex'));
+    const router = new BotRouter({ store, registry, zerogrokd: fakeDaemon as never });
+    t.after(async () => router.shutdownAsync());
+
+    await assert.rejects(
+      router.hotSwapSlot({
+        runId: 'mm-failed-2',
+        revisedTask: 'Completely Different Task B',
+        reason: 'drift_test',
+        waitMs: 0,
+      }),
+      (err: unknown) => err instanceof BotRouterError && err.code === 'multi_model_task_mismatch',
+    );
+    assert.equal(swapCalls, 0, 'daemon hotSwapSlot must not be called on rejected revisedTask mismatch');
+  });
+
+  it('rejects empty models:[], non-cow skipMerge, preserves skipMerge on same-bot retryRun override, aborts partial multi-model startup failures, and enforces <=8KB 5-model peer payload cap', async (t: TestContext) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'zg-mm-hardening-'));
+    t.after(async () => rm(tmpDir, { recursive: true, force: true }));
+
+    const store = new BotStore({ dataDir: tmpDir });
+    await store.createBot({
+      id: 'dual',
+      name: 'Dual',
+      agent: 'pi',
+      model: 'm1',
+      extraModels: [{ agent: 'codex', model: 'm2' }],
+      permissionMode: 'full',
+      routingPrompt: 'Code',
+    });
+    await store.createBot({
+      id: 'caller',
+      name: 'Caller',
+      agent: 'pi',
+      permissionMode: 'full',
+      routingPrompt: 'Call',
+    });
+    await store.createBot({
+      id: 'plan-multi',
+      name: 'PlanMulti',
+      agent: 'pi',
+      model: 'm1',
+      extraModels: [
+        { agent: 'codex', model: 'm2' },
+        { agent: 'codex', model: 'm3' },
+        { agent: 'pi', model: 'm4' },
+        { agent: 'pi', model: 'm5' },
+      ],
+      permissionMode: 'plan',
+      routingPrompt: 'Plan',
+    });
+
+    const fakeDaemon = Object.create((await import('../../../src/mcp/zerogrokd-client.ts')).ZerogrokdClient.prototype);
+    fakeDaemon.ensureStarted = async () => {};
+    fakeDaemon.resolveCodex = async () => undefined;
+    fakeDaemon.createAndRunSlot = async () => ({
+      slotId: 'slot-mock',
+      runId: 'run-mock',
+      fencing: { epoch: 1 },
+    });
+    fakeDaemon.waitSlot = async () => undefined;
+    fakeDaemon.cancelRun = async () => {};
+    fakeDaemon.waitForEvents = (_opts: unknown, sig?: AbortSignal) =>
+      new Promise((resolve) => {
+        if (sig?.aborted) return resolve(undefined);
+        sig?.addEventListener('abort', () => resolve(undefined), { once: true });
+      });
+    fakeDaemon.inspectDag = async () => ({ runs: [] });
+    fakeDaemon.shutdown = async () => {};
+
+    const registry = new AdapterRegistry();
+    const piBase = createMockAdapter('pi', {
+      exec: async ({ signal }) => {
+        await new Promise((_, reject) => {
+          if (signal?.aborted) return reject(new Error('aborted'));
+          signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+        return { status: 'completed', exitCode: 0, output: 'ok', stderr: '', durationMs: 10, commandPreview: 'pi', enforcementNote: 'mock' };
+      },
+    });
+    const codexBase = {
+      ...createMockAdapter('codex'),
+      mcpBridgeModes: ['plan'] as const,
+    };
+    registry.register(piBase);
+    registry.register(codexBase);
+
+    const router = new BotRouter({ store, registry, zerogrokd: fakeDaemon as never });
+    t.after(async () => router.shutdownAsync());
+
+    // 1. models: [] must throw invalid_request rather than fanning out all profiles
+    await assert.rejects(
+      router.dispatchBotMultiModel({
+        botId: 'plan-multi',
+        task: 'Check empty models',
+        cwd: tmpDir,
+        models: [],
+      }),
+      (err: unknown) => err instanceof BotRouterError && err.code === 'invalid_request',
+    );
+
+    // 2. Non-cow isolationMode with writable multi-model or explicit skipMerge must fail closed
+    await assert.rejects(
+      router.dispatchBotMultiModel({
+        botId: 'dual',
+        task: 'Non-cow writable',
+        cwd: tmpDir,
+        isolationMode: 'shared',
+        multiModel: true,
+      }),
+      (err: unknown) => err instanceof BotRouterError && err.code === 'invalid_request',
+    );
+    await assert.rejects(
+      router.dispatchBot({
+        botId: 'dual',
+        task: 'Explicit skipMerge shared',
+        cwd: tmpDir,
+        isolationMode: 'shared',
+        skipMerge: true,
+      }),
+      (err: unknown) => err instanceof BotRouterError && err.code === 'invalid_request',
+    );
+
+    // 3. Partial startup failure in dispatchBotMultiModel aborts sibling promptly and leaves no running records
+    const bridgeObj = (router as unknown as { bridge: { registerRun: (binding: { botId: string }, ttl: number) => Promise<unknown> } }).bridge;
+    const restoreRegisterRun = t.mock.method(bridgeObj, 'registerRun', async (binding: { botId: string }) => {
+      throw new Error(`codex startup boom (${binding.botId})`);
+    });
+    const tPartialStart = Date.now();
+    await assert.rejects(
+      router.dispatchBotMultiModel({
+        botId: 'plan-multi',
+        task: 'Partial failure test',
+        cwd: tmpDir,
+        models: ['pi:m1', 'codex:m2'],
+        waitMs: 5_000,
+      }),
+      /codex startup boom/,
+    );
+    assert.ok(Date.now() - tPartialStart < 2_500, 'sibling run must abort promptly instead of waiting 5000ms');
+    restoreRegisterRun.mock.restore();
+    const runsAfterPartialFail = await store.listRuns();
+    assert.equal(runsAfterPartialFail.filter((r) => r.status === 'running').length, 0);
+
+    // 4. retryRun with explicit same-bot botIdOverride preserves modelProfile, multiModelGroupId, and skipMerge: true
+    let capturedSkipMerge: boolean | undefined;
+    let capturedModel: string | undefined;
+    fakeDaemon.createAndRunSlot = async (req: { skipMerge?: boolean; worker?: { args?: string[] } }) => {
+      capturedSkipMerge = req.skipMerge;
+      return { slotId: 'slot-retry-cow', runId: 'run-retry-cow', fencing: { epoch: 1 } };
+    };
+    fakeDaemon.waitSlot = async () => ({
+      slotId: 'slot-retry-cow',
+      runId: 'run-retry-cow',
+      state: 'completed',
+      exitCode: 0,
+      mergeOutcome: {
+        status: 'skipped',
+        writeSet: { added: [], modified: [], deleted: [] },
+        conflictFiles: [],
+        conflictPatchPath: path.join(tmpDir, 'retry.patch'),
+        detail: 'skip_merge enabled',
+      },
+    });
+    const origRunBot = registry.get('codex')!;
+    const restoreRetryExec = t.mock.method(
+      origRunBot,
+      'execute',
+      async (
+        botCfg: { model?: string },
+        req: { cwd: string },
+        runner: (spec: CommandSpec) => Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean; durationMs: number; commandPreview: string; mergeStatus?: string; diffPatchPath?: string }>,
+      ) => {
+        capturedModel = botCfg.model;
+        const r = await runner({ cmd: process.execPath, args: ['-e', 'process.exit(0)'], cwd: req.cwd });
+        return {
+          status: r.exitCode === 0 ? 'completed' : 'failed',
+          output: r.stdout,
+          stderr: r.stderr,
+          exitCode: r.exitCode,
+          durationMs: r.durationMs,
+          commandPreview: r.commandPreview,
+          enforcementNote: 'mock:full',
+          ...(r.mergeStatus ? { mergeStatus: r.mergeStatus } : {}),
+          ...(r.diffPatchPath ? { diffPatchPath: r.diffPatchPath } : {}),
+        } as ExecuteResult;
+      },
+    );
+    await store.appendRun({
+      runId: 'mm-retry-src',
+      botId: 'dual',
+      botName: 'Dual',
+      agent: 'codex',
+      permissionMode: 'full',
+      cwd: tmpDir,
+      task: 'Write patch',
+      status: 'failed',
+      ownerPid: process.pid,
+      exitCode: 1,
+      output: '',
+      commandPreview: 'codex',
+      startedAt: new Date().toISOString(),
+      isolationMode: 'cow',
+      multiModelGroupId: 'grp-retry-1',
+      multiModelTaskHash: 'hash-retry-1',
+      modelProfileKey: 'codex:m2',
+    });
+    const retried = await router.retryRun({
+      runId: 'mm-retry-src',
+      botIdOverride: 'dual',
+      waitMs: 5_000,
+    });
+    restoreRetryExec.mock.restore();
+    assert.equal(capturedSkipMerge, true);
+    assert.equal(capturedModel, 'm2');
+    const retriedRec = await store.getRun(retried.result.runId);
+    assert.equal(retriedRec?.multiModelGroupId, 'grp-retry-1');
+    assert.equal(retriedRec?.mergeStatus, 'skipped');
+
+    // 5. 5-model peer_call payload cap strictly enforces <= 8192 bytes even with heavy artifacts/unblock/error/outputRef
+    const buildHeavyHandoffOutput = (tag: string) => {
+      const env = {
+        status: 'blocked',
+        summary: `${tag}: ` + 'S'.repeat(1200),
+        artifacts: [0, 1, 2, 3].map((idx) => ({
+          path: `/tmp/${tag}/artifact-${idx}-${'a'.repeat(160)}.ts`,
+          kind: 'diff',
+          note: `${tag}-note-${idx}-` + 'N'.repeat(210),
+        })),
+        evidence: [0, 1, 2].map((idx) => `${tag}-evidence-${idx}-` + 'E'.repeat(100)),
+        unblock: `${tag}-unblock-` + 'U'.repeat(340),
+      };
+      return `\`\`\`zerogrok-handoff\n${JSON.stringify(env)}\n\`\`\``;
+    };
+    const heavyBridgeRouter = new BotRouter({
+      store,
+      registry: (() => {
+        const reg = new AdapterRegistry();
+        reg.register(createMockAdapter('pi', {
+          exec: async () => ({
+            status: 'failed',
+            exitCode: 1,
+            output: buildHeavyHandoffOutput('pi'),
+            stderr: 'stderr-pi-' + 'Z'.repeat(300),
+            durationMs: 50,
+            commandPreview: 'pi',
+            enforcementNote: 'mock',
+          }),
+        }));
+        reg.register(createMockAdapter('codex', {
+          exec: async () => ({
+            status: 'failed',
+            exitCode: 1,
+            output: buildHeavyHandoffOutput('codex'),
+            stderr: 'stderr-codex-' + 'Z'.repeat(300),
+            durationMs: 50,
+            commandPreview: 'codex',
+            enforcementNote: 'mock',
+          }),
+        }));
+        return reg;
+      })(),
+    });
+    t.after(async () => heavyBridgeRouter.shutdownAsync());
+    const routerInternals = heavyBridgeRouter as unknown as {
+      bridge: {
+        registerRun: (
+          binding: {
+            runId: string;
+            botId: string;
+            rootRunId: string;
+            callDepth: number;
+            callChain: string[];
+            cwd: string;
+            canCallPeers: boolean;
+            onSubmitHandoff: () => Promise<void>;
+          },
+          ttlSec: number,
+        ) => Promise<{ url: string; token: string }>;
+      };
+      activeRuns: Map<string, unknown>;
+    };
+    const callerSpec = await routerInternals.bridge.registerRun(
+      {
+        runId: 'parent-cap-5',
+        botId: 'caller',
+        rootRunId: 'parent-cap-5',
+        callDepth: 0,
+        callChain: ['caller'],
+        cwd: tmpDir,
+        canCallPeers: true,
+        onSubmitHandoff: async () => {},
+      },
+      3600,
+    );
+    const parentStored = await store.appendRun({
+      runId: 'parent-cap-5',
+      botId: 'caller',
+      botName: 'Caller',
+      agent: 'pi',
+      permissionMode: 'full',
+      cwd: tmpDir,
+      task: 'Parent',
+      status: 'running',
+      ownerPid: process.pid,
+      exitCode: null,
+      output: '',
+      commandPreview: 'pi',
+      startedAt: new Date().toISOString(),
+    });
+    assert.ok(parentStored);
+    // Keep parent active in activeRuns so requireActiveBridgeParent passes
+    routerInternals.activeRuns.set('parent-cap-5', {
+      finishing: false,
+      controller: new AbortController(),
+      conversationId: undefined,
+    });
+    const client = new Client({ name: 'test-cap', version: '1.0.0' });
+    const transport = new StreamableHTTPClientTransport(new URL(callerSpec.url), {
+      requestInit: { headers: { Authorization: `Bearer ${callerSpec.token}` } },
+    });
+    await client.connect(transport);
+    try {
+      const peerRes = await client.callTool({
+        name: 'peer_call',
+        arguments: {
+          botId: 'plan-multi',
+          task: 'Heavy 5-model check',
+          multiModel: true,
+        },
+      });
+      const textContent = (peerRes.content as Array<{ text?: string }>)[0]?.text ?? '';
+      assert.ok(
+        Buffer.byteLength(textContent, 'utf8') <= 8192,
+        `5-model peer_call payload must fit <= 8192 bytes (got ${Buffer.byteLength(textContent, 'utf8')})`,
+      );
+      const parsedCap = JSON.parse(textContent) as { multiModel?: boolean; runs?: unknown[] };
+      assert.equal(parsedCap.multiModel, true);
+      assert.equal(parsedCap.runs?.length, 5);
+    } finally {
+      routerInternals.activeRuns.delete('parent-cap-5');
+      await client.close();
+    }
   });
 });

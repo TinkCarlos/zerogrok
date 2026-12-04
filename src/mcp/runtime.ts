@@ -1,4 +1,5 @@
-import { readFile, stat } from 'node:fs/promises';
+import { existsSync, mkdirSync, watch, type FSWatcher } from 'node:fs';
+import { readFile, stat, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,11 +33,18 @@ import {
   type DiagnosticsIssue,
   type DiagnosticsReport,
 } from '../shared/types.ts';
-import { resolveEffectivePluginSettings } from '../shared/plugin-data.ts';
+import {
+  CONVERSATION_CANCEL_SIGNAL_PREFIX,
+  readConversationTitle,
+  readConversationTitleIndex,
+  readConversationWorkspace,
+  resolveEffectivePluginSettings,
+} from '../shared/plugin-data.ts';
 import { isProcessAlive, STALE_NO_PID_MS } from '../shared/run-liveness.ts';
 import {
   DEFAULT_SUMMARY_INLINE_BYTES,
   DEFAULT_SYNC_WAIT_MS,
+  ExtraModelsSchema,
   MAX_SYNC_WAIT_MS,
   MIN_SYNC_WAIT_MS,
   ObjectiveGateSchema,
@@ -47,6 +55,7 @@ import { resolveProjectPath } from '../shared/project-path.ts';
 import {
   ALL_PROJECTS,
   UNATTRIBUTED_PROJECT,
+  compareRunTime,
   groupRunsByConversationOrRoot,
   groupRunsByRoot,
   parseConversationGroupId,
@@ -57,12 +66,16 @@ import {
 import { ConversationRunIndex } from '../overview/conversation-runs.ts';
 import { BotStore } from '../store/bot-store.ts';
 import { compactRunForSummary } from './handoff.ts';
+import {
+  ConversationTitleResolver,
+  type ConversationTitleResolverLike,
+} from './conversation-titles.ts';
 import { BotRouter, BotRouterError } from './router.ts';
 import {
   INLINE_CARD_RESOURCE_URI, RUNTIME_ABI_VERSION, UI_RESOURCE_URI, type RuntimeUi,
 } from './artifacts.ts';
 import { OverviewCdpBridge, type HostConversationSnapshot, type OverviewBridgeOptions } from '../overview/cdp-bridge.ts';
-import { capDispatchResultForMcp, capRunsForMcpResult, jsonToolResult } from './tool-results.ts';
+import { capDispatchResultForMcp, capMultiModelDispatchResultForMcp, capRunsForMcpResult, jsonToolResult } from './tool-results.ts';
 import { PluginUpdater, type PluginUpdaterOptions } from './updater.ts';
 
 export { RUNTIME_ABI_VERSION };
@@ -77,6 +90,7 @@ export interface BotMcpServerOptions {
   overviewBridge?: boolean | Partial<OverviewBridgeOptions>;
   antigravityAppDataDir?: string;
   conversationIndex?: ConversationRunIndex | false;
+  conversationTitleResolver?: ConversationTitleResolverLike | false;
   updater?: PluginUpdater;
   updaterOptions?: Partial<PluginUpdaterOptions>;
   enableAutoUpdateScheduler?: boolean;
@@ -104,7 +118,15 @@ function errorToolResult(err: unknown) {
   return {
     isError: true,
     content: [{ type: 'text' as const, text: message }],
-    ...(code ? { structuredContent: { code, error: message, ...(code === 'busy' ? { status: 'failed' } : {}) } } : {}),
+    ...(code
+      ? {
+          structuredContent: {
+            code,
+            error: message,
+            ...(code === 'busy' || code === 'multi_model_task_mismatch' ? { status: 'failed' } : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -119,6 +141,19 @@ function shouldAutoEnableOverviewBridge(options: RuntimeOptions, dataDir: string
   if (options.overviewBridge) return true;
   if (process.env.ZEROGROK_DISABLE_OVERVIEW_BRIDGE === '1') return false;
   if (process.env.ZEROGROK_ENABLE_OVERVIEW_BRIDGE === '1') return true;
+  if (options.store || options.runner || options.registry) return false;
+  return isRealPluginDataDir(dataDir);
+}
+
+export function shouldAutoEnableConversationTitles(
+  options: Pick<BotMcpServerOptions, 'conversationTitleResolver' | 'store' | 'runner' | 'registry'>,
+  dataDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (options.conversationTitleResolver === false) return false;
+  if (options.conversationTitleResolver) return true;
+  if (env.ZEROGROK_DISABLE_CONVERSATION_TITLES === '1') return false;
+  if (env.ZEROGROK_ENABLE_CONVERSATION_TITLES === '1') return true;
   if (options.store || options.runner || options.registry) return false;
   return isRealPluginDataDir(dataDir);
 }
@@ -138,6 +173,14 @@ export function createBotRuntime(options: RuntimeOptions) {
   const store = options.store ?? new BotStore({ dataDir: options.dataDir });
   const registry = options.registry ?? createDefaultAdapterRegistry();
   const conversationIndex = resolveConversationIndex(options, store.dataDir);
+  const conversationTitlesExplicitlyDisabled =
+    options.conversationTitleResolver === false ||
+    process.env.ZEROGROK_DISABLE_CONVERSATION_TITLES === '1';
+  const conversationTitlesEnabled = shouldAutoEnableConversationTitles(options, store.dataDir);
+  const conversationTitleResolver: ConversationTitleResolverLike =
+    options.conversationTitleResolver && typeof options.conversationTitleResolver === 'object'
+      ? options.conversationTitleResolver
+      : new ConversationTitleResolver({ enabled: conversationTitlesEnabled });
   const router = new BotRouter({ store, registry, runner: options.runner, conversationIndex });
   const server = new McpServer({
     name: 'zerogrok',
@@ -170,10 +213,68 @@ export function createBotRuntime(options: RuntimeOptions) {
     ? new OverviewCdpBridge({
         dataDir: store.dataDir,
         version: buildId,
+        onConversationStop: async (conversationId) => {
+          await router.cancelConversationRuns(conversationId);
+          overviewBridge?.notifyChange();
+        },
         ...(typeof options.overviewBridge === 'object' ? options.overviewBridge : {}),
       })
     : undefined;
   overviewBridge?.start();
+
+  const runtimeStartedMs = Date.now();
+  const hookStateDir = path.join(store.dataDir, '.hook-state');
+  let cancelSignalWatcher: FSWatcher | undefined;
+  const inFlightSignalFiles = new Set<string>();
+  const consumeCancelSignalFile = async (fileName: string) => {
+    if (
+      !fileName.startsWith(CONVERSATION_CANCEL_SIGNAL_PREFIX) ||
+      !fileName.endsWith('.json') ||
+      inFlightSignalFiles.has(fileName)
+    ) {
+      return;
+    }
+    inFlightSignalFiles.add(fileName);
+    const fullPath = path.join(hookStateDir, fileName);
+    let convId = '';
+    let requestedAtMs = 0;
+    try {
+      const raw = await readFile(fullPath, 'utf8');
+      await unlink(fullPath).catch(() => {});
+      const parsed = JSON.parse(raw) as { conversationId?: unknown; requestedAtMs?: unknown };
+      convId = typeof parsed?.conversationId === 'string' ? parsed.conversationId.trim() : '';
+      requestedAtMs = typeof parsed?.requestedAtMs === 'number' ? parsed.requestedAtMs : 0;
+    } catch {
+      // Ignore transient ENOENT / partial writes or malformed cancel signals.
+    } finally {
+      inFlightSignalFiles.delete(fileName);
+    }
+    const nowMs = Date.now();
+    if (
+      convId &&
+      requestedAtMs >= runtimeStartedMs - 2_000 &&
+      nowMs - requestedAtMs <= 30_000
+    ) {
+      await router.cancelConversationRuns(convId);
+      overviewBridge?.notifyChange();
+    }
+  };
+  const ensureCancelSignalWatcher = () => {
+    if (cancelSignalWatcher || !existsSync(store.dataDir)) return;
+    try {
+      mkdirSync(hookStateDir, { recursive: true });
+      cancelSignalWatcher = watch(hookStateDir, (_event, filename) => {
+        if (typeof filename === 'string' && filename.startsWith(CONVERSATION_CANCEL_SIGNAL_PREFIX)) {
+          void consumeCancelSignalFile(filename);
+        }
+      });
+      cancelSignalWatcher.on('error', () => {});
+      cancelSignalWatcher.unref?.();
+    } catch {
+      cancelSignalWatcher = undefined;
+    }
+  };
+  ensureCancelSignalWatcher();
   const hasHostConversationSource = Boolean(options.getHostConversation || overviewBridge);
   const readHostConversation = (): HostConversationSnapshot | undefined =>
     options.getHostConversation ? options.getHostConversation() : overviewBridge?.getHostConversation();
@@ -233,6 +334,8 @@ export function createBotRuntime(options: RuntimeOptions) {
         id: b.id,
         name: b.name,
         agent: b.agent,
+        ...(b.model ? { model: b.model } : {}),
+        ...(b.extraModels?.length ? { extraModels: b.extraModels, modelCount: 1 + b.extraModels.length } : {}),
         permissionMode: b.permissionMode,
         ...(b.allowedPeerIds !== undefined ? { allowedPeerIds: b.allowedPeerIds } : {}),
         ...(b.fallbackBotIds?.length ? { fallbackBotIds: b.fallbackBotIds } : {}),
@@ -250,7 +353,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     {
       title: 'Dispatch Task to Agent Bot',
       description:
-        'Delegate a task to a configured external agent bot (pi, codex, cursor, opencode, antigravity) via zerogrokd TaskSlot + APFS CoW sandbox so the target CLI executes safely and returns a concise HandoffEnvelope summary. For complex or splittable independent subtasks, multiple concurrent instances of the same bot may be dispatched in parallel (hard cap: max 5 active instances per bot). Supports optional TaskContract guardrails/gates (writeScopeGlobs, forbiddenPatterns, objectiveGates, supervision, dependsOnSlots, requireMcpHandoff, isolationMode). Permitted bots receive the ZeroGrok MCP bridge (submit_handoff, peer_list, peer_call, peer_batch, peer_dispatch, peer_wait, peer_read; enforced by allowedPeerIds) or $ZEROGROK_PEER_CLI fallback. timeoutMs defaults to 0 (unlimited wall-clock time); idleTimeoutMs (default 300000ms, 0 disables) guards against silent stalls. Runs exceeding waitMs (default 60000ms) continue in the background and return status="running"; use get_bot_runs, hot_swap_slot, or cancel_bot_run to inspect, bypass hot-swap, or cancel a run.',
+        'Delegate a task to a configured external agent bot (pi, codex, cursor, opencode, antigravity) via zerogrokd TaskSlot + APFS CoW sandbox so the target CLI executes safely and returns a concise HandoffEnvelope summary (plus structured failureReport when non-completed). Normal tasks MUST run single-model (default primary profile). ONLY for important tasks (e.g. high-stakes code review/audit), set multiModel=true (or models=[...]) to fan out multiple configured models of the same bot concurrently on the EXACT SAME task (writable modes skip auto-merge and export isolated .patch files); running different models of the same bot on different tasks is strictly forbidden (multi_model_task_mismatch). For complex or splittable independent subtasks with the primary model, multiple concurrent instances of the same bot may be dispatched in parallel (hard cap: max 5 active instances per bot; default isolationMode="cow" allows sharing the same cwd safely, whereas explicit "shared" requires disjoint subdirectory cwds). Permitted bots receive the ZeroGrok MCP bridge (submit_handoff, peer_list, peer_call, peer_batch, peer_dispatch, peer_wait, peer_read, peer_hot_swap; enforced by allowedPeerIds) or $ZEROGROK_PEER_CLI fallback. timeoutMs defaults to 0 (unlimited wall-clock time); idleTimeoutMs (default 300000ms, 0 disables) guards against silent stalls. Recoverable epoch-1 failures perform at most 1 silent auto-retry with prior progress; subsequent failures settle with failureReport so the coordinator can inspect progress and hot_swap_slot.',
       inputSchema: {
         botId: z.string().min(1),
         task: z.string().min(1),
@@ -267,6 +370,8 @@ export function createBotRuntime(options: RuntimeOptions) {
         supervision: z.enum(['one_for_one', 'rest_for_one']).optional(),
         dependsOnSlots: z.array(z.string().min(1)).max(16).optional(),
         requireMcpHandoff: z.boolean().optional(),
+        multiModel: z.boolean().optional(),
+        models: z.array(z.string().trim().min(1)).min(2).max(MAX_CONCURRENT_PER_BOT_LIMIT).optional(),
       },
       _meta: {
         ui: {
@@ -291,10 +396,41 @@ export function createBotRuntime(options: RuntimeOptions) {
         supervision,
         dependsOnSlots,
         requireMcpHandoff,
+        multiModel,
+        models,
       },
       extra,
     ) => {
       try {
+        ensureCancelSignalWatcher();
+        if (multiModel === true || models !== undefined) {
+          if (multiModel === false) {
+            throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
+          }
+          const { isError, result } = await router.dispatchBotMultiModel({
+            botId,
+            task,
+            cwd,
+            conversationId,
+            context,
+            timeoutMs,
+            idleTimeoutMs,
+            waitMs,
+            isolationMode,
+            writeScopeGlobs,
+            forbiddenPatterns,
+            objectiveGates,
+            supervision,
+            dependsOnSlots,
+            requireMcpHandoff,
+            multiModel,
+            models,
+            signal: extra.signal,
+          });
+          const capped = capMultiModelDispatchResultForMcp(result, isError);
+          overviewBridge?.notifyChange();
+          return jsonToolResult(capped as unknown as Record<string, unknown>, isError, true);
+        }
         const { isError, result } = await router.dispatchBot({
           botId,
           task,
@@ -320,12 +456,15 @@ export function createBotRuntime(options: RuntimeOptions) {
           (Buffer.byteLength(result.output, 'utf8') > DEFAULT_SUMMARY_INLINE_BYTES ||
             result.handoff.source !== 'fallback_excerpt')
         ) {
+          const frNote = result.failureReport
+            ? `\nFailureReport: [${result.failureReport.category}] steps=${result.failureReport.stepsCompleted} tools=${result.failureReport.toolCallsTotal} recommended=${result.failureReport.recommendedAction}${result.failureReport.touchedFiles.length ? ` files=${result.failureReport.touchedFiles.join(', ')}` : ''}`
+            : '';
           const ptr = result.outputRef
             ? `\n(Full output: ${result.outputRef.bytes} bytes; call get_bot_runs({ runId: "${result.runId}", includeFullOutput: true }))`
             : '';
           compactResult = {
             ...result,
-            output: `[${result.handoff.status}] ${result.handoff.summary}${ptr}`,
+            output: `[${result.handoff.status}] ${result.handoff.summary}${frNote}${ptr}`,
           };
         }
         const capped = capDispatchResultForMcp(compactResult, isError);
@@ -383,12 +522,20 @@ export function createBotRuntime(options: RuntimeOptions) {
       paths.set(cwd, resolved);
       return resolved;
     };
+    const convProjects = new Map<string, string | undefined>();
+    const resolveConvProject = (convId: string) => {
+      if (convProjects.has(convId)) return convProjects.get(convId);
+      const ws = readConversationWorkspace(store.dataDir, convId);
+      const proj = ws ? resolveCached(ws) : undefined;
+      convProjects.set(convId, proj);
+      return proj;
+    };
     const physicalByRun = new Map<string, string>();
     for (const [physicalRootId, pNodes] of groupRunsByRoot(stored)) {
       for (const run of pNodes) physicalByRun.set(run.runId, physicalRootId);
     }
     for (const [groupKey, nodes] of groupRunsByConversationOrRoot(stored)) {
-      const projectId = resolveGroupProject(groupKey, nodes, resolveCached);
+      const projectId = resolveGroupProject(groupKey, nodes, resolveCached, resolveConvProject);
       for (const run of nodes) {
         byRun.set(run.runId, {
           groupKey,
@@ -416,8 +563,54 @@ export function createBotRuntime(options: RuntimeOptions) {
       router.enrichRun(run, reconcileIds.has(run.runId) || (!args.rootRunId && childrenOf(run)))));
     const displayGroups = groupRunsByConversationOrRoot(runs);
     const physicalGroups = groupRunsByRoot(runs);
-    const trees = [...displayGroups].map(([groupKey, nodes]) =>
-      summarizeProjectTree(groupKey, nodes, byRun.get(nodes[0].runId)!.projectId));
+    const groupEntries = [...displayGroups].map(([groupKey, nodes]) => {
+      const projectId = byRun.get(nodes[0].runId)!.projectId;
+      const convId = parseConversationGroupId(groupKey)
+        ?? nodes.find((node) => node.conversationId?.trim())?.conversationId?.trim();
+      let lastActivityAt = nodes[0].startedAt;
+      for (const node of nodes) {
+        for (const at of [node.startedAt, node.lastActivityAt, node.finishedAt]) {
+          if (at && compareRunTime(at, lastActivityAt) > 0) lastActivityAt = at;
+        }
+      }
+      return { groupKey, nodes, projectId, convId, lastActivityAt };
+    });
+    let resolvedTitles: Map<string, string> | undefined;
+    if (!args.runId && !args.rootRunId && !conversationTitlesExplicitlyDisabled) {
+      const recentConvIds: string[] = [];
+      const seenConvIds = new Set<string>();
+      const candidates = groupEntries
+        .filter((entry) => matchesProject(entry.projectId) && entry.convId)
+        .sort((a, b) => compareRunTime(b.lastActivityAt, a.lastActivityAt));
+      for (const entry of candidates) {
+        if (!entry.convId || seenConvIds.has(entry.convId)) continue;
+        seenConvIds.add(entry.convId);
+        recentConvIds.push(entry.convId);
+        if (recentConvIds.length >= 24) break;
+      }
+      if (recentConvIds.length > 0) {
+        let titleIndex: Record<string, string> | undefined;
+        try {
+          resolvedTitles = await conversationTitleResolver.resolveTitles(recentConvIds, {
+            hookTitleFallback: (convId) => {
+              const liveTitle = overviewBridge?.getConversationTitle(convId);
+              if (liveTitle) return liveTitle;
+              titleIndex ??= readConversationTitleIndex(store.dataDir);
+              return readConversationTitle(store.dataDir, convId, titleIndex);
+            },
+          });
+        } catch {
+          // Degrade silently if a resolver fails unexpectedly.
+        }
+      }
+    }
+    const trees = groupEntries.map(({ groupKey, nodes, projectId, convId }) =>
+      summarizeProjectTree(
+        groupKey,
+        nodes,
+        projectId,
+        convId ? resolvedTitles?.get(convId) : undefined,
+      ));
     const projects = summarizeProjects(trees);
     const projectRun = (run: BotRunRecord): Promise<BotRunRecord> | BotRunRecord => {
       const { projectId } = byRun.get(run.runId)!;
@@ -515,7 +708,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     {
       title: 'Get Bot Execution Runs',
       description:
-        'Retrieve execution run records for ZeroGrok bots with live process liveness (pid/alive), idleMs, lastProgress, recentStderr, compact handoff summaries, and peer-to-peer childRuns + treeSummary when querying a runId. Pass includeFullOutput=true to hydrate full disk output when needed.',
+        'Retrieve execution run records for ZeroGrok bots with live process liveness (pid/alive), idleMs, lastProgress, recentStderr, compact handoff summaries, structured failureReport diagnostics on non-completed runs, and peer-to-peer childRuns + treeSummary when querying a runId. Pass includeFullOutput=true to hydrate full disk output when needed.',
       inputSchema: runQuerySchema,
     },
     async (args, extra) => {
@@ -533,17 +726,28 @@ export function createBotRuntime(options: RuntimeOptions) {
     {
       title: 'Bypass Hot-Swap TaskSlot',
       description:
-        'Bypass upstream parent and atomically hot-swap a zerogrokd TaskSlot (identified by slotId and/or runId) to epoch+1 with an optional replacement botId or revisedTask.',
+        'Bypass upstream parent and atomically hot-swap a zerogrokd TaskSlot (identified by slotId and/or runId) to epoch+1, carrying over failed-attempt progress summary, CoW sandbox edits, and downstream child run links.',
       inputSchema: {
-        slotId: z.string().min(1).optional(),
-        runId: z.string().min(1).optional(),
-        newBotId: z.string().min(1).optional(),
-        revisedTask: z.string().min(1).optional(),
+        slotId: z.string().trim().min(1).optional(),
+        runId: z.string().trim().min(1).optional(),
+        newBotId: z.string().trim().min(1).optional(),
+        revisedTask: z.string().trim().min(1).optional(),
+        progressSummary: z
+          .string()
+          .trim()
+          .min(1)
+          .max(3_000)
+          .optional()
+          .describe('Concise summary of prior attempt progress and next steps for the replacement bot.'),
+        inheritPriorSandbox: z
+          .boolean()
+          .optional()
+          .describe('Carry over uncommitted CoW sandbox edits from the failed epoch (defaults true unless scope/forbidden violation).'),
         reason: z.string().max(400).optional(),
         waitMs: z.number().int().min(MIN_SYNC_WAIT_MS).max(MAX_SYNC_WAIT_MS).optional(),
       },
     },
-    async ({ slotId, runId, newBotId, revisedTask, reason, waitMs }, extra) => {
+    async ({ slotId, runId, newBotId, revisedTask, progressSummary, inheritPriorSandbox, reason, waitMs }, extra) => {
       try {
         if (!slotId && !runId) {
           return errorToolResult(new BotRouterError('hot_swap_failed', 'Either slotId or runId is required.'));
@@ -553,6 +757,8 @@ export function createBotRuntime(options: RuntimeOptions) {
           runId,
           newBotId,
           revisedTask,
+          progressSummary,
+          inheritPriorSandbox,
           reason,
           waitMs,
           signal: extra.signal,
@@ -682,9 +888,9 @@ export function createBotRuntime(options: RuntimeOptions) {
     async ({ enabled, cancelActiveRuns }) => {
       try {
         const settings = await store.setPluginEnabled(enabled);
+        overviewBridge?.notifyChange();
         if (!settings.pluginEnabled && cancelActiveRuns) {
           const cancelled = await router.cancelAllActiveRuns();
-          overviewBridge?.notifyChange();
           return jsonToolResult({
             pluginEnabled: settings.pluginEnabled,
             cancelledRunIds: cancelled.cancelledRunIds,
@@ -826,6 +1032,7 @@ export function createBotRuntime(options: RuntimeOptions) {
         contextWindow: z.string().optional(),
         reasoningEffort: z.string().optional(),
         speedMode: z.string().optional(),
+        extraModels: ExtraModelsSchema.optional(),
         routingPrompt: z.string().min(1),
         systemPrompt: z.string().optional(),
         permissionMode: z.enum(PERMISSION_MODES),
@@ -861,6 +1068,7 @@ export function createBotRuntime(options: RuntimeOptions) {
         contextWindow: z.union([z.string(), z.null()]).optional(),
         reasoningEffort: z.union([z.string(), z.null()]).optional(),
         speedMode: z.union([z.string(), z.null()]).optional(),
+        extraModels: z.union([ExtraModelsSchema, z.null()]).optional(),
         routingPrompt: z.string().min(1).optional(),
         systemPrompt: z.union([z.string(), z.null()]).optional(),
         permissionMode: z.enum(PERMISSION_MODES).optional(),
@@ -935,9 +1143,12 @@ export function createBotRuntime(options: RuntimeOptions) {
           const waitMs = Math.min(args.waitMs ?? 15_000, 25_000);
           const snapshot = await waitHostConversation(args.afterHostConversationSeq, waitMs, extra.signal);
           const changed = Boolean(snapshot && snapshot.seq > args.afterHostConversationSeq);
+          const { pluginEnabled, settingsError } = store.getPluginSettings();
           return jsonToolResult({
             runs: [],
             changed,
+            pluginEnabled,
+            ...(settingsError ? { settingsError } : {}),
             ...(snapshot
               ? {
                   hostConversation: {
@@ -950,7 +1161,12 @@ export function createBotRuntime(options: RuntimeOptions) {
           }, false, true);
         }
         const payload = await queryRunsPayload(args, extra.signal, true);
-        return jsonToolResult(payload, false, true);
+        const { pluginEnabled, settingsError } = store.getPluginSettings();
+        return jsonToolResult({
+          ...payload,
+          pluginEnabled,
+          ...(settingsError ? { settingsError } : {}),
+        }, false, true);
       } catch (err) {
         return errorToolResult(err);
       }
@@ -994,11 +1210,32 @@ export function createBotRuntime(options: RuntimeOptions) {
         timeoutMs: TimeoutSchema.optional(),
         idleTimeoutMs: TimeoutSchema.optional(),
         waitMs: z.number().int().min(MIN_SYNC_WAIT_MS).max(MAX_SYNC_WAIT_MS).optional(),
+        multiModel: z.boolean().optional(),
+        models: z.array(z.string().trim().min(1)).min(2).max(MAX_CONCURRENT_PER_BOT_LIMIT).optional(),
       },
       _meta: appOnlyMeta,
     },
-    async ({ botId, task, cwd, context, timeoutMs, idleTimeoutMs, waitMs }, extra) => {
+    async ({ botId, task, cwd, context, timeoutMs, idleTimeoutMs, waitMs, multiModel, models }, extra) => {
       try {
+        if (multiModel === true || models !== undefined) {
+          if (multiModel === false) {
+            throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
+          }
+          const { isError, result } = await router.dispatchBotMultiModel({
+            botId,
+            task,
+            cwd,
+            context,
+            timeoutMs,
+            idleTimeoutMs,
+            waitMs: waitMs ?? DEFAULT_SYNC_WAIT_MS,
+            multiModel,
+            models,
+            signal: extra.signal,
+          });
+          const capped = capMultiModelDispatchResultForMcp(result, isError);
+          return jsonToolResult(capped as unknown as Record<string, unknown>, isError, true);
+        }
         const { isError, result } = await router.dispatchBot({
           botId,
           task,
@@ -1268,6 +1505,12 @@ export function createBotRuntime(options: RuntimeOptions) {
             ...gcReport,
           },
           daemon,
+          conversationTitles: conversationTitleResolver.getDiagnostics?.() ?? {
+            envAvailable: false,
+            enabled: conversationTitlesEnabled,
+            cachedCount: 0,
+            lastFetchOk: null,
+          },
           issues,
         };
         return jsonToolResult(report as unknown as Record<string, unknown>);
@@ -1333,6 +1576,10 @@ export function createBotRuntime(options: RuntimeOptions) {
     listResources: (request: ListResourcesRequest = { method: 'resources/list' }) => handle<ListResourcesResult>(request),
     readResource: (request: ReadResourceRequest) => handle<ReadResourceResult>(request),
     async dispose({ cancelActiveRuns }: { cancelActiveRuns: boolean }) {
+      try {
+        cancelSignalWatcher?.close();
+      } catch {}
+      cancelSignalWatcher = undefined;
       await updater.stopScheduler().catch(() => {});
       await overviewBridge?.dispose().catch(() => {});
       if (cancelActiveRuns) return router.cancelActiveRunsForReload();

@@ -5,13 +5,15 @@
 
 use crate::contract::{run_isolated_command_with_timeout, verify_commit_contract};
 use crate::guardrail::{
-    spawn_scope_sentinel, DualLivenessWatchdog, PidTreeTracker, ThrashDetector,
+    probe_agy_conversation_sig, probe_workspace_write_sig, spawn_scope_sentinel,
+    DualLivenessWatchdog, PidTreeTracker, ThrashDetector,
 };
 use crate::line_scanner::{ByteLineScanner, TelemetryAccumulator};
 use crate::merge_queue::{MergeOutcome, SerialMergeQueue};
 use crate::sandbox::{
-    capture_manifest, cleanup_sandbox, clone_directory, create_cow_sandbox_with_dir_name,
-    resolve_cwd_identity, resolve_safe_rel_path,
+    capture_manifest, cleanup_sandbox, clone_directory, create_cow_sandbox_from_seed,
+    create_cow_sandbox_with_dir_name, diff_manifest_paths, resolve_cwd_identity,
+    resolve_safe_rel_path, FileSnapshotMeta, SandboxHandle,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,6 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -33,8 +36,8 @@ use zerogrok_store::events_repo::{append_coordinator_event_tx, query_coordinator
 use zerogrok_store::runs_repo::{
     enforce_tree_retention_with_slots_tx, finalize_run_tx, get_run, insert_run_tx,
     is_run_waiting_on_slots, list_runs_by_root, mark_run_waiting_on_slots_tx,
-    recover_inflight_records_tx, set_run_sandbox_dir, update_run_pid_and_session,
-    update_run_telemetry_tx, BotRunRow, NewRunRecord, RetentionOutcome,
+    recover_inflight_records_tx, set_run_sandbox_dir, touch_run_activity,
+    update_run_pid_and_session, update_run_telemetry_tx, BotRunRow, NewRunRecord, RetentionOutcome,
 };
 use zerogrok_store::slots_repo::{
     append_escalation_mailbox_tx, bind_slot_active_run_tx, cancel_run_and_slot_tx,
@@ -73,6 +76,8 @@ pub struct CreateSlotRequest {
     pub transport_timeout_ms: u64,
     #[serde(default = "default_semantic_timeout_ms")]
     pub semantic_timeout_ms: u64,
+    #[serde(default)]
+    pub skip_merge: bool,
     pub worker: WorkerExecSpec,
 }
 
@@ -102,9 +107,30 @@ pub struct HotSwapRequest {
     pub revised_task: Option<String>,
     #[serde(default)]
     pub expected_epoch: Option<u32>,
+    #[serde(default)]
+    pub inherit_prior_sandbox: Option<bool>,
     pub worker: WorkerExecSpec,
     #[serde(default = "default_reason")]
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotSwapOutcome {
+    pub new_run_id: String,
+    pub fencing: FencingToken,
+    pub old_run_id: Option<String>,
+    pub inherited_prior_sandbox: bool,
+    pub inherited_changed_files: Vec<String>,
+    pub relinked_child_run_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PreservedSandboxCheckpoint {
+    sandbox_dir: PathBuf,
+    base_copy_dir: PathBuf,
+    base_manifest: BTreeMap<PathBuf, FileSnapshotMeta>,
+    changed_files: Vec<String>,
 }
 
 fn default_reason() -> String {
@@ -140,6 +166,7 @@ pub struct SlotOrchestrator {
     slot_waiters: Arc<Mutex<HashMap<String, watch::Sender<Option<SlotResolution>>>>>,
     slot_task_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     slot_sandbox_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    preserved_sandboxes: Arc<Mutex<HashMap<String, PreservedSandboxCheckpoint>>>,
     event_tx: broadcast::Sender<CoordinatorEvent>,
 }
 
@@ -165,7 +192,36 @@ impl SlotOrchestrator {
             slot_waiters: Arc::new(Mutex::new(HashMap::new())),
             slot_task_locks: Arc::new(Mutex::new(HashMap::new())),
             slot_sandbox_locks: Arc::new(Mutex::new(HashMap::new())),
+            preserved_sandboxes: Arc::new(Mutex::new(HashMap::new())),
             event_tx,
+        }
+    }
+
+    fn cleanup_preserved_sandbox(&self, slot_id: &str) {
+        let removed = {
+            let mut map = self
+                .preserved_sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(slot_id)
+        };
+        if let Some(cp) = removed {
+            cleanup_sandbox(&cp.sandbox_dir);
+            cleanup_sandbox(&cp.base_copy_dir);
+        }
+    }
+
+    fn cleanup_all_preserved_sandboxes(&self) {
+        let entries: Vec<PreservedSandboxCheckpoint> = {
+            let mut map = self
+                .preserved_sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for cp in entries {
+            cleanup_sandbox(&cp.sandbox_dir);
+            cleanup_sandbox(&cp.base_copy_dir);
         }
     }
 
@@ -231,12 +287,22 @@ impl SlotOrchestrator {
                 }
             }
         }
+        for sid in &ret.evicted_slots {
+            self.cleanup_preserved_sandbox(sid);
+        }
         self.merge_queue
             .prune_idle_queues_and_patches(&ret.evicted_runs);
     }
 
     pub fn set_socket_path(&mut self, path: PathBuf) {
         self.socket_path = Some(path);
+    }
+
+    pub fn active_run_count(&self) -> usize {
+        self.active_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<CoordinatorEvent> {
@@ -323,7 +389,7 @@ impl SlotOrchestrator {
             }
         }
 
-        self.spawn_attempt(slot_id.clone(), run_id.clone(), fencing, normalized_req);
+        self.spawn_attempt(slot_id.clone(), run_id.clone(), fencing, normalized_req, None);
         Ok((slot_id, run_id, fencing))
     }
 
@@ -465,7 +531,7 @@ impl SlotOrchestrator {
     pub async fn hot_swap_slot(
         &self,
         req: HotSwapRequest,
-    ) -> Result<(String, FencingToken, Option<String>), String> {
+    ) -> Result<HotSwapOutcome, String> {
         let slot_lock = self.slot_lifecycle_lock(&req.slot_id);
         let slot_guard = slot_lock.lock().await;
 
@@ -690,10 +756,10 @@ impl SlotOrchestrator {
             epoch: Some(exp_ep + 1),
             now_ms,
         };
-        let (new_fencing, old_run_id) = self
+        let cas_out = self
             .store
-            .with_immediate_tx_blocking(move |tx| -> Result<(FencingToken, Option<String>), StoreGuardError> {
-                let (f, old_rid) = hot_swap_slot_cas_tx(
+            .with_immediate_tx_blocking(move |tx| -> Result<_, StoreGuardError> {
+                let out = hot_swap_slot_cas_tx(
                     tx,
                     &sid_tx,
                     Some(exp_ep),
@@ -703,10 +769,39 @@ impl SlotOrchestrator {
                     now_ms,
                 )?;
                 insert_run_tx(tx, &rec_tx)?;
-                Ok((f, old_rid))
+                Ok(out)
             })
             .await
             .map_err(|e| e.to_string())?;
+        let new_fencing = cas_out.fencing;
+        let old_run_id = cas_out.old_run_id;
+        let relinked_child_run_ids = cas_out.relinked_child_run_ids;
+
+        let taken_checkpoint = {
+            let mut map = self
+                .preserved_sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&req.slot_id)
+        };
+        let mut inherited_prior_sandbox = false;
+        let mut inherited_changed_files = Vec::new();
+        let seed_checkpoint = match taken_checkpoint {
+            Some(cp) => {
+                let should_inherit =
+                    req.inherit_prior_sandbox != Some(false) && base_spec.isolation == IsolationMode::Cow;
+                if should_inherit {
+                    inherited_prior_sandbox = true;
+                    inherited_changed_files = cp.changed_files.clone();
+                    Some(cp)
+                } else {
+                    cleanup_sandbox(&cp.sandbox_dir);
+                    cleanup_sandbox(&cp.base_copy_dir);
+                    None
+                }
+            }
+            None => None,
+        };
 
         // Reset waiter AFTER DB commit so late epoch N completions can never overwrite None!
         {
@@ -716,17 +811,24 @@ impl SlotOrchestrator {
             }
         }
 
-        // Update runtime spec & release per-slot lock BEFORE cascading to downstream RestForOne dependents.
+        // Update runtime spec & re-link direct child slot_specs BEFORE cascading to downstream RestForOne dependents.
         base_spec.bot_id = eff_bot;
         base_spec.bot_name = eff_name;
         base_spec.agent = eff_agent;
         base_spec.permission_mode = eff_perm;
         base_spec.contract.goal_spec = eff_task;
         base_spec.worker = req.worker;
-        self.slot_specs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(req.slot_id.clone(), base_spec.clone());
+        {
+            let mut specs = self.slot_specs.lock().unwrap_or_else(|e| e.into_inner());
+            specs.insert(req.slot_id.clone(), base_spec.clone());
+            if let Some(ref old_rid) = old_run_id {
+                for spec in specs.values_mut() {
+                    if spec.parent_run_id.as_deref() == Some(old_rid.as_str()) {
+                        spec.parent_run_id = Some(next_run_id.clone());
+                    }
+                }
+            }
+        }
         drop(slot_guard);
 
         // 4. RestForOne cascade: reset direct dependents (each recursive hot_swap handles its own downstream;
@@ -745,13 +847,33 @@ impl SlotOrchestrator {
                 "Bypassed parent and hot-swapped slot `{}` -> epoch {} ({})",
                 req.slot_id, new_fencing.epoch, req.reason
             ),
-            Some(json!({ "oldRunId": old_run_id, "newRunId": next_run_id, "epoch": new_fencing.epoch })),
+            Some(json!({
+                "oldRunId": old_run_id,
+                "newRunId": next_run_id,
+                "epoch": new_fencing.epoch,
+                "inheritedPriorSandbox": inherited_prior_sandbox,
+                "inheritedChangedFiles": inherited_changed_files,
+                "relinkedChildRunIds": relinked_child_run_ids,
+            })),
             false,
         )
         .await;
 
-        self.spawn_attempt(req.slot_id, next_run_id.clone(), new_fencing, base_spec);
-        Ok((next_run_id, new_fencing, old_run_id))
+        self.spawn_attempt(
+            req.slot_id,
+            next_run_id.clone(),
+            new_fencing,
+            base_spec,
+            seed_checkpoint,
+        );
+        Ok(HotSwapOutcome {
+            new_run_id: next_run_id,
+            fencing: new_fencing,
+            old_run_id,
+            inherited_prior_sandbox,
+            inherited_changed_files,
+            relinked_child_run_ids,
+        })
     }
 
     /// Resets each dependent slot in `rfo_closure` AT MOST ONCE (preventing diamond double-epoch consumption)
@@ -895,7 +1017,7 @@ impl SlotOrchestrator {
             now_ms,
         };
         let next_rid_tx = next_run_id.clone();
-        let (new_fencing, _) = self
+        let cas_out = self
             .store
             .with_immediate_tx_blocking(move |tx| -> Result<_, StoreGuardError> {
                 let out = hot_swap_slot_cas_tx(tx, &sid_tx, Some(exp_ep), None, None, &next_rid_tx, now_ms)?;
@@ -904,6 +1026,9 @@ impl SlotOrchestrator {
             })
             .await
             .map_err(|e| e.to_string())?;
+        let new_fencing = cas_out.fencing;
+        let old_dep_run_id = cas_out.old_run_id;
+        self.cleanup_preserved_sandbox(slot_id);
 
         {
             let waiters = self.slot_waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -912,13 +1037,20 @@ impl SlotOrchestrator {
             }
         }
         base_spec.worker = worker;
-        self.slot_specs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(slot_id.to_string(), base_spec.clone());
+        {
+            let mut specs = self.slot_specs.lock().unwrap_or_else(|e| e.into_inner());
+            specs.insert(slot_id.to_string(), base_spec.clone());
+            if let Some(ref old_rid) = old_dep_run_id {
+                for spec in specs.values_mut() {
+                    if spec.parent_run_id.as_deref() == Some(old_rid.as_str()) {
+                        spec.parent_run_id = Some(next_run_id.clone());
+                    }
+                }
+            }
+        }
         drop(_guard);
 
-        self.spawn_attempt(slot_id.to_string(), next_run_id, new_fencing, base_spec);
+        self.spawn_attempt(slot_id.to_string(), next_run_id, new_fencing, base_spec, None);
         Ok(())
     }
 
@@ -958,6 +1090,7 @@ impl SlotOrchestrator {
             .await;
 
         if let Ok(Some((slot, mbx_opt, ret))) = out {
+            self.cleanup_preserved_sandbox(slot_id);
             self.notify_waiter(
                 slot_id,
                 SlotResolution {
@@ -1047,6 +1180,7 @@ impl SlotOrchestrator {
                         cancelled.push(r.run_id.clone());
                     }
                     if let Some((sid_done, ep_done, mbx_opt)) = slot_term {
+                        self.cleanup_preserved_sandbox(&sid_done);
                         self.notify_waiter(
                             &sid_done,
                             SlotResolution {
@@ -1130,6 +1264,7 @@ impl SlotOrchestrator {
             })
             .await;
         self.merge_queue.drain_all().await;
+        self.cleanup_all_preserved_sandboxes();
     }
 
     /// Cursor-based zero-polling coordinator wakeup (`< 50ms` event push).
@@ -1250,6 +1385,7 @@ impl SlotOrchestrator {
         run_id: String,
         fencing: FencingToken,
         req: CreateSlotRequest,
+        seed_checkpoint: Option<PreservedSandboxCheckpoint>,
     ) {
         let (trip_tx, trip_rx) = watch::channel(None::<GuardrailTrip>);
         // Register in `active_runs` SYNCHRONOUSLY before `tokio::spawn` so fast child completions or
@@ -1269,17 +1405,27 @@ impl SlotOrchestrator {
         }
         let orch = self.clone();
         tokio::spawn(async move {
-            orch.run_attempt_loop(slot_id, run_id, fencing, req, trip_tx, trip_rx)
-                .await;
+            orch.run_attempt_loop(
+                slot_id,
+                run_id,
+                fencing,
+                req,
+                seed_checkpoint,
+                trip_tx,
+                trip_rx,
+            )
+            .await;
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_attempt_loop(
         &self,
         slot_id: String,
         run_id: String,
         fencing: FencingToken,
         req: CreateSlotRequest,
+        seed_checkpoint: Option<PreservedSandboxCheckpoint>,
         trip_tx: watch::Sender<Option<GuardrailTrip>>,
         mut trip_rx: watch::Receiver<Option<GuardrailTrip>>,
     ) {
@@ -1290,6 +1436,10 @@ impl SlotOrchestrator {
                 _ = trip_rx.changed() => {
                     let tripped_opt = { trip_rx.borrow().clone() };
                     if let Some(trip) = tripped_opt {
+                        if let Some(cp) = seed_checkpoint {
+                            cleanup_sandbox(&cp.sandbox_dir);
+                            cleanup_sandbox(&cp.base_copy_dir);
+                        }
                         self.active_runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
                         self.fail_attempt(
                             &slot_id,
@@ -1298,6 +1448,7 @@ impl SlotOrchestrator {
                             &req,
                             format!("interrupted while waiting on `{dep}`: {trip:?}"),
                             None,
+                            Vec::new(),
                         )
                         .await;
                         return;
@@ -1312,6 +1463,10 @@ impl SlotOrchestrator {
                         Err(e) => Some(format!("upstream dependency `{dep}` wait error: {e}")),
                     };
                     if let Some(err_reason) = dep_failed_reason {
+                        if let Some(cp) = seed_checkpoint {
+                            cleanup_sandbox(&cp.sandbox_dir);
+                            cleanup_sandbox(&cp.base_copy_dir);
+                        }
                         self.active_runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
                         self.force_slot_failed_terminal(&slot_id, &run_id, &err_reason).await;
                         return;
@@ -1321,6 +1476,10 @@ impl SlotOrchestrator {
         }
 
         if !self.is_fencing_and_run_spawnable_async(&slot_id, &run_id, fencing).await {
+            if let Some(cp) = seed_checkpoint {
+                cleanup_sandbox(&cp.sandbox_dir);
+                cleanup_sandbox(&cp.base_copy_dir);
+            }
             self.active_runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
             return;
         }
@@ -1332,6 +1491,10 @@ impl SlotOrchestrator {
                 || !req.contract.write_scope_globs.is_empty()
                 || !req.contract.forbidden_patterns.is_empty())
         {
+            if let Some(cp) = seed_checkpoint {
+                cleanup_sandbox(&cp.sandbox_dir);
+                cleanup_sandbox(&cp.base_copy_dir);
+            }
             self.active_runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
             let detail = "OBJECTIVE_GATE_FAILED: IsolationMode::Readonly forbids writable SideEffectClass or scope globs".to_string();
             self.emit_coordinator_event(
@@ -1346,7 +1509,32 @@ impl SlotOrchestrator {
                 true,
             )
             .await;
-            self.fail_attempt(&slot_id, &run_id, fencing, &req, detail, None)
+            self.fail_attempt(&slot_id, &run_id, fencing, &req, detail, None, Vec::new())
+                .await;
+            return;
+        }
+
+        // Fail-closed BEFORE spawning worker if `skip_merge: true` is paired with non-CoW isolation.
+        if req.skip_merge && req.isolation != IsolationMode::Cow {
+            if let Some(cp) = seed_checkpoint {
+                cleanup_sandbox(&cp.sandbox_dir);
+                cleanup_sandbox(&cp.base_copy_dir);
+            }
+            self.active_runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
+            let detail = "OBJECTIVE_GATE_FAILED: skip_merge=true requires IsolationMode::Cow".to_string();
+            self.emit_coordinator_event(
+                "ContractGateFailed",
+                &req.root_run_id,
+                &run_id,
+                Some(&slot_id),
+                &req.bot_id,
+                &req.bot_name,
+                &detail,
+                None,
+                true,
+            )
+            .await;
+            self.fail_attempt(&slot_id, &run_id, fencing, &req, detail, None, Vec::new())
                 .await;
             return;
         }
@@ -1366,6 +1554,10 @@ impl SlotOrchestrator {
         };
 
         if !self.is_fencing_and_run_spawnable_async(&slot_id, &run_id, fencing).await {
+            if let Some(cp) = seed_checkpoint {
+                cleanup_sandbox(&cp.sandbox_dir);
+                cleanup_sandbox(&cp.base_copy_dir);
+            }
             self.active_runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
             return;
         }
@@ -1397,7 +1589,6 @@ impl SlotOrchestrator {
                 let sb_root_c = self.sandbox_root.clone();
                 let rid_c = run_id.clone();
                 let cow_res = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-                    let sb = create_cow_sandbox_with_dir_name(&cwd_c, &sb_root_c, &rid_c, &dir_name)?;
                     let base_snap = sb_root_c.join("bases").join(&rid_c);
                     if let Some(p) = base_snap.parent() {
                         std::fs::create_dir_all(p)?;
@@ -1405,9 +1596,37 @@ impl SlotOrchestrator {
                     if base_snap.exists() {
                         let _ = std::fs::remove_dir_all(&base_snap);
                     }
-                    // Clone `base_snap` from `sb.sandbox_dir` (NOT live `real_cwd`) so T1->T2 is 100% atomic!
-                    clone_directory(&sb.sandbox_dir, &base_snap)?;
-                    Ok((sb, base_snap))
+                    if let Some(cp) = seed_checkpoint {
+                        let sb_res = create_cow_sandbox_from_seed(
+                            &cwd_c,
+                            &sb_root_c,
+                            &rid_c,
+                            &dir_name,
+                            &cp.sandbox_dir,
+                            cp.base_manifest,
+                        );
+                        let base_res = sb_res
+                            .as_ref()
+                            .ok()
+                            .map(|_| clone_directory(&cp.base_copy_dir, &base_snap));
+                        let reused_in_place = sb_res
+                            .as_ref()
+                            .is_ok_and(|sb| sb.sandbox_dir == cp.sandbox_dir);
+                        if !reused_in_place {
+                            cleanup_sandbox(&cp.sandbox_dir);
+                        }
+                        cleanup_sandbox(&cp.base_copy_dir);
+                        let sb = sb_res?;
+                        if let Some(res) = base_res {
+                            res?;
+                        }
+                        Ok((sb, base_snap))
+                    } else {
+                        let sb = create_cow_sandbox_with_dir_name(&cwd_c, &sb_root_c, &rid_c, &dir_name)?;
+                        // Clone `base_snap` from `sb.sandbox_dir` (NOT live `real_cwd`) so T1->T2 is 100% atomic!
+                        clone_directory(&sb.sandbox_dir, &base_snap)?;
+                        Ok((sb, base_snap))
+                    }
                 })
                 .await;
 
@@ -1433,6 +1652,7 @@ impl SlotOrchestrator {
                             &req,
                             format!("failed to create CoW sandbox: {e}"),
                             None,
+                            Vec::new(),
                         )
                         .await;
                         return;
@@ -1446,6 +1666,7 @@ impl SlotOrchestrator {
                             &req,
                             format!("CoW sandbox task panicked: {e}"),
                             None,
+                            Vec::new(),
                         )
                         .await;
                         return;
@@ -1454,6 +1675,10 @@ impl SlotOrchestrator {
             } else if req.isolation == IsolationMode::Shared
                 && req.contract.side_effect_class != SideEffectClass::ReadOnly
             {
+                if let Some(cp) = seed_checkpoint {
+                    cleanup_sandbox(&cp.sandbox_dir);
+                    cleanup_sandbox(&cp.base_copy_dir);
+                }
                 let cwd_snap = req.cwd.clone();
                 match tokio::task::spawn_blocking(move || capture_manifest(&cwd_snap)).await {
                     Ok(Ok(base)) => (None, None, Some(base), req.cwd.clone()),
@@ -1466,6 +1691,7 @@ impl SlotOrchestrator {
                             &req,
                             format!("failed to capture shared baseline manifest: {e}"),
                             None,
+                            Vec::new(),
                         )
                         .await;
                         return;
@@ -1479,21 +1705,32 @@ impl SlotOrchestrator {
                             &req,
                             format!("baseline manifest task failed: {e}"),
                             None,
+                            Vec::new(),
                         )
                         .await;
                         return;
                     }
                 }
             } else {
+                if let Some(cp) = seed_checkpoint {
+                    cleanup_sandbox(&cp.sandbox_dir);
+                    cleanup_sandbox(&cp.base_copy_dir);
+                }
                 (None, None, None, req.cwd.clone())
             };
 
+        let sandbox_write_sig = if sandbox_opt.is_some() {
+            Some(Arc::new(AtomicU64::new(0)))
+        } else {
+            None
+        };
         let sentinel_handle = if let Some(ref sb) = sandbox_opt {
             Some(spawn_scope_sentinel(
                 sb.sandbox_dir.clone(),
                 sb.base_manifest.clone(),
                 req.contract.clone(),
                 trip_tx.clone(),
+                sandbox_write_sig.clone(),
             ))
         } else {
             None
@@ -1584,6 +1821,7 @@ impl SlotOrchestrator {
                     &req,
                     format!("spawn failed `{}`: {e}", req.worker.cmd),
                     None,
+                    Vec::new(),
                 )
                 .await;
                 return;
@@ -1636,6 +1874,18 @@ impl SlotOrchestrator {
         let mut tripped: Option<GuardrailTrip> = None;
         let mut exit_code: Option<i32> = None;
         let mut persisted_session_id = false;
+        let worker_home = req
+            .worker
+            .env
+            .get("HOME")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let mut last_agy_db_sig: Option<u64> = None;
+        let mut last_sandbox_sig: u64 = 0;
+        let mut last_shared_ws_sig: Option<u64> = None;
+        let mut liveness_tick_counter: u32 = 0;
+        let mut last_db_touch_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
         let mut wd_tick = tokio::time::interval(std::time::Duration::from_millis(200));
         wd_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1647,6 +1897,80 @@ impl SlotOrchestrator {
                         tripped = Some(t);
                         break;
                     }
+                    liveness_tick_counter = liveness_tick_counter.wrapping_add(1);
+                    let mut touched_progress: Option<&'static str> = None;
+
+                    if let Some(ref sb_sig) = sandbox_write_sig {
+                        let cur_sb = sb_sig.load(Ordering::Relaxed);
+                        if cur_sb != 0 && cur_sb != last_sandbox_sig {
+                            last_sandbox_sig = cur_sb;
+                            watchdog.touch_semantic();
+                            touched_progress = Some("editing workspace...");
+                        }
+                    }
+
+                    if req.agent == "antigravity" && liveness_tick_counter % 2 == 0 {
+                        if let (Some(cid), Some(home)) =
+                            (&telemetry_acc.native_session_id, &worker_home)
+                        {
+                            let home_c = home.clone();
+                            let cid_c = cid.clone();
+                            let probed = tokio::task::spawn_blocking(move || {
+                                probe_agy_conversation_sig(&home_c, &cid_c)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(sig) = probed {
+                                if last_agy_db_sig.is_some() && last_agy_db_sig != Some(sig) {
+                                    watchdog.touch_semantic();
+                                    if touched_progress.is_none() {
+                                        touched_progress = Some("thinking...");
+                                    }
+                                }
+                                last_agy_db_sig = Some(sig);
+                            }
+                        }
+                    }
+
+                    if req.isolation == IsolationMode::Shared
+                        && liveness_tick_counter % 10 == 0
+                        && watchdog.last_transport.elapsed() >= std::time::Duration::from_secs(2)
+                    {
+                        let cwd_c = exec_cwd.clone();
+                        if let Ok(ws_sig) = tokio::task::spawn_blocking(move || {
+                            probe_workspace_write_sig(&cwd_c, 1_000)
+                        })
+                        .await
+                        {
+                            if last_shared_ws_sig.is_some() && last_shared_ws_sig != Some(ws_sig) {
+                                watchdog.touch_semantic();
+                                if touched_progress.is_none() {
+                                    touched_progress = Some("editing workspace...");
+                                }
+                            }
+                            last_shared_ws_sig = Some(ws_sig);
+                        }
+                    }
+
+                    if let Some(progress_lbl) = touched_progress {
+                        if last_db_touch_at.elapsed() >= std::time::Duration::from_secs(3) {
+                            last_db_touch_at = std::time::Instant::now();
+                            let rid_touch = run_id.clone();
+                            let _ = self
+                                .store
+                                .with_conn_blocking(move |c| {
+                                    touch_run_activity(
+                                        c,
+                                        &rid_touch,
+                                        Some(progress_lbl),
+                                        current_time_ms(),
+                                    )
+                                })
+                                .await;
+                        }
+                    }
+
                     let child_hold = self.has_active_child_slots_async(&run_id).await;
                     if let Some(t) = watchdog.check(child_hold) {
                         tripped = Some(t);
@@ -1874,12 +2198,21 @@ impl SlotOrchestrator {
         }
 
         if let Some(trip) = tripped {
-            if let Some(ref sb) = sandbox_opt {
-                cleanup_sandbox(&sb.sandbox_dir);
-            }
-            if let Some(ref bs) = base_copy_dir {
-                cleanup_sandbox(bs);
-            }
+            let is_dirty_guardrail = matches!(
+                trip,
+                GuardrailTrip::ScopeViolation { .. } | GuardrailTrip::CoordinatorKill { .. }
+            );
+            let preserved_files = self
+                .maybe_preserve_failed_sandbox(
+                    &slot_id,
+                    &run_id,
+                    fencing,
+                    &req,
+                    sandbox_opt,
+                    base_copy_dir,
+                    is_dirty_guardrail,
+                )
+                .await;
             drop(shared_cwd_guard);
             drop(shared_dir_guard);
             self.active_runs
@@ -1909,6 +2242,7 @@ impl SlotOrchestrator {
                 &req,
                 format!("guardrail tripped: {trip:?}"),
                 Some(telemetry_acc.telemetry),
+                preserved_files,
             )
             .await;
             return;
@@ -1925,12 +2259,17 @@ impl SlotOrchestrator {
         let mut final_handoff = match candidate_handoff {
             Some(h) if h.status == "done" => h,
             Some(h) => {
-                if let Some(ref sb) = sandbox_opt {
-                    cleanup_sandbox(&sb.sandbox_dir);
-                }
-                if let Some(ref bs) = base_copy_dir {
-                    cleanup_sandbox(bs);
-                }
+                let preserved_files = self
+                    .maybe_preserve_failed_sandbox(
+                        &slot_id,
+                        &run_id,
+                        fencing,
+                        &req,
+                        sandbox_opt,
+                        base_copy_dir,
+                        false,
+                    )
+                    .await;
                 drop(shared_cwd_guard);
                 drop(shared_dir_guard);
                 self.active_runs
@@ -1944,6 +2283,7 @@ impl SlotOrchestrator {
                     &req,
                     format!("worker reported status `{}`: {}", h.status, h.summary),
                     Some(telemetry_acc.telemetry),
+                    preserved_files,
                 )
                 .await;
                 return;
@@ -1961,12 +2301,17 @@ impl SlotOrchestrator {
         };
 
         if final_handoff.status != "done" || exit_code != Some(0) {
-            if let Some(ref sb) = sandbox_opt {
-                cleanup_sandbox(&sb.sandbox_dir);
-            }
-            if let Some(ref bs) = base_copy_dir {
-                cleanup_sandbox(bs);
-            }
+            let preserved_files = self
+                .maybe_preserve_failed_sandbox(
+                    &slot_id,
+                    &run_id,
+                    fencing,
+                    &req,
+                    sandbox_opt,
+                    base_copy_dir,
+                    false,
+                )
+                .await;
             drop(shared_cwd_guard);
             drop(shared_dir_guard);
             self.active_runs
@@ -1980,6 +2325,7 @@ impl SlotOrchestrator {
                 &req,
                 format!("worker exited {:?} without passing done handoff", exit_code),
                 Some(telemetry_acc.telemetry),
+                preserved_files,
             )
             .await;
             return;
@@ -2024,6 +2370,7 @@ impl SlotOrchestrator {
                     &req,
                     format!("contract verifier panicked: {e}"),
                     Some(telemetry_acc.telemetry),
+                    Vec::new(),
                 )
                 .await;
                 return;
@@ -2032,12 +2379,24 @@ impl SlotOrchestrator {
         drop(shared_cwd_guard);
 
         if !report.passed {
-            if let Some(ref sb) = sandbox_opt {
-                cleanup_sandbox(&sb.sandbox_dir);
-            }
-            if let Some(ref bs) = base_copy_dir {
-                cleanup_sandbox(bs);
-            }
+            let is_dirty = report.results.iter().any(|r| {
+                !r.ok
+                    && (r.id == "write_scope"
+                        || r.id == "forbidden_path"
+                        || r.id == "readonly_scope"
+                        || r.id.contains("forbidden"))
+            });
+            let preserved_files = self
+                .maybe_preserve_failed_sandbox(
+                    &slot_id,
+                    &run_id,
+                    fencing,
+                    &req,
+                    sandbox_opt,
+                    base_copy_dir,
+                    is_dirty,
+                )
+                .await;
             drop(shared_dir_guard);
             self.active_runs
                 .lock()
@@ -2063,6 +2422,7 @@ impl SlotOrchestrator {
                 &req,
                 detail,
                 Some(telemetry_acc.telemetry),
+                preserved_files,
             )
             .await;
             return;
@@ -2091,34 +2451,39 @@ impl SlotOrchestrator {
         }
 
         let merge_outcome = if let (Some(sb), Some(bs)) = (sandbox_opt, base_copy_dir) {
-            let post_gates: Vec<ObjectiveGate> = req
-                .contract
-                .objective_gates
-                .iter()
-                .filter(|g| {
-                    matches!(
-                        g,
-                        ObjectiveGate::ShellCommand { .. }
-                            | ObjectiveGate::FileExists { .. }
-                            | ObjectiveGate::FileContainsRegex { .. }
-                            | ObjectiveGate::NoForbiddenChanges { .. }
+            let outcome = if req.skip_merge {
+                self.merge_queue
+                    .export_sandbox_diff_without_merge(sb, bs.clone())
+                    .await
+            } else {
+                let post_gates: Vec<ObjectiveGate> = req
+                    .contract
+                    .objective_gates
+                    .iter()
+                    .filter(|g| {
+                        matches!(
+                            g,
+                            ObjectiveGate::ShellCommand { .. }
+                                | ObjectiveGate::FileExists { .. }
+                                | ObjectiveGate::FileContainsRegex { .. }
+                                | ObjectiveGate::NoForbiddenChanges { .. }
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                let orch_check = self.clone();
+                let sid_check = slot_id.clone();
+                let rid_check = run_id.clone();
+                self.merge_queue
+                    .enqueue_merge_with_forbidden(
+                        sb,
+                        bs.clone(),
+                        post_gates,
+                        req.contract.forbidden_patterns.clone(),
+                        move || orch_check.is_fencing_and_run_active_sync(&sid_check, &rid_check, fencing),
                     )
-                })
-                .cloned()
-                .collect();
-            let orch_check = self.clone();
-            let sid_check = slot_id.clone();
-            let rid_check = run_id.clone();
-            let outcome = self
-                .merge_queue
-                .enqueue_merge_with_forbidden(
-                    sb,
-                    bs.clone(),
-                    post_gates,
-                    req.contract.forbidden_patterns.clone(),
-                    move || orch_check.is_fencing_and_run_active_sync(&sid_check, &rid_check, fencing),
-                )
-                .await;
+                    .await
+            };
             cleanup_sandbox(&bs);
             drop(shared_dir_guard);
             if outcome.status == MergeStatus::Conflict || outcome.status == MergeStatus::GateFailed {
@@ -2134,6 +2499,7 @@ impl SlotOrchestrator {
                     &req,
                     format!("merge failed ({:?}): {}", outcome.status, outcome.detail),
                     Some(telemetry_acc.telemetry),
+                    Vec::new(),
                 )
                 .await;
                 return;
@@ -2210,6 +2576,7 @@ impl SlotOrchestrator {
                 eprintln!("resolve_slot failed: {e}");
             }
             Ok((mbx_opt, ret)) => {
+                self.cleanup_preserved_sandbox(&slot_id);
                 self.emit_coordinator_event(
                     "DeliverableReady",
                     &req.root_run_id,
@@ -2386,7 +2753,7 @@ impl SlotOrchestrator {
         )
         .await;
 
-        self.spawn_attempt(parent_slot_id, resume_run_id, fencing, parent_spec);
+        self.spawn_attempt(parent_slot_id, resume_run_id, fencing, parent_spec, None);
     }
 
     fn is_fencing_and_run_active_sync(&self, slot_id: &str, run_id: &str, fencing: FencingToken) -> bool {
@@ -2478,6 +2845,81 @@ impl SlotOrchestrator {
             .unwrap_or_else(|| fallback_bot_id.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_preserve_failed_sandbox(
+        &self,
+        slot_id: &str,
+        run_id: &str,
+        fencing: FencingToken,
+        req: &CreateSlotRequest,
+        sandbox_opt: Option<SandboxHandle>,
+        base_copy_dir: Option<PathBuf>,
+        is_dirty_guardrail: bool,
+    ) -> Vec<String> {
+        let should_consider = req.isolation == IsolationMode::Cow
+            && fencing.epoch < req.max_epochs
+            && !is_dirty_guardrail;
+        if !should_consider {
+            if let Some(ref sb) = sandbox_opt {
+                cleanup_sandbox(&sb.sandbox_dir);
+            }
+            if let Some(ref bs) = base_copy_dir {
+                cleanup_sandbox(bs);
+            }
+            return Vec::new();
+        }
+        let (Some(sb), Some(bs)) = (sandbox_opt, base_copy_dir) else {
+            return Vec::new();
+        };
+
+        let sb_dir_scan = sb.sandbox_dir.clone();
+        let base_manifest_scan = sb.base_manifest.clone();
+        let changed_files = tokio::task::spawn_blocking(move || {
+            capture_manifest(&sb_dir_scan)
+                .map(|cur| diff_manifest_paths(&base_manifest_scan, &cur, 50))
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+
+        if changed_files.is_empty() {
+            cleanup_sandbox(&sb.sandbox_dir);
+            cleanup_sandbox(&bs);
+            return Vec::new();
+        }
+
+        // Serialize checkpoint insertion against concurrent `cancel_run` / `hot_swap_slot` so stale runs never leak.
+        let slot_lk = self.slot_lifecycle_lock(slot_id);
+        let _guard = slot_lk.lock().await;
+        if !self.is_fencing_and_run_active_async(slot_id, run_id, fencing).await {
+            cleanup_sandbox(&sb.sandbox_dir);
+            cleanup_sandbox(&bs);
+            return Vec::new();
+        }
+
+        let replaced = {
+            let mut map = self
+                .preserved_sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(
+                slot_id.to_string(),
+                PreservedSandboxCheckpoint {
+                    sandbox_dir: sb.sandbox_dir,
+                    base_copy_dir: bs,
+                    base_manifest: sb.base_manifest,
+                    changed_files: changed_files.clone(),
+                },
+            )
+        };
+        if let Some(old_cp) = replaced {
+            cleanup_sandbox(&old_cp.sandbox_dir);
+            cleanup_sandbox(&old_cp.base_copy_dir);
+        }
+        changed_files
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn fail_attempt(
         &self,
         slot_id: &str,
@@ -2486,6 +2928,7 @@ impl SlotOrchestrator {
         req: &CreateSlotRequest,
         reason: String,
         telemetry: Option<RunTelemetry>,
+        preserved_changed_files: Vec<String>,
     ) {
         let sid_tx = slot_id.to_string();
         let rid_tx = run_id.to_string();
@@ -2545,6 +2988,7 @@ impl SlotOrchestrator {
             return;
         }
         if reached_terminal {
+            self.cleanup_preserved_sandbox(slot_id);
             self.notify_waiter(
                 slot_id,
                 SlotResolution {
@@ -2562,6 +3006,7 @@ impl SlotOrchestrator {
             self.maybe_resume_waiting_parent(&mbx.target_run_id).await;
         }
         if let Some(slot) = slot_opt {
+            let sandbox_preserved = !reached_terminal && !preserved_changed_files.is_empty();
             self.emit_coordinator_event(
                 "SlotAttemptFailed",
                 &slot.root_run_id,
@@ -2570,7 +3015,12 @@ impl SlotOrchestrator {
                 &slot.bot_id,
                 &req.bot_name,
                 &reason,
-                Some(json!({ "epoch": fencing.epoch, "maxEpochs": slot.max_epochs })),
+                Some(json!({
+                    "epoch": fencing.epoch,
+                    "maxEpochs": slot.max_epochs,
+                    "sandboxPreserved": sandbox_preserved,
+                    "changedFiles": if sandbox_preserved { preserved_changed_files } else { Vec::new() },
+                })),
                 true,
             )
             .await;

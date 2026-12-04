@@ -104,43 +104,27 @@ export function resolveGroupProject(
   groupKey: string,
   runs: readonly BotRunRecord[],
   resolveCwd: (cwd: string) => string = (cwd) => cwd.trim(),
+  resolveConversationProject?: (conversationId: string) => string | undefined,
 ): string {
-  if (!parseConversationGroupId(groupKey)) {
+  const convId = parseConversationGroupId(groupKey);
+  if (!convId) {
     return resolveTreeProject(groupKey, runs, resolveCwd);
   }
-  const physicalGroups = groupRunsByRoot(runs);
-  const statsByProject = new Map<string, { count: number; lastActivityAt: string }>();
-  for (const [subRootId, nodes] of physicalGroups) {
+  const hostProj = resolveConversationProject?.(convId)?.trim();
+  if (hostProj && hostProj !== UNATTRIBUTED_PROJECT) {
+    return hostProj;
+  }
+  const subTrees = [...groupRunsByRoot(runs).entries()].map(([subRootId, nodes]) => {
+    const rootNode = nodes.find((node) => node.runId === subRootId);
+    const startedAt = rootNode?.startedAt ??
+      nodes.reduce((min, r) => (compareRunTime(r.startedAt, min) < 0 ? r.startedAt : min), nodes[0]?.startedAt ?? '');
+    return { subRootId, nodes, startedAt };
+  }).sort((a, b) => compareRunTime(a.startedAt, b.startedAt) || a.subRootId.localeCompare(b.subRootId));
+  for (const { subRootId, nodes } of subTrees) {
     const proj = resolveTreeProject(subRootId, nodes, resolveCwd);
-    if (proj === UNATTRIBUTED_PROJECT) continue;
-    let latest = nodes[0]?.startedAt ?? '';
-    for (const node of nodes) {
-      for (const at of [node.startedAt, node.lastActivityAt, node.finishedAt]) {
-        if (at && compareRunTime(at, latest) > 0) latest = at;
-      }
-    }
-    const prev = statsByProject.get(proj);
-    if (prev) {
-      prev.count += nodes.length;
-      if (compareRunTime(latest, prev.lastActivityAt) > 0) prev.lastActivityAt = latest;
-    } else {
-      statsByProject.set(proj, { count: nodes.length, lastActivityAt: latest });
-    }
+    if (proj !== UNATTRIBUTED_PROJECT) return proj;
   }
-  let bestProject = UNATTRIBUTED_PROJECT;
-  let bestCount = 0;
-  let bestLatest = '';
-  for (const [proj, stat] of statsByProject) {
-    if (
-      stat.count > bestCount ||
-      (stat.count === bestCount && compareRunTime(stat.lastActivityAt, bestLatest) > 0)
-    ) {
-      bestProject = proj;
-      bestCount = stat.count;
-      bestLatest = stat.lastActivityAt;
-    }
-  }
-  return bestProject;
+  return UNATTRIBUTED_PROJECT;
 }
 
 export function projectLabels(ids: Iterable<string>): Map<string, string> {
@@ -169,6 +153,7 @@ export function compareRunTime(a: string, b: string): number {
 export interface ProjectRunTree {
   rootRunId: string;
   conversationId?: string;
+  conversationTitle?: string;
   rootRunIds?: string[];
   projectId: string;
   botName: string;
@@ -191,9 +176,17 @@ export interface RunProjectSummary {
   lastActivityAt: string;
 }
 
-export function summarizeProjectTree(rootRunId: string, runs: BotRunRecord[], projectId: string): ProjectRunTree {
+export function summarizeProjectTree(
+  rootRunId: string,
+  runs: BotRunRecord[],
+  projectId: string,
+  conversationTitle?: string,
+): ProjectRunTree {
   const earliest = runs.reduce((first, run) => (compareRunTime(run.startedAt, first.startedAt) < 0 ? run : first));
   const convId = parseConversationGroupId(rootRunId) ?? runs.find((run) => run.conversationId?.trim())?.conversationId?.trim();
+  const normalizedTitle = typeof conversationTitle === 'string'
+    ? conversationTitle.replace(/\s+/g, ' ').trim()
+    : '';
   const root = (!convId ? runs.find((run) => run.runId === rootRunId) : undefined) ?? earliest;
   const runIds = new Set(runs.map((run) => run.runId));
   const physicalGroups = groupRunsByRoot(runs);
@@ -224,6 +217,7 @@ export function summarizeProjectTree(rootRunId: string, runs: BotRunRecord[], pr
   return {
     rootRunId,
     ...(convId ? { conversationId: convId } : {}),
+    ...(normalizedTitle ? { conversationTitle: normalizedTitle } : {}),
     ...(convId || rootRunIds.length > 1 ? { rootRunIds } : {}),
     projectId,
     botName: root.botName,

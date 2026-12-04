@@ -213,8 +213,10 @@ mod tests {
                 )?;
                 bind_slot_active_run_tx(tx, "slot-ui", f1, "run-ui-1", 1003)?;
 
-                let (f2, old_rid) =
+                let swap_out =
                     hot_swap_slot_tx(tx, "slot-ui", None, None, "run-ui-2", 1005)?;
+                let f2 = swap_out.fencing;
+                let old_rid = swap_out.old_run_id;
                 assert_eq!(old_rid.as_deref(), Some("run-ui-1"));
                 assert_eq!(f2.epoch, 2);
                 Ok((f1, f2))
@@ -532,9 +534,19 @@ mod tests {
                 resolve_slot_with_fencing_tx(tx, "slot-c1", fc1, "run-c1", &handoff, 123)?;
 
                 // Child 2 is still running / hot_swapping!
-                let _fc2 = insert_contract_and_slot_tx(
+                let fc2 = insert_contract_and_slot_tx(
                     tx, "slot-c2", "run-root-1", Some("run-root-1"), Some("slot-root-1"), "c2", "t2", &base_contract, &[], SupervisionStrategy::OneForOne, 2, 124,
                 )?;
+                insert_run_tx(
+                    tx,
+                    &NewRunRecord {
+                        run_id: "run-c2-1".into(), bot_id: "c2".into(), bot_name: "C2".into(), agent: "pi".into(), permission_mode: "plan".into(),
+                        cwd: "/tmp/w".into(), canonical_cwd: None, cwd_identity: None, sandbox_dir: None, isolation_mode: IsolationMode::Readonly,
+                        task: "t2".into(), parent_run_id: Some("run-root-1".into()), sync_peer_call: false, root_run_id: "run-root-1".into(),
+                        slot_id: Some("slot-c2".into()), epoch: Some(1), now_ms: 124,
+                    },
+                )?;
+                bind_slot_active_run_tx(tx, "slot-c2", fc2, "run-c2-1", 124)?;
                 let premature_claim = slots_repo::resume_waiting_parent_tx(
                     tx,
                     "run-root-1",
@@ -566,10 +578,66 @@ mod tests {
                 assert!(esc1.is_some());
                 assert!(esc2.is_none(), "ContractEscalation must be idempotent per epoch");
 
-                // 6. Retention protects hot_swapping slot trees & excludes current settling root (STD-12).
-                let (_fc2_swap, _) = slots_repo::hot_swap_slot_cas_tx(
+                // 6. Retention protects hot_swapping slot trees & excludes current settling root (STD-12),
+                //    and hot_swap_slot_cas_tx atomically re-links direct child runs/slots/mailboxes.
+                tx.execute(
+                    "INSERT INTO task_slots (
+                        slot_id, root_run_id, parent_run_id, parent_slot_id, bot_id, task_prompt,
+                        contract_version, current_epoch, max_epochs, depends_on_slots_json,
+                        supervision_strategy, state, active_run_id, resolved_handoff_json,
+                        created_at_ms, updated_at_ms
+                     ) VALUES (
+                        'slot-grandchild', 'run-root-1', 'run-c2-1', 'slot-c2', 'tester', 'verify c2',
+                        1, 1, 3, '[]', 'one_for_one', 'running', 'run-gc-1', NULL, 120, 120
+                     )",
+                    [],
+                )?;
+                runs_repo::insert_run_tx(
+                    tx,
+                    &runs_repo::NewRunRecord {
+                        run_id: "run-gc-1".into(),
+                        bot_id: "tester".into(),
+                        bot_name: "测试".into(),
+                        agent: "pi".into(),
+                        permission_mode: "plan".into(),
+                        cwd: "/tmp".into(),
+                        canonical_cwd: Some("/tmp".into()),
+                        cwd_identity: None,
+                        sandbox_dir: None,
+                        isolation_mode: IsolationMode::Readonly,
+                        task: "verify c2".into(),
+                        parent_run_id: Some("run-c2-1".into()),
+                        sync_peer_call: false,
+                        root_run_id: "run-root-1".into(),
+                        slot_id: Some("slot-grandchild".into()),
+                        epoch: Some(1),
+                        now_ms: 120,
+                    },
+                )?;
+                tx.execute(
+                    "INSERT INTO dependency_mailbox (
+                        event_id, target_run_id, target_slot_id, source_slot_id, contract_version,
+                        epoch, source_run_id, msg_kind, payload_json, status, created_at_ms
+                     ) VALUES (
+                        'mbx-gc-relink', 'run-c2-1', 'slot-c2', 'slot-grandchild', 1,
+                        1, 'run-gc-1', 'SlotCompleted', '{}', 'pending', 121
+                     )",
+                    [],
+                )?;
+                let swap_out = slots_repo::hot_swap_slot_cas_tx(
                     tx, "slot-c2", Some(1), None, None, "run-c2-epoch2", 134,
                 )?;
+                assert_eq!(swap_out.relinked_child_run_ids, vec!["run-gc-1".to_string()]);
+                let gc_run = runs_repo::get_run(tx, "run-gc-1")?.expect("grandchild run");
+                assert_eq!(gc_run.parent_run_id.as_deref(), Some("run-c2-epoch2"));
+                let gc_slot = slots_repo::get_slot(tx, "slot-grandchild")?.expect("grandchild slot");
+                assert_eq!(gc_slot.parent_run_id.as_deref(), Some("run-c2-epoch2"));
+                let mbx_target: String = tx.query_row(
+                    "SELECT target_run_id FROM dependency_mailbox WHERE event_id = 'mbx-gc-relink'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(mbx_target, "run-c2-epoch2");
                 let ret = runs_repo::enforce_tree_retention_with_slots_tx(tx, 1, Some("run-root-1"))?;
                 assert!(ret.evicted_roots.is_empty(), "must never evict excluded/hot_swapping root");
 

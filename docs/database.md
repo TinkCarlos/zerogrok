@@ -29,6 +29,10 @@
 - 版本 27｜2026-12-02 19:48 +08:00｜无本地存储 Schema 变更核对：沿用 `bots.json`（version 1）、`runs.json`、`settings.json` 既有字段契约（槽位热替换基础上下文与 `requireMcpHandoff` 标记保存在 `BotRouter.slotSwapMeta` 有界内存表中，停机清空）；本机 `plugin_data/zerogrok/bots.json` 完成 12 个 Bot 提示词与 `allowedPeerIds` 收敛并将原 6 个 `pi` Gemini Bot 迁至 `antigravity`（保留 `adversary-verifier` 的 `pi` + `cursor/grok-4.7` + `contextWindow: "500k"`，全量通过 `BotConfigSchema` 且 `collectPreflightWarnings` 0 告警），`settings.json` 保持 `pluginEnabled: false` 不变｜后端构建 `7d88e8e794dc`、UI 构建 `235932073228`｜`tsc --noEmit` 与存储/预检定向单测通过。
 - 版本 28｜2026-12-03 08:39 +08:00｜无本地存储 Schema 变更核对（新增 `.github/workflows/release.yml` 自动发包流水线，保持本机 `settings.json` `pluginEnabled: false` 与 `bots.json`/`runs.json` 既有契约不变）｜工作流打包排除 `.github/` 与 `dist/bin/` 经 `npm pack --dry-run` 核对。
 - 版本 29｜2026-12-03 09:11 +08:00｜无本地存储 Schema 变更核对：`0.1.1 -> 0.1.2` 仅更新包/清单/运行时声明版本，沿用 `bots.json`、`runs.json`、`settings.json`（保持本机 `pluginEnabled: false`）既有存储契约｜后端构建 `ad0594149e44`、UI 构建 `ba5d2cb4ce48`｜`tsc --noEmit` 与打包/校验单测通过。
+- 版本 30｜2026-12-03 10:21 +08:00｜`BotRunRecord` 与 `BotRunRecordSchema` 新增可选持久化结构体 `failureReport?: FailureReport`（由 `run-events/<runId>.jsonl`、`RunTelemetry`、`recentStderr` 与终态错误现场构建，无破坏性迁移且完全兼容历史 `runs.json`）；`BotRouter.autoRetriedSameBotSlots` 有界内存表（上限 500 项）跟踪已执行过 1 次静默同 Bot 重试的槽位，停机时清空｜后端构建 `3675cf54becf44`、`zerogrokd` 构建 `cdb32b880d14`｜`validation.test.ts` 与 `handoff.test.ts` 定向通过。
+- 版本 31｜2026-12-03 11:03 +08:00｜`runs.json`/`bots.json`/`settings.json` Schema 无变更：`.hook-state/sha256+<utf16le>.json` 新增可选 `workspacePath?: string` 字段（由 `PreInvocation` 从宿主 `stdin` 的 `workspacePaths`/`cwd` 绝对路径提取，支持 `digest` 未变时静默补写，`ZEROGROK_CHILD_RUN=1` 保留已有父工作区不覆盖），且 `BotStore.gcAuxiliaryFiles` 保护仍在 `runs.json` 留存会话对应的 `.hook-state` 文件免于按龄误删（继续禁用 `localStorage`/`indexedDB`）｜后端构建 `856119ceb7a7`、UI 构建 `bd93d3314ae3`｜`pre-invocation-hook.test.ts`、`bot-store.test.ts` 与 `multiproject.test.ts` 定向通过。
+- 版本 32｜2026-12-04 09:09 +08:00｜向后兼容扩展 `bots.json` 与 `runs.json` 可选字段（无外键、不改旧文件）：`BotConfig` 新增可选 `extraModels?: BotModelProfile[]`（至多 4 个、与主模型 `modelProfileKey` 互斥去重，支持 `null` 清空并在 `updateBot` 二次全量校验）；`BotRunRecord` 新增可选 `multiModelGroupId`、`multiModelTaskHash`、`modelProfileKey`、`diffPatchPath`、`changedFiles`；`BotStore.busyReason` 先于 `bot_limit` 校验同 Bot 异模型并发一致性（仅同组同哈希放行，跨任务异模型返回 `RunAdmissionError('multi_model_task_mismatch')`）且 `BotStore.appendRunsAtomic` 在单锁下全批原子准入或回滚；`zerogrokd` CoW `skipMerge` 复用的 `.patch` 落盘至 `<sandboxRoot>/conflicts/<runId>.patch` 随 `prune_idle_queues_and_patches` 淘汰清理｜后端构建 `08d853c9bdae`、UI 构建 `9e578517d7d5`｜`bot-store.test.ts`、`router.test.ts` 与 `zerogrokd-router.test.ts` 定向通过。
+- 版本 33｜2026-12-04 10:19 +08:00｜无本地存储文件格式或持久化 Schema 变更核对：自定义下拉组件展开态、焦点、搜索词与侧边锁定仅保存在前端运行期内存中，沿用 `bots.json`/`runs.json`/`settings.json`/`ui-prefs.json` 与 `sessionStorage` 既有契约（不使用 `localStorage`/`indexedDB`），本机 `plugin_data/zerogrok/settings.json`（`pluginEnabled: false`）保持不变｜后端构建 `08d853c9bdae`、UI 构建 `cc57f981714c`｜`tsc --noEmit` 与 M3 65/65 定向单测通过。
 - 数据由 BotStore 写入插件数据目录。bots.json 保存机器人配置，runs.json 保存运行记录（可选 `retriedFromRunId` 标识重派来源），ui-prefs.json 保存界面语言。以 botId、runId、rootRunId、parentRunId 关联。没有数据库外键。
 - 写入经 .store.lock 串行化，使用 0600 临时文件原子替换。完整输出单独保存，历史记录可按产物指针读取。以 src/store/bot-store.ts 与 src/mcp/handoff.ts 为准。
 
@@ -36,14 +40,14 @@
 
 - 独立的 `settings.json` 保存 `{ version: 1, pluginEnabled: boolean }`，缺省启用。无效或不可读时返回关闭和错误提示，持锁写入会抛 `settings_unavailable` 并保留原件。恢复前需先校正该文件。存储和 Hook 共享目录优先级与设置读取。
 - 批量修改严格验证 `bots.json`，兼容旧数组格式和当前版本 1 对象。持锁期间只改受影响记录的 `enabled` 和 `updatedAt`，保留其他字段和未变条目。读取遇到 `ENOENT` 时用 `lstat` 确认真正缺失才按空名单处理，悬空符号链接保留并报错。空名单和重复设置没有文件替换。
-- Hook 在 `.hook-state` 下按会话 ID 的 SHA-256 存储去重状态，继续使用原子替换。旧缓存键可能曾被多个会话共享。升级后首次遇到空名单且发现对应旧文件时，补发当前启用和空名单状态，由新键记录去重。
+- Hook 在 `.hook-state` 下按会话 ID 的 UTF-16LE SHA-256 存储去重状态及可选宿主工作区绝对路径 `workspacePath`（从宿主 `stdin.workspacePaths` / `stdin.cwd` 采集，不取 Hook 进程自身 `cwd`，`digest` 未变时按需静默补写，`ZEROGROK_CHILD_RUN=1` 不覆盖已有父会话 `workspacePath`），继续使用原子替换。旧缓存键可能曾被多个会话共享。升级后首次遇到空名单且发现对应旧文件时，补发当前启用和空名单状态，由新键记录去重。
 - 派发在首次读取时校验总开关、目标和调用方权限，并在追加运行记录的同一文件锁内复核。正常的重载取消结果沿用 `runs.json` 的 `cancelled` 终态和错误原因字段。
 
 ## 项目归属、锁与保留规则
 
-- 根任务显式传 cwd 时，`projectId` 为 realpath 向上遇到的最近 Git 根（包括 worktree 文件），普通目录用该 realpath。未显式传 cwd 时保留执行目录并写入 `projectUnattributed: true`，`projectId` 省略。子运行在写入锁内继承同树根归属，自己的 cwd 保留。历史无标记时从同树根 cwd 推导，缺根和归属证据时视为未归属。无需重写历史。
+- 根任务显式传 cwd 时，`projectId` 为 realpath 向上遇到的最近 Git 根（包括 worktree 文件），普通目录用该 realpath。未显式传 cwd 时保留执行目录并写入 `projectUnattributed: true`，`projectId` 省略。子运行在写入锁内继承同树根归属，自己的 cwd 保留。会话聚合树（`conv:<conversationId>`）在投影层优先取 `.hook-state` 记录的宿主工作区项目，无记录时固定取最早启动的已归属物理根任务项目，不改写底层物理记录。历史无标记时从同树根 cwd 推导，缺根和归属证据时视为未归属。无需重写历史。
 - `.store.lock` 发布完整的 `{pid, token, createdAt}`，默认采用 `10_000ms` 死锁过期与 `20_000ms` 等待超时梯度。持锁 PID 仍存活时等待或报忙，确认已退出且过期才回收。回收者串行校验同一旧锁并容忍并发 `ENOENT`，释放者核对自身令牌。旧版遗留的空锁无 PID，新版在超时后报告无法确认持有者，并保留文件。运行记录的终态一旦落盘即保持，`ownerPid` 允许其它进程区分仍在写入终态的路由进程。
-- 达到默认 500 条保留目标（可配置 20–1000）时，任何含 running 节点的整树保留，终态树按整树最近结束时间从旧到新整棵淘汰，并联动删除被淘汰记录对应的 `run-outputs/<runId>.txt` 与 `run-events/<runId>.jsonl`。活跃节点总数可超过上限。`BotStore.gcAuxiliaryFiles` 支持只读统计或清理非保留 `runId` 孤儿输出/事件文件、超过 10 分钟的 `.tmp` 临时文件以及超期（默认 7 天）的 `.hook-state` 缓存。
+- 达到默认 500 条保留目标（可配置 20–5000）时，任何含 running 节点的整树保留，终态树按整树最近结束时间从旧到新整棵淘汰，并联动删除被淘汰记录对应的 `run-outputs/<runId>.txt` 与 `run-events/<runId>.jsonl`。活跃节点总数可超过上限。`BotStore.gcAuxiliaryFiles` 支持只读统计或清理非保留 `runId` 孤儿输出/事件文件、超过 10 分钟的 `.tmp` 临时文件以及超期（默认 7 天、且排除当前 `runs.json` 留存 `conversationId` 对应键）的 `.hook-state` 缓存。
 
 ## 运行准入与交接优化
 

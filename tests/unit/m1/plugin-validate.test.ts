@@ -39,6 +39,10 @@ describe('Antigravity Plugin Manifest Validation', () => {
       hooksConfig['agent-bots-routing'].PreInvocation[0].command,
       'node ./dist/hooks/pre-invocation.mjs',
     );
+    assert.equal(
+      hooksConfig['agent-bots-routing'].Stop[0].command,
+      'node ./dist/hooks/stop.mjs',
+    );
 
     const rulesMd = await readFile(path.join(REPO_ROOT, 'rules/AGENTS.md'), 'utf8');
     assert.ok(!rulesMd.startsWith('---'));

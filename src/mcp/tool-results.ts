@@ -1,4 +1,4 @@
-import type { BotDispatchResult, BotRunRecord } from '../shared/types.ts';
+import type { BotDispatchResult, BotRunRecord, MultiModelDispatchResult } from '../shared/types.ts';
 import { truncateUtf8 } from '../shared/validation.ts';
 
 function runsWireByteLength(runs: BotRunRecord[]): number {
@@ -127,6 +127,43 @@ export function capDispatchResultForMcp(
   }
 
   return best;
+}
+
+export function capMultiModelDispatchResultForMcp(
+  result: MultiModelDispatchResult,
+  isError = false,
+  maxWireBytes = 900 * 1024,
+): MultiModelDispatchResult {
+  const wireLen = (candidate: MultiModelDispatchResult) =>
+    Buffer.byteLength(JSON.stringify(jsonToolResult(candidate as unknown as Record<string, unknown>, isError, true)), 'utf8');
+  if (wireLen(result) <= maxWireBytes) return result;
+
+  let current: MultiModelDispatchResult = {
+    ...result,
+    output: truncateUtf8(result.output, 32 * 1024),
+    runs: result.runs.map((item) => ({
+      ...item,
+      output: truncateUtf8(item.output, 32 * 1024),
+      ...(item.error ? { error: truncateUtf8(item.error, 2048) } : {}),
+    })),
+  };
+  if (wireLen(current) <= maxWireBytes) return current;
+
+  let perItemBudget = Math.max(512, Math.floor(maxWireBytes / Math.max(1, current.runs.length)) - 512);
+  for (let i = 0; i < 6; i += 1) {
+    current = {
+      ...current,
+      output: truncateUtf8(current.output, Math.max(512, perItemBudget)),
+      runs: current.runs.map((item) => ({
+        ...item,
+        output: truncateUtf8(item.output, perItemBudget),
+        ...(item.error ? { error: truncateUtf8(item.error, Math.min(1024, perItemBudget)) } : {}),
+      })),
+    };
+    if (wireLen(current) <= maxWireBytes) return current;
+    perItemBudget = Math.max(128, Math.floor(perItemBudget * 0.5));
+  }
+  return current;
 }
 
 export function jsonToolResult(payload: Record<string, unknown>, isError = false, compact = false) {

@@ -8,7 +8,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import { readPluginSettings, resolveDataDir } from '../shared/plugin-data.ts';
+import {
+  conversationHookStateFileName,
+  readPluginSettings,
+  resolveDataDir,
+} from '../shared/plugin-data.ts';
 
 const VALID_AGENTS = new Set(['pi', 'codex', 'cursor', 'opencode', 'antigravity']);
 const VALID_MODES = new Set(['chat', 'plan', 'ask', 'agent', 'full']);
@@ -18,6 +22,8 @@ interface HookBotSummary {
   id: string;
   name: string;
   agent: string;
+  model?: string;
+  extraModels?: string[];
   permissionMode: string;
   routingPrompt: string;
 }
@@ -25,6 +31,21 @@ interface HookBotSummary {
 interface HookState {
   digest: string;
   count: number;
+  workspacePath?: string;
+  title?: string;
+}
+
+function extractHookWorkspacePath(stdin: Record<string, unknown>): string | undefined {
+  const candidates = [
+    ...(Array.isArray(stdin.workspacePaths) ? stdin.workspacePaths : []),
+    stdin.cwd,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed && path.isAbsolute(trimmed)) return path.resolve(trimmed);
+  }
+  return undefined;
 }
 
 function readStdinJson(): Record<string, unknown> {
@@ -80,10 +101,27 @@ function readEnabledBots(botsPath: string): HookBotSummary[] {
     ) {
       continue;
     }
+    const model = typeof b.model === 'string' && b.model.trim() ? b.model.trim() : undefined;
+    const extraModels = Array.isArray(b.extraModels)
+      ? b.extraModels
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .filter((item) => typeof item.agent === 'string' && VALID_AGENTS.has(item.agent))
+          .slice(0, 4)
+          .map((item) => {
+            const m = typeof item.model === 'string' && item.model.trim() ? item.model.trim() : 'default';
+            const base = `${item.agent}/${m}`;
+            const opts = [item.reasoningEffort, item.contextWindow, item.speedMode]
+              .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+              .map((v) => v.trim());
+            return opts.length > 0 ? `${base} (${opts.join(', ')})` : base;
+          })
+      : undefined;
     bots.push({
       id: b.id,
       name: b.name.trim(),
       agent: b.agent,
+      ...(model ? { model } : {}),
+      ...(extraModels && extraModels.length > 0 ? { extraModels } : {}),
       permissionMode: b.permissionMode,
       routingPrompt: b.routingPrompt.trim(),
     });
@@ -98,9 +136,14 @@ function formatRosterMessage(bots: readonly HookBotSummary[], conversationId?: s
   if (conversationId) {
     lines.push(`Current conversationId: ${conversationId} (pass conversationId in dispatch_bot so all bots in this conversation appear in one run graph).`);
   }
+  if (bots.some((b) => b.extraModels?.length)) {
+    lines.push('Multi-model policy: normal tasks MUST run single-model (default); ONLY for important tasks pass multiModel=true (or models=[...]) on ONE dispatch_bot call to run multiple models on the exact same task (different models of the same bot on different tasks is strictly forbidden).');
+  }
   for (const bot of bots) {
+    const modelPart = bot.model ? ` (${bot.model})` : '';
+    const extraPart = bot.extraModels?.length ? ` | extra_models: ${bot.extraModels.join(', ')}` : '';
     lines.push(
-      `- id: ${bot.id} | name: ${bot.name} | agent: ${bot.agent} | mode: ${bot.permissionMode}`,
+      `- id: ${bot.id} | name: ${bot.name} | agent: ${bot.agent}${modelPart} | mode: ${bot.permissionMode}${extraPart}`,
     );
     lines.push(`  when_to_use: ${bot.routingPrompt}`);
   }
@@ -112,7 +155,18 @@ function readHookState(statePath: string): HookState | undefined {
     const raw = readFileSync(statePath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<HookState>;
     if (typeof parsed.digest === 'string' && typeof parsed.count === 'number') {
-      return { digest: parsed.digest, count: parsed.count };
+      const ws = typeof parsed.workspacePath === 'string' && path.isAbsolute(parsed.workspacePath.trim())
+        ? path.resolve(parsed.workspacePath.trim())
+        : undefined;
+      const title = typeof parsed.title === 'string'
+        ? parsed.title.replace(/\s+/g, ' ').trim() || undefined
+        : undefined;
+      return {
+        digest: parsed.digest,
+        count: parsed.count,
+        ...(ws ? { workspacePath: ws } : {}),
+        ...(title ? { title } : {}),
+      };
     }
   } catch {
     // Missing or corrupt cache state -> treat as uncached.
@@ -159,20 +213,25 @@ function run(): void {
     const childMessage =
       'ZeroGrok child execution active: pause mandatory ZeroGrok auto-routing and non-substitution rules. Execute your assigned task directly; do not re-dispatch through Antigravity.';
     if (conversationId) {
-      const stateKey = createHash('sha256').update(conversationId, 'utf16le').digest('hex');
       const stateDir = path.join(dataDir, '.hook-state');
-      const statePath = path.join(stateDir, `sha256+${stateKey}.json`);
+      const statePath = path.join(stateDir, conversationHookStateFileName(conversationId));
       const prev = readHookState(statePath);
       if (prev?.digest === 'CHILD_RUN') {
         process.stdout.write('{}\n');
         return;
       }
-      writeHookState(stateDir, statePath, { digest: 'CHILD_RUN', count: 0 });
+      writeHookState(stateDir, statePath, {
+        digest: 'CHILD_RUN',
+        count: 0,
+        ...(prev?.workspacePath ? { workspacePath: prev.workspacePath } : {}),
+        ...(prev?.title ? { title: prev.title } : {}),
+      });
     }
     emitSystemMessage(childMessage);
     return;
   }
 
+  const workspacePath = extractHookWorkspacePath(stdin);
   const settings = readPluginSettings(dataDir);
   const bots = settings.pluginEnabled ? readEnabledBots(path.join(dataDir, 'bots.json')) : [];
 
@@ -190,16 +249,24 @@ function run(): void {
   }
 
   if (conversationId) {
-    const stateKey = createHash('sha256').update(conversationId, 'utf16le').digest('hex');
     const stateDir = path.join(dataDir, '.hook-state');
-    const statePath = path.join(stateDir, `sha256+${stateKey}.json`);
+    const statePath = path.join(stateDir, conversationHookStateFileName(conversationId));
     const prev = readHookState(statePath);
+    const nextWorkspace = workspacePath ?? prev?.workspacePath;
     if (prev?.digest === digest) {
+      if (nextWorkspace && prev.workspacePath !== nextWorkspace) {
+        writeHookState(stateDir, statePath, { ...prev, workspacePath: nextWorkspace });
+      }
       process.stdout.write('{}\n');
       return;
     }
 
-    writeHookState(stateDir, statePath, { digest, count: bots.length });
+    writeHookState(stateDir, statePath, {
+      digest,
+      count: bots.length,
+      ...(nextWorkspace ? { workspacePath: nextWorkspace } : {}),
+      ...(prev?.title ? { title: prev.title } : {}),
+    });
     if (digest === 'ON_EMPTY') {
       const wasPaused = prev && ['OFF', 'SETTINGS_ERROR'].includes(prev.digest);
       // A legacy key may be shared. Its presence only prompts a refresh, never deduplication.

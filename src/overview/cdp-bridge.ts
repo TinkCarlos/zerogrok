@@ -1,7 +1,9 @@
-import { readFileSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { normalizeSingleLine } from '../shared/conversation-ls.ts';
+import { CONVERSATION_TITLES_CACHE_FILE } from '../shared/plugin-data.ts';
 import type { BotConfig, BotRunRecord } from '../shared/types.ts';
 import { normalizeBotRecord, normalizeRunRecord } from '../shared/validation.ts';
 import {
@@ -24,6 +26,7 @@ export interface OverviewBridgeOptions {
   idleIntervalMs?: number;
   hostAddress?: string;
   isPidAlive?: (pid: number | undefined) => boolean;
+  onConversationStop?: (conversationId: string, source?: string) => void | Promise<void>;
 }
 
 export interface HostConversationSnapshot {
@@ -66,6 +69,40 @@ const HUB_PATH_RE = /^\/(?:c\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}|powertools|customi
 const DEFAULT_ACTIVE_INTERVAL_MS = 1_500;
 const DEFAULT_IDLE_INTERVAL_MS = 3_000;
 const RPC_TIMEOUT_MS = 5_000;
+const MAX_CONVERSATION_TITLES = 2_000;
+const MAX_CONVERSATION_TITLE_LENGTH = 200;
+const TITLE_FLUSH_DEBOUNCE_MS = 500;
+const PLACEHOLDER_TITLES = new Set([
+  'new conversation',
+  'new chat',
+  'untitled',
+  'untitled conversation',
+  'loading',
+  'thinking',
+  'generating',
+  '新对话',
+  '新建对话',
+  '新建会话',
+  '未命名',
+  '未命名对话',
+  '未命名会话',
+]);
+
+function isPlaceholderConversationTitle(title: string): boolean {
+  const check = (value: string): boolean => {
+    const normalized = value.replace(/(?:\.{2,}|…)+$/g, '').trim().toLowerCase();
+    return !normalized || PLACEHOLDER_TITLES.has(normalized);
+  };
+  if (check(title)) return true;
+  const firstSegment = title.split(/\s+(?:-|—|–)\s+/)[0] ?? '';
+  return check(firstSegment);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 
 export function resolveDefaultDevToolsPortFile(
   options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; home?: string } = {},
@@ -132,9 +169,11 @@ export class OverviewCdpBridge {
   private readonly idleIntervalMs: number;
   private readonly hostAddress: string;
   private readonly isPidAlive?: (pid: number | undefined) => boolean;
+  private readonly onConversationStop?: (conversationId: string, source?: string) => void | Promise<void>;
   private readonly hintsCache: TranscriptHintsCache;
 
   private readonly clients = new Map<string, AttachedTargetClient>();
+  private readonly conversationTitles = new Map<string, string>();
   private readonly conversationWaiters = new Set<{
     afterSeq: number;
     resolve: (snapshot: HostConversationSnapshot | undefined) => void;
@@ -148,6 +187,8 @@ export class OverviewCdpBridge {
   private polling = false;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private wakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private titleFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private titlesDirty = false;
   private hasActiveItems = false;
 
   constructor(options: OverviewBridgeOptions) {
@@ -160,9 +201,11 @@ export class OverviewCdpBridge {
     this.idleIntervalMs = options.idleIntervalMs ?? DEFAULT_IDLE_INTERVAL_MS;
     this.hostAddress = options.hostAddress ?? '127.0.0.1';
     this.isPidAlive = options.isPidAlive;
+    this.onConversationStop = options.onConversationStop;
     this.hintsCache = new TranscriptHintsCache({
       appDataDir: options.appDataDir ?? defaultAntigravityAppDataDir(),
     });
+    this.loadConversationTitlesCache();
   }
 
   start(): void {
@@ -182,6 +225,95 @@ export class OverviewCdpBridge {
 
   getHostConversation(): HostConversationSnapshot | undefined {
     return this.activeHostConversation ? { ...this.activeHostConversation } : undefined;
+  }
+
+  getConversationTitle(conversationId: string): string | undefined {
+    const id = conversationId.trim();
+    if (!id) return undefined;
+    return this.conversationTitles.get(id);
+  }
+
+  private setConversationTitleEntry(id: string, title: string): boolean {
+    if (this.conversationTitles.get(id) === title) return false;
+    if (this.conversationTitles.has(id)) {
+      this.conversationTitles.delete(id);
+    }
+    this.conversationTitles.set(id, title);
+    while (this.conversationTitles.size > MAX_CONVERSATION_TITLES) {
+      const oldestKey = this.conversationTitles.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.conversationTitles.delete(oldestKey);
+    }
+    return true;
+  }
+
+  private loadConversationTitlesCache(): void {
+    try {
+      const cachePath = path.join(this.dataDir, '.hook-state', CONVERSATION_TITLES_CACHE_FILE);
+      const raw = readFileSync(cachePath, 'utf8');
+      const parsed = JSON.parse(raw) as { titles?: unknown };
+      if (!isPlainObject(parsed?.titles)) return;
+      let pruned = false;
+      for (const [id, rawTitle] of Object.entries(parsed.titles)) {
+        if (!isValidConversationId(id)) {
+          pruned = true;
+          continue;
+        }
+        const title = normalizeSingleLine(rawTitle);
+        if (!title || title.length > MAX_CONVERSATION_TITLE_LENGTH || isPlaceholderConversationTitle(title)) {
+          pruned = true;
+          continue;
+        }
+        this.setConversationTitleEntry(id, title);
+      }
+      if (pruned) {
+        this.titlesDirty = true;
+        this.scheduleConversationTitlesFlush();
+      }
+    } catch {
+      // Missing or corrupt cache -> start empty.
+    }
+  }
+
+  private scheduleConversationTitlesFlush(): void {
+    if (this.stopped) return;
+    if (this.titleFlushTimer !== null) {
+      clearTimeout(this.titleFlushTimer);
+    }
+    this.titleFlushTimer = setTimeout(() => {
+      this.titleFlushTimer = null;
+      this.flushConversationTitles();
+    }, TITLE_FLUSH_DEBOUNCE_MS);
+    this.titleFlushTimer.unref?.();
+  }
+
+  private flushConversationTitles(): void {
+    if (!this.titlesDirty) return;
+    this.titlesDirty = false;
+    const stateDir = path.join(this.dataDir, '.hook-state');
+    const cachePath = path.join(stateDir, CONVERSATION_TITLES_CACHE_FILE);
+    const tmpPath = path.join(
+      stateDir,
+      `.${CONVERSATION_TITLES_CACHE_FILE}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+    );
+    try {
+      mkdirSync(stateDir, { recursive: true });
+      const titles: Record<string, string> = Object.create(null) as Record<string, string>;
+      for (const [id, title] of this.conversationTitles) {
+        titles[id] = title;
+      }
+      writeFileSync(tmpPath, JSON.stringify({ updatedAtMs: Date.now(), titles }), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      try {
+        renameSync(tmpPath, cachePath);
+      } catch {
+        try { unlinkSync(tmpPath); } catch {}
+      }
+    } catch {
+      // Best-effort cache write; never fail the CDP bridge.
+    }
   }
 
   waitForConversationChange(
@@ -270,6 +402,13 @@ export class OverviewCdpBridge {
       clearTimeout(this.wakeTimer);
       this.wakeTimer = null;
     }
+    if (this.titleFlushTimer !== null) {
+      clearTimeout(this.titleFlushTimer);
+      this.titleFlushTimer = null;
+    }
+    if (this.titlesDirty) {
+      this.flushConversationTitles();
+    }
     const closing = [...this.clients.values()].map(async (client) => {
       try {
         await Promise.race([
@@ -283,6 +422,13 @@ export class OverviewCdpBridge {
     });
     this.clients.clear();
     await Promise.allSettled(closing);
+    if (this.titleFlushTimer !== null) {
+      clearTimeout(this.titleFlushTimer);
+      this.titleFlushTimer = null;
+    }
+    if (this.titlesDirty) {
+      this.flushConversationTitles();
+    }
   }
 
   private scheduleNextPoll(delayMs: number): void {
@@ -468,9 +614,15 @@ export class OverviewCdpBridge {
   }
 
   private handleHostBinding(client: AttachedTargetClient, rawPayload: string): void {
-    let parsed: { type?: unknown; conversationId?: unknown; rootRunId?: unknown };
+    let parsed: { type?: unknown; conversationId?: unknown; rootRunId?: unknown; titles?: unknown; source?: unknown };
     try {
-      parsed = JSON.parse(rawPayload) as { type?: unknown; conversationId?: unknown; rootRunId?: unknown };
+      parsed = JSON.parse(rawPayload) as {
+        type?: unknown;
+        conversationId?: unknown;
+        rootRunId?: unknown;
+        titles?: unknown;
+        source?: unknown;
+      };
     } catch {
       return;
     }
@@ -490,6 +642,32 @@ export class OverviewCdpBridge {
       if (nextId || rootRunId) {
         this.recordHostConversation(nextId, { forceBump: true, rootRunId });
       }
+    } else if (parsed.type === 'conversation_titles') {
+      if (!isPlainObject(parsed.titles)) return;
+      let changed = false;
+      for (const [id, rawTitle] of Object.entries(parsed.titles)) {
+        if (!isValidConversationId(id)) continue;
+        const title = normalizeSingleLine(rawTitle);
+        if (!title || title.length > MAX_CONVERSATION_TITLE_LENGTH || isPlaceholderConversationTitle(title)) continue;
+        if (this.setConversationTitleEntry(id, title)) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.titlesDirty = true;
+        this.scheduleConversationTitlesFlush();
+      }
+    } else if (parsed.type === 'conversation_stop') {
+      const convId = typeof parsed.conversationId === 'string' && isValidConversationId(parsed.conversationId.trim())
+        ? parsed.conversationId.trim()
+        : '';
+      if (!convId) return;
+      const source = typeof parsed.source === 'string' && parsed.source.trim()
+        ? parsed.source.trim().slice(0, 64)
+        : undefined;
+      void Promise.resolve(this.onConversationStop?.(convId, source))
+        .catch(() => {})
+        .finally(() => this.notifyChange());
     }
   }
 

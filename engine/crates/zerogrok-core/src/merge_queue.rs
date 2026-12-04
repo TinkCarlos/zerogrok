@@ -71,6 +71,19 @@ pub struct SerialMergeQueue {
     staging_root: PathBuf,
 }
 
+struct InFlightGuard {
+    in_flight: Arc<AtomicUsize>,
+    drain_notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drain_notify.notify_waiters();
+        }
+    }
+}
+
 impl SerialMergeQueue {
     pub fn new(sandbox_root: &Path) -> Self {
         Self {
@@ -100,6 +113,113 @@ impl SerialMergeQueue {
             }
             notified.await;
         }
+    }
+
+    /// Exports a unified patch of sandbox mutations without touching `real_cwd`, then cleans up the sandbox.
+    pub async fn export_sandbox_diff_without_merge(
+        &self,
+        sandbox: SandboxHandle,
+        base_snapshot_dir: PathBuf,
+    ) -> MergeOutcome {
+        let conflict_dir = self.conflict_dir.clone();
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlightGuard {
+            in_flight: self.in_flight.clone(),
+            drain_notify: self.drain_notify.clone(),
+        };
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let sandbox_manifest = match capture_manifest(&sandbox.sandbox_dir) {
+                Ok(manifest) => manifest,
+                Err(err) => {
+                    return MergeOutcome {
+                        status: MergeStatus::GateFailed,
+                        write_set: WriteSet {
+                            added: vec![],
+                            modified: vec![],
+                            deleted: vec![],
+                        },
+                        conflict_files: vec![],
+                        conflict_patch_path: None,
+                        detail: format!(
+                            "skip_merge export failed: capture_manifest error: {err} (sandbox preserved at {})",
+                            sandbox.sandbox_dir.display()
+                        ),
+                    };
+                }
+            };
+            let write_set = compute_write_set(&sandbox.base_manifest, &sandbox_manifest);
+            let mut patch_sections = Vec::new();
+            for rel in &write_set.added {
+                patch_sections.push(build_unified_diff_section(
+                    &base_snapshot_dir,
+                    &sandbox.sandbox_dir,
+                    rel,
+                    "added",
+                    None,
+                    sandbox_manifest.get(rel),
+                ));
+            }
+            for rel in &write_set.modified {
+                patch_sections.push(build_unified_diff_section(
+                    &base_snapshot_dir,
+                    &sandbox.sandbox_dir,
+                    rel,
+                    "modified",
+                    sandbox.base_manifest.get(rel),
+                    sandbox_manifest.get(rel),
+                ));
+            }
+            for rel in &write_set.deleted {
+                patch_sections.push(build_unified_diff_section(
+                    &base_snapshot_dir,
+                    &sandbox.sandbox_dir,
+                    rel,
+                    "deleted",
+                    sandbox.base_manifest.get(rel),
+                    None,
+                ));
+            }
+            let patch_path = if patch_sections.is_empty() {
+                None
+            } else {
+                match write_conflict_patch(&conflict_dir, &sandbox.run_id, &patch_sections) {
+                    Some(path) => Some(path),
+                    None => {
+                        return MergeOutcome {
+                            status: MergeStatus::GateFailed,
+                            write_set,
+                            conflict_files: vec![],
+                            conflict_patch_path: None,
+                            detail: format!(
+                                "skip_merge export failed: unable to write patch file (sandbox preserved at {})",
+                                sandbox.sandbox_dir.display()
+                            ),
+                        };
+                    }
+                }
+            };
+            cleanup_sandbox(&sandbox.sandbox_dir);
+            MergeOutcome {
+                status: MergeStatus::Skipped,
+                write_set,
+                conflict_files: vec![],
+                conflict_patch_path: patch_path,
+                detail: "skip_merge enabled; real_cwd preserved untouched".to_string(),
+            }
+        })
+        .await
+        .unwrap_or_else(|e| MergeOutcome {
+            status: MergeStatus::GateFailed,
+            write_set: WriteSet {
+                added: vec![],
+                modified: vec![],
+                deleted: vec![],
+            },
+            conflict_files: vec![],
+            conflict_patch_path: None,
+            detail: format!("skip_merge export worker panicked: {e}"),
+        })
     }
 
     /// Removes idle per-`cwd` channels/locks and cleans up conflict `.patch` artifacts for evicted runs.
@@ -823,12 +943,93 @@ fn run_git_merge_file(current: &Path, base: &Path, other: &Path) -> Result<Vec<u
     }
 }
 
+fn build_unified_diff_section(
+    base_dir: &Path,
+    sandbox_dir: &Path,
+    rel: &Path,
+    kind: &str,
+    base_meta: Option<&FileSnapshotMeta>,
+    cur_meta: Option<&FileSnapshotMeta>,
+) -> String {
+    let rel_str = rel.display().to_string();
+    let base_symlink = base_meta.map(|m| m.is_symlink).unwrap_or(false);
+    let cur_symlink = cur_meta.map(|m| m.is_symlink).unwrap_or(false);
+    if base_symlink || cur_symlink {
+        let old_target = if base_symlink {
+            fs::read_link(base_dir.join(rel))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "<unreadable>".to_string())
+        } else {
+            "<none>".to_string()
+        };
+        let new_target = if cur_symlink {
+            fs::read_link(sandbox_dir.join(rel))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "<unreadable>".to_string())
+        } else {
+            "<none>".to_string()
+        };
+        return format!("--- a/{rel_str}\n+++ b/{rel_str}\n@@ symlink ({kind}) @@\n- {old_target}\n+ {new_target}");
+    }
+
+    let null_path = Path::new("/dev/null");
+    let old_path_buf = base_dir.join(rel);
+    let new_path_buf = sandbox_dir.join(rel);
+    let (old_arg, old_label) = match kind {
+        "added" => (null_path, "/dev/null".to_string()),
+        _ => (old_path_buf.as_path(), format!("a/{rel_str}")),
+    };
+    let (new_arg, new_label) = match kind {
+        "deleted" => (null_path, "/dev/null".to_string()),
+        _ => (new_path_buf.as_path(), format!("b/{rel_str}")),
+    };
+    let out = Command::new("diff")
+        .arg("-u")
+        .arg("-L")
+        .arg(&old_label)
+        .arg("-L")
+        .arg(&new_label)
+        .arg("--")
+        .arg(old_arg)
+        .arg(new_arg)
+        .output();
+    match out {
+        Ok(res) if res.status.code() == Some(0) || res.status.code() == Some(1) => {
+            let mut text = String::from_utf8_lossy(&res.stdout).into_owned();
+            if text.trim().is_empty() {
+                format!("diff -- {kind} {rel_str} (no textual delta)\n")
+            } else {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text
+            }
+        }
+        Ok(res) => format!(
+            "--- a/{rel_str}\n+++ b/{rel_str}\n# diff ({kind}) exited {:?}: {}\n",
+            res.status.code(),
+            String::from_utf8_lossy(&res.stderr).trim()
+        ),
+        Err(e) => format!("--- a/{rel_str}\n+++ b/{rel_str}\n# failed to run diff ({kind}): {e}\n"),
+    }
+}
+
 fn write_conflict_patch(conflict_dir: &Path, run_id: &str, sections: &[String]) -> Option<PathBuf> {
     if fs::create_dir_all(conflict_dir).is_err() {
         return None;
     }
     let path = conflict_dir.join(format!("{run_id}.patch"));
-    if fs::write(&path, sections.join("\n\n")).is_ok() {
+    let mut content = String::new();
+    for (idx, sec) in sections.iter().enumerate() {
+        if idx > 0 {
+            content.push('\n');
+        }
+        content.push_str(sec);
+        if !sec.ends_with('\n') {
+            content.push('\n');
+        }
+    }
+    if fs::write(&path, content).is_ok() {
         Some(path)
     } else {
         None

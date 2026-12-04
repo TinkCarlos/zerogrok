@@ -254,6 +254,13 @@ pub fn bind_slot_active_run_tx(
 }
 
 /// Atomically increments epoch, supersedes older run and mailbox entries, and binds the hot-swapped target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotSwapCasOutcome {
+    pub fencing: FencingToken,
+    pub old_run_id: Option<String>,
+    pub relinked_child_run_ids: Vec<String>,
+}
+
 pub fn hot_swap_slot_tx(
     tx: &Transaction<'_>,
     slot_id: &str,
@@ -261,11 +268,12 @@ pub fn hot_swap_slot_tx(
     new_task_prompt: Option<&str>,
     next_run_id: &str,
     now_ms: i64,
-) -> Result<(FencingToken, Option<String>), StoreGuardError> {
+) -> Result<HotSwapCasOutcome, StoreGuardError> {
     hot_swap_slot_cas_tx(tx, slot_id, None, new_bot_id, new_task_prompt, next_run_id, now_ms)
 }
 
-/// CAS-protected hot-swap verifying `expected_epoch` (when provided) before advancing `current_epoch`.
+/// CAS-protected hot-swap verifying `expected_epoch` (when provided) before advancing `current_epoch`,
+/// and atomically re-linking direct child runs/slots/mailboxes from `old_run_id` to `next_run_id`.
 pub fn hot_swap_slot_cas_tx(
     tx: &Transaction<'_>,
     slot_id: &str,
@@ -274,7 +282,7 @@ pub fn hot_swap_slot_cas_tx(
     new_task_prompt: Option<&str>,
     next_run_id: &str,
     now_ms: i64,
-) -> Result<(FencingToken, Option<String>), StoreGuardError> {
+) -> Result<HotSwapCasOutcome, StoreGuardError> {
     let slot = get_slot_tx(tx, slot_id)?
         .ok_or_else(|| StoreGuardError::NotFound(format!("slot {slot_id} not found")))?;
     if slot.state == SlotStatus::FailedTerminal {
@@ -305,8 +313,18 @@ pub fn hot_swap_slot_cas_tx(
     let new_epoch = slot.current_epoch + 1;
     let bot = new_bot_id.unwrap_or(&slot.bot_id);
     let task = new_task_prompt.unwrap_or(&slot.task_prompt);
+    let mut relinked_child_run_ids = Vec::new();
 
     if let Some(ref old_rid) = old_run_id {
+        {
+            let mut stmt = tx.prepare(
+                "SELECT run_id FROM bot_runs WHERE parent_run_id = ?1 ORDER BY started_at_ms ASC",
+            )?;
+            let rows = stmt.query_map(params![old_rid], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                relinked_child_run_ids.push(row?);
+            }
+        }
         tx.execute(
             "UPDATE bot_runs
              SET superseded_by_run_id = ?2,
@@ -315,6 +333,18 @@ pub fn hot_swap_slot_cas_tx(
                  updated_at_ms = ?3
              WHERE run_id = ?1",
             params![old_rid, next_run_id, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE bot_runs SET parent_run_id = ?2, updated_at_ms = ?3 WHERE parent_run_id = ?1",
+            params![old_rid, next_run_id, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE task_slots SET parent_run_id = ?2, updated_at_ms = ?3 WHERE parent_run_id = ?1",
+            params![old_rid, next_run_id, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE dependency_mailbox SET target_run_id = ?2 WHERE target_run_id = ?1 AND status = 'pending'",
+            params![old_rid, next_run_id],
         )?;
     }
     tx.execute(
@@ -334,14 +364,15 @@ pub fn hot_swap_slot_cas_tx(
         params![slot_id, bot, task, new_epoch as i64, next_run_id, now_ms],
     )?;
 
-    Ok((
-        FencingToken {
+    Ok(HotSwapCasOutcome {
+        fencing: FencingToken {
             slot_id_hash: fnv1a_64(slot_id),
             contract_version: slot.contract_version,
             epoch: new_epoch,
         },
         old_run_id,
-    ))
+        relinked_child_run_ids,
+    })
 }
 
 /// Resolves a slot and writes a `DependencyMailbox` message ONLY if `fencing` matches current non-terminal slot state.

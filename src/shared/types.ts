@@ -18,6 +18,7 @@ export const DEFAULT_MAX_CONCURRENT_PER_ENGINE = 6;
 export const DEFAULT_MAX_RUNS_RETAINED = 500;
 
 export const MAX_CONCURRENT_PER_BOT_LIMIT = 5;
+export const MAX_EXTRA_MODELS_PER_BOT = MAX_CONCURRENT_PER_BOT_LIMIT - 1;
 export const MAX_CONCURRENT_GLOBAL_LIMIT = 50;
 export const MAX_CONCURRENT_ENGINE_LIMIT = 30;
 export const MIN_RUNS_RETAINED = 20;
@@ -47,6 +48,46 @@ export type HandoffStatus = (typeof HANDOFF_STATUSES)[number];
 
 export const HANDOFF_ARTIFACT_KINDS = ['file', 'screenshot', 'report', 'diff', 'other'] as const;
 export type HandoffArtifactKind = (typeof HANDOFF_ARTIFACT_KINDS)[number];
+
+export const FAILURE_CATEGORIES = [
+  'semantic_stall',
+  'transport_timeout',
+  'wall_timeout',
+  'thrash_detected',
+  'scope_violation',
+  'forbidden_pattern',
+  'contract_gate_failed',
+  'quota_or_rate_limit',
+  'auth_error',
+  'permission_denied',
+  'cancelled',
+  'worker_crash',
+  'unknown',
+] as const;
+export type FailureCategory = (typeof FAILURE_CATEGORIES)[number];
+
+export const FAILURE_RECOMMENDED_ACTIONS = [
+  'hot_swap_same_bot',
+  'hot_swap_fallback_bot',
+  'revise_task_or_scope',
+  'escalate_to_user',
+] as const;
+export type FailureRecommendedAction = (typeof FAILURE_RECOMMENDED_ACTIONS)[number];
+
+export interface FailureReport {
+  category: FailureCategory;
+  reason: string;
+  recoverable: boolean;
+  attemptEpoch?: number;
+  maxEpochs?: number;
+  stepsCompleted: number;
+  toolCallsTotal: number;
+  toolSummary?: string;
+  touchedFiles: string[];
+  recentActions: string[];
+  tailExcerpt?: string;
+  recommendedAction: FailureRecommendedAction;
+}
 
 export interface HandoffArtifact {
   path: string;
@@ -201,6 +242,14 @@ export interface PluginUpdateStatus {
   message?: string;
 }
 
+export interface BotModelProfile {
+  agent: AgentType;
+  model?: string;
+  contextWindow?: string;
+  reasoningEffort?: string;
+  speedMode?: string;
+}
+
 export interface BotConfig {
   id: string;
   name: string;
@@ -209,6 +258,7 @@ export interface BotConfig {
   contextWindow?: string;
   reasoningEffort?: string;
   speedMode?: string;
+  extraModels?: BotModelProfile[];
   routingPrompt: string;
   systemPrompt?: string;
   permissionMode: PermissionMode;
@@ -230,6 +280,7 @@ export interface BotCreateInput {
   contextWindow?: string;
   reasoningEffort?: string;
   speedMode?: string;
+  extraModels?: BotModelProfile[];
   routingPrompt: string;
   systemPrompt?: string;
   permissionMode: PermissionMode;
@@ -249,6 +300,7 @@ export interface BotUpdateInput {
   contextWindow?: string | null;
   reasoningEffort?: string | null;
   speedMode?: string | null;
+  extraModels?: BotModelProfile[] | null;
   routingPrompt?: string;
   systemPrompt?: string | null;
   permissionMode?: PermissionMode;
@@ -343,6 +395,7 @@ export interface BotRunRecord {
   fromRunIds?: string[];
   peerReadRunIds?: string[];
   handoff?: HandoffEnvelope;
+  failureReport?: FailureReport;
   outputRef?: RunOutputRef;
   telemetry?: RunTelemetry;
   retriedFromRunId?: string;
@@ -352,6 +405,11 @@ export interface BotRunRecord {
   isolationMode?: IsolationMode;
   mergeStatus?: MergeStatus;
   supersededByRunId?: string;
+  multiModelGroupId?: string;
+  multiModelTaskHash?: string;
+  modelProfileKey?: string;
+  diffPatchPath?: string;
+  changedFiles?: string[];
 }
 
 export interface CancelRunResult {
@@ -419,6 +477,13 @@ export interface DiagnosticsReport {
     sandboxRoot?: string;
     error?: string;
   };
+  conversationTitles?: {
+    envAvailable: boolean;
+    enabled: boolean;
+    cachedCount: number;
+    lastFetchOk: boolean | null;
+    lastError?: string;
+  };
   issues: DiagnosticsIssue[];
 }
 
@@ -473,15 +538,67 @@ export interface BotDispatchResult {
   callDepth?: number;
   childRunsCount?: number;
   handoff?: HandoffEnvelope;
+  failureReport?: FailureReport;
   outputRef?: RunOutputRef;
   telemetry?: RunTelemetry;
   preflightWarnings?: string[];
+  recoveredFromRunId?: string;
   slotId?: string;
   slotEpoch?: number;
   daemonRunId?: string;
   isolationMode?: IsolationMode;
   mergeStatus?: MergeStatus;
   supersededByRunId?: string;
+  multiModelGroupId?: string;
+  multiModelTaskHash?: string;
+  modelProfileKey?: string;
+  requestedModel?: string;
+  diffPatchPath?: string;
+  changedFiles?: string[];
+}
+
+export interface MultiModelRunItem {
+  runId: string;
+  botId: string;
+  agent: AgentType;
+  model?: string;
+  modelProfileKey: string;
+  permissionMode: PermissionMode;
+  status: BotRunStatus;
+  exitCode: number | null;
+  output: string;
+  error?: string;
+  durationMs: number;
+  handoff?: HandoffEnvelope;
+  failureReport?: FailureReport;
+  outputRef?: RunOutputRef;
+  telemetry?: RunTelemetry;
+  isolationMode?: IsolationMode;
+  mergeStatus?: MergeStatus;
+  diffPatchPath?: string;
+  changedFiles?: string[];
+}
+
+export interface MultiModelDispatchResult {
+  multiModel: true;
+  multiModelGroupId: string;
+  multiModelTaskHash: string;
+  botId: string;
+  botName: string;
+  permissionMode: PermissionMode;
+  status: BotRunStatus;
+  skipMerge: boolean;
+  runIds: string[];
+  runs: MultiModelRunItem[];
+  summary: {
+    total: number;
+    running: number;
+    completed: number;
+    failed: number;
+    denied: number;
+  };
+  output: string;
+  preflightWarnings?: string[];
 }
 
 export interface HotSwapSlotResult {
@@ -494,6 +611,10 @@ export interface HotSwapSlotResult {
   botName: string;
   status: BotRunStatus;
   isolationMode?: IsolationMode;
+  failureReport?: FailureReport;
+  inheritedPriorSandbox?: boolean;
+  inheritedChangedFiles?: string[];
+  relinkedChildRunIds?: string[];
 }
 
 export interface AdapterFeatureMatrix {
@@ -600,6 +721,154 @@ export function collectPreflightWarnings(
   return warnings;
 }
 
+export function normalizeModelProfile(profile: BotModelProfile): BotModelProfile {
+  const model = profile.model?.trim() || undefined;
+  const contextWindow = profile.contextWindow?.trim() || undefined;
+  const reasoningEffort = profile.reasoningEffort?.trim() || undefined;
+  const speedMode = profile.speedMode?.trim() || undefined;
+  return {
+    agent: profile.agent,
+    ...(model ? { model } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(speedMode ? { speedMode } : {}),
+  };
+}
+
+export function modelProfileKey(profile: Pick<BotModelProfile, 'agent' | 'model' | 'contextWindow' | 'reasoningEffort' | 'speedMode'>): string {
+  const model = profile.model?.trim() || 'default';
+  const extras: string[] = [];
+  if (profile.contextWindow?.trim()) extras.push(`ctx=${profile.contextWindow.trim()}`);
+  if (profile.reasoningEffort?.trim()) extras.push(`effort=${profile.reasoningEffort.trim()}`);
+  if (profile.speedMode?.trim()) extras.push(`speed=${profile.speedMode.trim()}`);
+  return extras.length > 0 ? `${profile.agent}:${model}[${extras.join(',')}]` : `${profile.agent}:${model}`;
+}
+
+export function primaryModelProfile(
+  bot: Pick<BotConfig, 'agent' | 'model' | 'contextWindow' | 'reasoningEffort' | 'speedMode'>,
+): BotModelProfile {
+  return normalizeModelProfile({
+    agent: bot.agent,
+    model: bot.model,
+    contextWindow: bot.contextWindow,
+    reasoningEffort: bot.reasoningEffort,
+    speedMode: bot.speedMode,
+  });
+}
+
+export function resolveBotModelProfiles(
+  bot: Pick<BotConfig, 'agent' | 'model' | 'contextWindow' | 'reasoningEffort' | 'speedMode' | 'extraModels'>,
+): BotModelProfile[] {
+  const primary = primaryModelProfile(bot);
+  const seen = new Set<string>([modelProfileKey(primary)]);
+  const profiles: BotModelProfile[] = [primary];
+  for (const raw of bot.extraModels ?? []) {
+    const normalized = normalizeModelProfile(raw);
+    const key = modelProfileKey(normalized);
+    if (!seen.has(key)) {
+      seen.add(key);
+      profiles.push(normalized);
+    }
+  }
+  return profiles;
+}
+
+export function applyModelProfile(bot: BotConfig, profile: BotModelProfile): BotConfig {
+  const normalized = normalizeModelProfile(profile);
+  const next: BotConfig = {
+    ...bot,
+    agent: normalized.agent,
+  };
+  if (normalized.model) next.model = normalized.model;
+  else delete next.model;
+  if (normalized.contextWindow) next.contextWindow = normalized.contextWindow;
+  else delete next.contextWindow;
+  if (normalized.reasoningEffort) next.reasoningEffort = normalized.reasoningEffort;
+  else delete next.reasoningEffort;
+  if (normalized.speedMode) next.speedMode = normalized.speedMode;
+  else delete next.speedMode;
+  return next;
+}
+
+export function formatModelProfileLabel(profile: BotModelProfile): string {
+  const model = profile.model?.trim();
+  const base = model ? `${profile.agent}/${model}` : `${profile.agent}/default`;
+  const opts = [profile.reasoningEffort?.trim(), profile.contextWindow?.trim(), profile.speedMode?.trim()]
+    .filter((v): v is string => Boolean(v));
+  return opts.length > 0 ? `${base} (${opts.join(', ')})` : base;
+}
+
+export function matchBotModelSelectors(bot: BotConfig, selectors: readonly string[]): BotModelProfile[] {
+  const profiles = resolveBotModelProfiles(bot);
+  const matched: BotModelProfile[] = [];
+  const seenKeys = new Set<string>();
+  const availableLabels = profiles.map((p) => modelProfileKey(p)).join(', ');
+
+  for (const rawSelector of selectors) {
+    const sel = rawSelector.trim();
+    if (!sel) continue;
+    // Phase 1: exact match on canonical key or display label before falling back to fuzzy shorthands.
+    const exactHits = profiles.filter(
+      (p) => modelProfileKey(p) === sel || formatModelProfileLabel(p) === sel,
+    );
+    const hits =
+      exactHits.length > 0
+        ? exactHits
+        : profiles.filter((p) => {
+            const model = p.model?.trim() ?? '';
+            const slash = model ? `${p.agent}/${model}` : `${p.agent}/default`;
+            const colon = model ? `${p.agent}:${model}` : `${p.agent}:default`;
+            if (slash === sel || colon === sel) return true;
+            if (model && model === sel) return true;
+            return !model && p.agent === sel;
+          });
+    if (hits.length === 0) {
+      throw new Error(
+        `Model "${sel}" is not configured on bot "${bot.id}". Configured models: ${availableLabels}`,
+      );
+    }
+    if (hits.length > 1) {
+      throw new Error(
+        `Model selector "${sel}" is ambiguous on bot "${bot.id}" (${hits.map((h) => modelProfileKey(h)).join(', ')}); specify the exact profile key.`,
+      );
+    }
+    const chosen = hits[0];
+    const key = modelProfileKey(chosen);
+    if (seenKeys.has(key)) {
+      throw new Error(`Duplicate model "${sel}" in models list for bot "${bot.id}".`);
+    }
+    seenKeys.add(key);
+    matched.push(chosen);
+  }
+  return matched;
+}
+
+export function collectBotPreflightWarnings(
+  bot: Pick<
+    BotConfig,
+    'agent' | 'model' | 'permissionMode' | 'contextWindow' | 'reasoningEffort' | 'speedMode' | 'allowedPeerIds' | 'extraModels'
+  >,
+): string[] {
+  const profiles = resolveBotModelProfiles(bot);
+  if (profiles.length <= 1) return collectPreflightWarnings(bot);
+  const warnings: string[] = [];
+  for (const [idx, profile] of profiles.entries()) {
+    const label = idx === 0 ? `primary:${formatModelProfileLabel(profile)}` : `extra#${idx}:${formatModelProfileLabel(profile)}`;
+    for (const w of collectPreflightWarnings({
+      agent: profile.agent,
+      model: profile.model,
+      permissionMode: bot.permissionMode,
+      contextWindow: profile.contextWindow,
+      reasoningEffort: profile.reasoningEffort,
+      speedMode: profile.speedMode,
+      allowedPeerIds: bot.allowedPeerIds,
+    })) {
+      warnings.push(`[${label}] ${w}`);
+    }
+  }
+  return warnings;
+}
+
 export interface CoordinatorTreeEvent {
   eventId: number;
   eventType: string;
@@ -613,4 +882,5 @@ export interface CoordinatorTreeEvent {
   isError: boolean;
   epoch?: number;
   handoff?: HandoffEnvelope;
+  failureReport?: FailureReport;
 }

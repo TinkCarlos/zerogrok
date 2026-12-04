@@ -1,6 +1,5 @@
 import type { BotRunRecord } from '../shared/types.ts';
 
-export const TELEMETRY_ROTATE_INTERVAL_MS = 3_000;
 const SWAP_ANIM_WINDOW_MS = 650;
 
 export interface TelemetrySpotlightSwap {
@@ -12,11 +11,10 @@ export interface TelemetrySpotlightSwap {
 
 export interface TelemetrySpotlightState {
   rootRunId: string | null;
+  initialized: boolean;
   slots: string[];
-  nextCursor: number;
   activitySigByRun: Map<string, string>;
-  pendingQueue: string[];
-  lastSwitchAtMs: number;
+  deferredActiveIds: string[];
   recentSwap: TelemetrySpotlightSwap | null;
 }
 
@@ -26,17 +24,15 @@ export interface TelemetrySpotlightResult {
   slotIndexByRunId: Map<string, number>;
   recentSwap: TelemetrySpotlightSwap | null;
   swapped: boolean;
-  nextDelayMs: number | null;
 }
 
 export function createTelemetrySpotlightState(): TelemetrySpotlightState {
   return {
     rootRunId: null,
+    initialized: false,
     slots: [],
-    nextCursor: 0,
     activitySigByRun: new Map(),
-    pendingQueue: [],
-    lastSwitchAtMs: 0,
+    deferredActiveIds: [],
     recentSwap: null,
   };
 }
@@ -47,29 +43,18 @@ export function spotlightCountFor(totalRuns: number): number {
   return 1;
 }
 
-function findUnlockedSlot(slots: readonly string[], startCursor: number, lockedRunId: string | null): number {
-  const count = slots.length;
-  if (count === 0) return -1;
-  for (let offset = 0; offset < count; offset += 1) {
-    const idx = (startCursor + offset) % count;
-    if (slots[idx] !== lockedRunId) return idx;
-  }
-  return -1;
-}
-
-function isEligibleCandidate(candidateId: string, slots: readonly string[], lockedRunId: string | null): boolean {
-  // Keep a lower-list locked card pinned in place instead of rotating it up.
-  return !(lockedRunId && candidateId === lockedRunId && !slots.includes(candidateId));
-}
-
-function reconcileSpotlightRuns(state: TelemetrySpotlightState, runs: readonly BotRunRecord[], rootRunId: string | null): number {
+function reconcileSpotlightRuns(
+  state: TelemetrySpotlightState,
+  runs: readonly BotRunRecord[],
+  rootRunId: string | null,
+  activityTimeByRun?: ReadonlyMap<string, number>,
+): number {
   if (state.rootRunId !== rootRunId) {
     state.rootRunId = rootRunId;
+    state.initialized = false;
     state.slots = [];
-    state.nextCursor = 0;
     state.activitySigByRun.clear();
-    state.pendingQueue = [];
-    state.lastSwitchAtMs = 0;
+    state.deferredActiveIds = [];
     state.recentSwap = null;
   }
 
@@ -78,7 +63,7 @@ function reconcileSpotlightRuns(state: TelemetrySpotlightState, runs: readonly B
     if (!validIds.has(existingId)) state.activitySigByRun.delete(existingId);
   }
   state.slots = state.slots.filter((id) => validIds.has(id));
-  state.pendingQueue = state.pendingQueue.filter((id) => validIds.has(id));
+  state.deferredActiveIds = state.deferredActiveIds.filter((id) => validIds.has(id));
 
   const spotlightCount = spotlightCountFor(runs.length);
   if (state.slots.length > spotlightCount) {
@@ -93,80 +78,60 @@ function reconcileSpotlightRuns(state: TelemetrySpotlightState, runs: readonly B
       state.slots.push(run.runId);
     }
   }
-  state.nextCursor = spotlightCount > 0 ? state.nextCursor % spotlightCount : 0;
   return spotlightCount;
 }
 
-function advanceSpotlightQueue(
+function promoteIntoFrontUnlockedSlot(
   state: TelemetrySpotlightState,
+  candidateId: string,
   spotlightCount: number,
   lockedRunId: string | null,
   nowMs: number,
-): { swapped: boolean; nextDelayMs: number | null } {
-  if (spotlightCount <= 0) {
-    return { swapped: false, nextDelayMs: null };
-  }
-
-  const hasUnlocked = findUnlockedSlot(state.slots, state.nextCursor, lockedRunId) !== -1;
-  const hasEligible = state.pendingQueue.some((id) => isEligibleCandidate(id, state.slots, lockedRunId));
-  if (!hasUnlocked || !hasEligible) {
-    return { swapped: false, nextDelayMs: null };
-  }
-
-  const elapsed = state.lastSwitchAtMs === 0 ? TELEMETRY_ROTATE_INTERVAL_MS : nowMs - state.lastSwitchAtMs;
-  if (elapsed < TELEMETRY_ROTATE_INTERVAL_MS) {
-    return { swapped: false, nextDelayMs: Math.max(0, TELEMETRY_ROTATE_INTERVAL_MS - elapsed) };
-  }
-
-  let swapped = false;
-  let pulsed = false;
-  const skippedLocked: string[] = [];
-
-  while (state.pendingQueue.length > 0) {
-    const candidateId = state.pendingQueue.shift()!;
-    if (!isEligibleCandidate(candidateId, state.slots, lockedRunId)) {
-      skippedLocked.push(candidateId);
-      continue;
+): boolean {
+  if (spotlightCount <= 0) return false;
+  if (lockedRunId && candidateId === lockedRunId && !state.slots.includes(candidateId)) {
+    if (!state.deferredActiveIds.includes(candidateId)) {
+      state.deferredActiveIds.push(candidateId);
     }
+    return false;
+  }
 
-    const existingIdx = state.slots.indexOf(candidateId);
+  const unlockedIndices: number[] = [];
+  for (let i = 0; i < spotlightCount && i < state.slots.length; i += 1) {
+    if (state.slots[i] !== lockedRunId) unlockedIndices.push(i);
+  }
+  const existingIdx = state.slots.indexOf(candidateId);
+  if (unlockedIndices.length === 0) {
     if (existingIdx >= 0) {
       state.recentSwap = { runId: candidateId, slotIndex: existingIdx, kind: 'pulse', atMs: nowMs };
-      pulsed = true;
-      if (existingIdx === state.nextCursor) {
-        state.nextCursor = (state.nextCursor + 1) % spotlightCount;
-      }
-      continue;
+    } else if (!state.deferredActiveIds.includes(candidateId)) {
+      state.deferredActiveIds.push(candidateId);
     }
+    return false;
+  }
 
-    const targetIdx = findUnlockedSlot(state.slots, state.nextCursor, lockedRunId);
-    if (targetIdx === -1) {
-      state.pendingQueue.unshift(candidateId);
-      break;
+  const frontIdx = unlockedIndices[0];
+  if (existingIdx >= 0) {
+    if (candidateId === lockedRunId || existingIdx === frontIdx) {
+      state.recentSwap = { runId: candidateId, slotIndex: existingIdx, kind: 'pulse', atMs: nowMs };
+      return false;
     }
-
-    state.slots[targetIdx] = candidateId;
-    state.nextCursor = (targetIdx + 1) % spotlightCount;
-    state.lastSwitchAtMs = nowMs;
-    state.recentSwap = { runId: candidateId, slotIndex: targetIdx, kind: 'swap', atMs: nowMs };
-    swapped = true;
-    break;
+    const unlockedPrefix = unlockedIndices.filter((idx) => idx <= existingIdx);
+    const posInUnlocked = unlockedPrefix.indexOf(existingIdx);
+    for (let k = posInUnlocked; k > 0; k -= 1) {
+      state.slots[unlockedPrefix[k]] = state.slots[unlockedPrefix[k - 1]];
+    }
+    state.slots[frontIdx] = candidateId;
+    state.recentSwap = { runId: candidateId, slotIndex: frontIdx, kind: 'swap', atMs: nowMs };
+    return true;
   }
 
-  if (skippedLocked.length > 0) {
-    state.pendingQueue.unshift(...skippedLocked);
+  const nextUnlockedValues = [candidateId, ...unlockedIndices.slice(0, -1).map((idx) => state.slots[idx])];
+  for (let k = 0; k < unlockedIndices.length; k += 1) {
+    state.slots[unlockedIndices[k]] = nextUnlockedValues[k];
   }
-  if (!swapped && pulsed) {
-    state.lastSwitchAtMs = nowMs;
-  }
-
-  const moreEligible = state.pendingQueue.some((id) => isEligibleCandidate(id, state.slots, lockedRunId));
-  const moreUnlocked = findUnlockedSlot(state.slots, state.nextCursor, lockedRunId) !== -1;
-  const nextDelayMs = moreEligible && moreUnlocked
-    ? Math.max(0, TELEMETRY_ROTATE_INTERVAL_MS - (nowMs - state.lastSwitchAtMs))
-    : null;
-
-  return { swapped, nextDelayMs };
+  state.recentSwap = { runId: candidateId, slotIndex: frontIdx, kind: 'swap', atMs: nowMs };
+  return true;
 }
 
 function buildResult(
@@ -174,7 +139,6 @@ function buildResult(
   runs: readonly BotRunRecord[],
   spotlightCount: number,
   swapped: boolean,
-  nextDelayMs: number | null,
   nowMs: number,
 ): TelemetrySpotlightResult {
   if (state.recentSwap && nowMs - state.recentSwap.atMs > SWAP_ANIM_WINDOW_MS) {
@@ -202,7 +166,6 @@ function buildResult(
     slotIndexByRunId,
     recentSwap: state.recentSwap,
     swapped,
-    nextDelayMs,
   };
 }
 
@@ -212,52 +175,67 @@ export function syncTelemetrySpotlight(
     rootRunId: string | null;
     runs: readonly BotRunRecord[];
     activityByRun: ReadonlyMap<string, string>;
+    activityTimeByRun?: ReadonlyMap<string, number>;
     lockedRunId: string | null;
     promoteLocked?: boolean;
     nowMs: number;
   },
 ): TelemetrySpotlightResult {
-  const { rootRunId, runs, activityByRun, lockedRunId, promoteLocked = false, nowMs } = input;
-  const spotlightCount = reconcileSpotlightRuns(state, runs, rootRunId);
+  const { rootRunId, runs, activityByRun, activityTimeByRun, lockedRunId, promoteLocked = false, nowMs } = input;
+  const wasInitialized = state.rootRunId === rootRunId && state.initialized;
+  const spotlightCount = reconcileSpotlightRuns(state, runs, rootRunId, activityTimeByRun);
 
+  const newlyActive: string[] = [];
   for (const run of runs) {
     const sig = activityByRun.get(run.runId) ?? '';
     if (!state.activitySigByRun.has(run.runId)) {
       state.activitySigByRun.set(run.runId, sig);
+      if (wasInitialized) {
+        newlyActive.push(run.runId);
+      }
       continue;
     }
     if (state.activitySigByRun.get(run.runId) !== sig) {
       state.activitySigByRun.set(run.runId, sig);
-      if (!state.pendingQueue.includes(run.runId)) {
-        state.pendingQueue.push(run.runId);
+      if (sig !== '') {
+        newlyActive.push(run.runId);
       }
     }
   }
+  state.initialized = true;
 
-  let promotedSwap = false;
+  let swapped = false;
   if (promoteLocked && lockedRunId && spotlightCount > 0 && runs.some((r) => r.runId === lockedRunId) && !state.slots.includes(lockedRunId)) {
-    const targetIdx = state.nextCursor % spotlightCount;
-    state.slots[targetIdx] = lockedRunId;
-    state.nextCursor = (targetIdx + 1) % spotlightCount;
-    state.recentSwap = { runId: lockedRunId, slotIndex: targetIdx, kind: 'swap', atMs: nowMs };
-    state.pendingQueue = state.pendingQueue.filter((id) => id !== lockedRunId);
-    promotedSwap = true;
+    const nextSlots = [lockedRunId, ...state.slots.slice(0, Math.max(0, spotlightCount - 1))];
+    state.slots = nextSlots;
+    state.recentSwap = { runId: lockedRunId, slotIndex: 0, kind: 'swap', atMs: nowMs };
+    state.deferredActiveIds = state.deferredActiveIds.filter((id) => id !== lockedRunId);
+    swapped = true;
   }
 
-  const { swapped, nextDelayMs } = advanceSpotlightQueue(state, spotlightCount, lockedRunId, nowMs);
-  return buildResult(state, runs, spotlightCount, swapped || promotedSwap, nextDelayMs, nowMs);
-}
+  const queue: string[] = [];
+  if (state.deferredActiveIds.length > 0) {
+    const remainingDeferred: string[] = [];
+    for (const id of state.deferredActiveIds) {
+      if (lockedRunId && id === lockedRunId && !state.slots.includes(id)) {
+        remainingDeferred.push(id);
+      } else if (!newlyActive.includes(id)) {
+        queue.push(id);
+      }
+    }
+    state.deferredActiveIds = remainingDeferred;
+  }
 
-export function stepTelemetrySpotlight(
-  state: TelemetrySpotlightState,
-  input: {
-    runs: readonly BotRunRecord[];
-    lockedRunId: string | null;
-    nowMs: number;
-  },
-): TelemetrySpotlightResult {
-  const { runs, lockedRunId, nowMs } = input;
-  const spotlightCount = reconcileSpotlightRuns(state, runs, state.rootRunId);
-  const { swapped, nextDelayMs } = advanceSpotlightQueue(state, spotlightCount, lockedRunId, nowMs);
-  return buildResult(state, runs, spotlightCount, swapped, nextDelayMs, nowMs);
+  if (newlyActive.length > 1 && activityTimeByRun) {
+    newlyActive.sort((a, b) => (activityTimeByRun.get(a) ?? 0) - (activityTimeByRun.get(b) ?? 0));
+  }
+  queue.push(...newlyActive);
+
+  for (const candidateId of queue) {
+    if (promoteIntoFrontUnlockedSlot(state, candidateId, spotlightCount, lockedRunId, nowMs)) {
+      swapped = true;
+    }
+  }
+
+  return buildResult(state, runs, spotlightCount, swapped, nowMs);
 }

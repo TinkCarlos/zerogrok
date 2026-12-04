@@ -5,7 +5,8 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import type { BotConfig, BotRunRecord, HealthStatus } from '../../../src/shared/types.ts';
-import { ALL_PROJECTS, summarizeProjects } from '../../../src/shared/run-projects.ts';
+import { ALL_PROJECTS, UNATTRIBUTED_PROJECT, summarizeProjects } from '../../../src/shared/run-projects.ts';
+import { advanceLiveFocus } from '../../../src/ui/live-focus.ts';
 import { buildRunTrees } from '../../../src/ui/flow.ts';
 import { PERMISSION_MODES } from '../../../src/shared/types.ts';
 import {
@@ -22,6 +23,11 @@ import {
   type HostContext,
   type McpAppBridge,
 } from '../../../src/ui/app.ts';
+import {
+  createCustomSelect,
+  createCustomSelectRegistry,
+  positionFloatingPopover,
+} from '../../../src/ui/custom-select.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -36,11 +42,14 @@ class FakeTextNode {
 class FakeElement {
   tagName: string;
   ownerDocument: FakeDocument;
+  parentNode: FakeElement | null = null;
   attrs = new Map<string, string>();
   children: Array<FakeElement | FakeTextNode> = [];
   listeners = new Map<string, Array<(ev: Record<string, unknown> & { preventDefault: () => void; defaultPrevented: boolean }) => void>>();
+  style: Record<string, unknown> = {};
   clientWidth = 0;
   offsetHeight = 0;
+  scrollHeight = 0;
   value = '';
   checked = false;
   indeterminate = false;
@@ -84,11 +93,27 @@ class FakeElement {
   }
 
   appendChild(child: FakeElement | FakeTextNode): FakeElement | FakeTextNode {
+    if (child instanceof FakeElement) child.parentNode = this;
     this.children.push(child);
     return child;
   }
 
+  removeChild(child: FakeElement | FakeTextNode): FakeElement | FakeTextNode {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
+      if (child instanceof FakeElement) child.parentNode = null;
+    }
+    return child;
+  }
+
   replaceChildren(...nodes: Array<FakeElement | FakeTextNode>): void {
+    for (const old of this.children) {
+      if (old instanceof FakeElement) old.parentNode = null;
+    }
+    for (const node of nodes) {
+      if (node instanceof FakeElement) node.parentNode = this;
+    }
     this.children = nodes;
   }
 
@@ -2082,10 +2107,14 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     pickModelFromSearch('hy4-flash', 'opencode/hy4-flash-free');
     const opencodeEffortSel = root.findOne((e) => e.getAttribute('name') === 'reasoningEffort')!;
     assert.equal(opencodeEffortSel.disabled, false);
-    const opencodeEffortValues = opencodeEffortSel
-      .findAll((e) => e.tagName === 'OPTION')
-      .map((e) => e.getAttribute('value'));
+    opencodeEffortSel.click();
+    const effortMenu = root.findOne((e) => e.getAttribute('data-role') === 'custom-select-menu' && e.getAttribute('data-select-name') === 'reasoningEffort')!;
+    assert.ok(effortMenu, 'Expected custom dropdown menu to open for reasoningEffort');
+    const opencodeEffortValues = effortMenu
+      .findAll((e) => e.getAttribute('role') === 'option')
+      .map((e) => e.getAttribute('data-value'));
     assert.deepEqual(opencodeEffortValues, ['', 'none', 'high']);
+    doc.dispatch('keydown', { key: 'Escape' });
     assert.ok(root.textContent.includes('#<variant>'));
     assert.ok(!root.textContent.includes('映射到 Cursor'));
 
@@ -3082,7 +3111,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     root.querySelector('[data-live-focus="stream-mode:dialogue"]')!.click();
     assert.equal(termBefore.querySelectorAll('.flow-terminal-row').length, 3);
 
-    // Telemetry card click locks slot and toggles filter
+    // Telemetry card click locks slot and toggles filter; clicking outside unpins immediately
     const spotlightCards = root.findAll((el) => el.className.startsWith('flow-telemetry-card'));
     assert.equal(spotlightCards.length, 2);
     assert.equal(spotlightCards[0].getAttribute('data-spotlight-slot'), '1');
@@ -3090,7 +3119,8 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     spotlightCards[0].click();
     assert.equal(root.findAll((el) => el.className.startsWith('flow-telemetry-card'))[0].getAttribute('data-spotlight-locked'), 'true');
     assert.equal(root.findAll((el) => el.className.startsWith('flow-telemetry-card'))[0].querySelector('.tc-lock-badge'), null);
-    root.findAll((el) => el.className.startsWith('flow-telemetry-card'))[0].click();
+    // Clicking outside cards/popover immediately unpins the agent
+    doc.dispatch('click', { target: termBefore });
     assert.equal(root.findAll((el) => el.className.startsWith('flow-telemetry-card'))[0].getAttribute('data-spotlight-locked'), 'false');
     root.querySelector('[data-live-focus="stream-mode:all"]')!.click();
     root.findAll((el) => el.className.startsWith('flow-telemetry-card'))[1].click();
@@ -4830,7 +4860,11 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     const root = doc.createElement('div');
     await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'en' });
     try {
-      await waitFor(() => Boolean(root.querySelector('[data-live-focus="stream-tab:run-tab-1"]')), 'stream tab mounted');
+      const findTabCard = () =>
+        root.findOne((el) => el.className.includes('flow-telemetry-card') && el.getAttribute('data-run-id') === 'run-tab-1');
+      await waitFor(() => Boolean(findTabCard()), 'telemetry card mounted');
+      assert.equal(root.querySelector('.flow-stream-tabs'), null, 'agent filter tabs bar must be removed');
+      assert.equal(root.querySelector('[data-live-focus="stream-tab:all"]'), null);
 
       const vp = root.querySelector('.flow-stream-viewport')!;
       assert.ok(vp, 'stream viewport mounted');
@@ -4839,13 +4873,20 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       (vp as unknown as { scrollTop: number }).scrollTop = 120;
       vp.dispatch('scroll');
 
-      root.querySelector('[data-live-focus="stream-tab:run-tab-1"]')!.click();
+      findTabCard()!.click();
       (vp as unknown as { scrollTop: number }).scrollTop = 480;
       vp.dispatch('scroll');
 
-      // Switch back to All Agents tab -> must restore 120, not 480 overwritten by stale closure
-      root.querySelector('[data-live-focus="stream-tab:all"]')!.click();
-      assert.equal((vp as unknown as { scrollTop: number }).scrollTop, 120);
+      // Clicking outside unpins filter back to all agents -> resumes auto-follow and jumps to latest bottom
+      doc.dispatch('click', { target: vp });
+      assert.equal((vp as unknown as { scrollTop: number }).scrollTop, 1000);
+      assert.equal(root.querySelector('[data-live-focus="stream-autofollow"]')?.getAttribute('aria-pressed'), 'true');
+      assert.equal(findTabCard()!.getAttribute('data-spotlight-locked'), 'false');
+
+      // When auto-follow is paused, re-selecting the pinned card restores its own per-agent saved scrollTop (480)
+      root.querySelector('[data-live-focus="stream-autofollow"]')!.click();
+      findTabCard()!.click();
+      assert.equal((vp as unknown as { scrollTop: number }).scrollTop, 480);
     } finally {
       bridge.onteardown?.({} as never, {} as never);
     }
@@ -5132,10 +5173,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       assert.ok(!ep2Tel.textContent.includes('command_execution'));
       assert.ok(!ep2Tel.textContent.includes('zerogrok:submit_handoff'));
 
-      const tab1 = root.findOne((e) => e.getAttribute('data-live-focus') === 'stream-tab:run-same-ep1')!;
-      const tab2 = root.findOne((e) => e.getAttribute('data-live-focus') === 'stream-tab:run-same-ep2')!;
-      assert.ok(tab1.textContent.includes('ep.1'));
-      assert.ok(tab2.textContent.includes('ep.2'));
+      assert.equal(root.querySelector('.flow-stream-tabs'), null, 'stream tabs bar removed');
 
       const row2 = root.findOne((e) => e.className.includes('flow-stream-row') && e.getAttribute('data-run-id') === 'run-same-ep2')!;
       assert.ok(row2.findOne((e) => e.className.includes('flow-stream-author'))!.textContent.includes('ep.2'));
@@ -5229,6 +5267,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       },
     ];
     let pluginEnabled = true;
+    let liveTreeTitle: string | undefined;
     const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
 
     const bridge: McpAppBridge = {
@@ -5271,7 +5310,15 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
           });
         }
         if (name === 'bots_run_history') {
-          const allTrees = buildRunTrees(runs);
+          const allTrees = buildRunTrees(runs).map((tree) => {
+            if (tree.rootRunId === 'run-cr-err') {
+              return { ...tree, nodeCount: 3, conversationTitle: '修复登录鉴权超时' };
+            }
+            if (tree.rootRunId === 'run-adv-live') {
+              return { ...tree, nodeCount: 2, ...(liveTreeTitle ? { conversationTitle: liveTreeTitle } : {}) };
+            }
+            return tree;
+          });
           const projects = summarizeProjects(allTrees);
           const scope = typeof args.projectId === 'string' ? args.projectId : '__all__';
           const rootRunId = typeof args.rootRunId === 'string' ? args.rootRunId : undefined;
@@ -5294,25 +5341,83 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       root.findOne((e) => e.getAttribute('data-live-focus') === projectA)?.click();
       await settle();
 
-      // 1. Single-project view shows tree strip with both running and denied sibling trees
+      // 1. Single-project view shows tree strip with title-only pills (or short ID fallback)
       const strip = root.findOne((e) => e.getAttribute('data-role') === 'project-tree-strip');
       assert.ok(strip, 'tree strip should render when project has >1 trees');
-      const errPill = root.findOne((e) => e.getAttribute('data-live-focus') === 'tree-pill:run-cr-err');
-      assert.ok(errPill?.className.includes('is-abnormal'));
-      assert.ok(errPill?.textContent.includes('异常'));
+      const livePill = root.findOne((e) => e.getAttribute('data-live-focus') === 'tree-pill:run-adv-live')!;
+      const errPill = root.findOne((e) => e.getAttribute('data-live-focus') === 'tree-pill:run-cr-err')!;
+      assert.ok(livePill && errPill);
+
+      assert.equal(errPill.className, 'btn btn-xs flow-tree-pill');
+      assert.equal(errPill.className.includes('is-abnormal'), false);
+      assert.equal(errPill.children.length, 1);
+      assert.equal((errPill.children[0] as FakeElement).className, 'flow-tree-title');
+      assert.equal(errPill.querySelector('.flow-tree-dot'), null);
+      assert.equal(errPill.querySelector('.flow-tree-status'), null);
+      assert.equal(errPill.querySelector('.flow-tree-id'), null);
+      assert.equal(errPill.textContent, '修复登录鉴权超时');
+      assert.equal(errPill.getAttribute('title'), '修复登录鉴权超时');
+      assert.equal(errPill.textContent.includes('代码评审专家'), false);
+      assert.equal(errPill.textContent.includes('#run-cr-e'), false);
+      assert.equal(errPill.textContent.includes('异常'), false);
+      assert.equal(errPill.textContent.includes('节点'), false);
+
+      assert.equal(livePill.className, 'btn btn-xs flow-tree-pill');
+      assert.equal(livePill.children.length, 1);
+      assert.equal((livePill.children[0] as FakeElement).className, 'flow-tree-title');
+      assert.equal(livePill.querySelector('.flow-tree-dot'), null);
+      assert.equal(livePill.querySelector('.flow-tree-status'), null);
+      assert.equal(livePill.querySelector('.flow-tree-id'), null);
+      assert.equal(livePill.textContent, '#run-adv-');
+      assert.equal(livePill.getAttribute('title'), '#run-adv-');
+      assert.equal(livePill.textContent.includes('对抗式验真专家'), false);
+      assert.equal(livePill.textContent.includes('运行'), false);
+      assert.equal(livePill.textContent.includes('节点'), false);
+
+      // ArrowLeft / ArrowRight keyboard navigation across tree pills
+      const pillsGroup = strip.querySelector('.flow-tree-pills')!;
+      assert.ok(pillsGroup);
+      livePill.focus();
+      assert.equal(pillsGroup.dispatch('keydown', { key: 'ArrowRight', target: livePill }).defaultPrevented, true);
+      assert.equal(doc.activeElement, errPill);
+      assert.equal(pillsGroup.dispatch('keydown', { key: 'ArrowLeft', target: errPill }).defaultPrevented, true);
+      assert.equal(doc.activeElement, livePill);
 
       // Live controls show both Stop tree (for TodoNotch running tree) and Stop all (2 running across projects)
       assert.ok(root.findOne((e) => e.getAttribute('data-action') === 'cancel-active-tree'));
       assert.ok(root.findOne((e) => e.getAttribute('data-action') === 'cancel-all-runs'));
 
-      // Click the denied sibling tree pill and verify it stays pinned across next poll
-      errPill!.click();
+      // Click the denied sibling tree pill and verify aria-pressed="true" stays pinned across next poll
+      // while a previously untitled sibling tree backfills conversationTitle in place on the 4s poll
+      errPill.click();
       await settle();
       assert.ok(root.findOne((e) => e.getAttribute('data-run-id') === 'run-cr-err'));
       assert.equal(root.findOne((e) => e.getAttribute('data-live-focus') === 'tree-pill:run-cr-err')?.getAttribute('aria-pressed'), 'true');
-      t.mock.timers.tick(4_500);
+      const livePillBeforePoll = root.findOne((e) => e.getAttribute('data-live-focus') === 'tree-pill:run-adv-live')!;
+      assert.equal(livePillBeforePoll.getAttribute('aria-pressed'), 'false');
+      assert.equal(livePillBeforePoll.textContent, '#run-adv-');
+      assert.equal(livePillBeforePoll.getAttribute('title'), '#run-adv-');
+      const projectBarBeforePoll = root.querySelector('.flow-project-bar');
+      const workbenchBodyBeforePoll = root.querySelector('.flow-workbench-body');
+      liveTreeTitle = '核验支付回调并发锁';
+      t.mock.timers.tick(4_000);
       await settle();
       assert.ok(root.findOne((e) => e.getAttribute('data-run-id') === 'run-cr-err'));
+      assert.equal(root.findOne((e) => e.getAttribute('data-live-focus') === 'tree-pill:run-cr-err')?.getAttribute('aria-pressed'), 'true');
+      assert.equal(root.querySelector('.flow-project-bar'), projectBarBeforePoll);
+      assert.equal(root.querySelector('.flow-workbench-body'), workbenchBodyBeforePoll);
+      const updatedLivePill = root.findOne((e) => e.getAttribute('data-live-focus') === 'tree-pill:run-adv-live')!;
+      assert.ok(updatedLivePill);
+      assert.equal(updatedLivePill.getAttribute('aria-pressed'), 'false');
+      assert.equal(updatedLivePill.className, 'btn btn-xs flow-tree-pill');
+      assert.equal(updatedLivePill.className.includes('is-abnormal'), false);
+      assert.equal(updatedLivePill.children.length, 1);
+      assert.equal((updatedLivePill.children[0] as FakeElement).className, 'flow-tree-title');
+      assert.equal(updatedLivePill.querySelector('.flow-tree-dot'), null);
+      assert.equal(updatedLivePill.querySelector('.flow-tree-status'), null);
+      assert.equal(updatedLivePill.querySelector('.flow-tree-id'), null);
+      assert.equal(updatedLivePill.textContent, '核验支付回调并发锁');
+      assert.equal(updatedLivePill.getAttribute('title'), '核验支付回调并发锁');
 
       // Switch back to running tree and click Stop tree
       root.findOne((e) => e.getAttribute('data-live-focus') === 'tree-pill:run-adv-live')?.click();
@@ -5768,14 +5873,11 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       assert.equal(w2Tel.querySelector('.tc-instance-badge'), null);
       assert.equal(w1TelUpdated.querySelector('.tc-epoch-badge'), null);
       assert.equal(w1TelUpdated.querySelector('.tc-lock-badge'), null);
-      assert.ok(w1TelUpdated.querySelector('.tc-slot-badge'));
-      assert.ok(w1TelUpdated.querySelector('.tc-agent-name'));
-      assert.ok(w1TelUpdated.querySelector('.tc-model-hint'));
+      assert.ok(w2Tel.querySelector('.tc-slot-badge'));
+      assert.ok(w2Tel.querySelector('.tc-agent-name'));
+      assert.ok(w2Tel.querySelector('.tc-model-hint'));
 
-      const tab1 = root.findOne((el) => el.getAttribute('data-live-focus') === 'stream-tab:run-w1-ep2')!;
-      const tab2 = root.findOne((el) => el.getAttribute('data-live-focus') === 'stream-tab:run-w2')!;
-      assert.equal(tab1.querySelector('.flow-tab-instance')?.textContent, '#1');
-      assert.equal(tab2.querySelector('.flow-tab-instance')?.textContent, '#2');
+      assert.equal(root.querySelector('.flow-stream-tabs'), null, 'stream tabs bar removed');
 
       // Existing stream row patches author instance badge AND tool detail in place
       assert.equal(row1.querySelector('.flow-stream-author')?.querySelector('.flow-tab-instance')?.textContent, '#1');
@@ -6769,5 +6871,1980 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(calls.some((c) => c.name === 'bots_install_update'));
     assert.ok(calls.some((c) => c.name === 'bots_reload'));
+  });
+
+  it('follows selected conversation tree when its projectId moves (both hostConversation same-seq and modern scoped fallback) without looping on evicted replay', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const settle = async () => {
+      for (let i = 0; i < 24; i += 1) await Promise.resolve();
+    };
+    const projectTarget = '/Users/example/projects/测试';
+    const projectOther = '/Users/example/projects/Other';
+
+    // 1. Direct advanceLiveFocus check: terminal selected tree moving into a project that already has another running tree keeps the moved tree selected
+    const directTrees = buildRunTrees([
+      {
+        runId: 'r-moved',
+        botId: 'dev',
+        botName: '后端开发',
+        agent: 'antigravity',
+        permissionMode: 'full',
+        task: 'Moved task',
+        cwd: projectTarget,
+        projectId: projectTarget,
+        conversationId: 'c-direct',
+        status: 'completed',
+        exitCode: 0,
+        output: 'ok',
+        commandPreview: 'agy',
+        startedAt: '2026-12-03T01:00:00.000Z',
+        finishedAt: '2026-12-03T01:01:00.000Z',
+      },
+      {
+        runId: 'r-other-running',
+        botId: 'dev',
+        botName: '后端开发',
+        agent: 'antigravity',
+        permissionMode: 'full',
+        task: 'Other running',
+        cwd: projectTarget,
+        projectId: projectTarget,
+        conversationId: 'c-other',
+        status: 'running',
+        exitCode: null,
+        output: '',
+        commandPreview: 'agy',
+        startedAt: '2026-12-03T01:02:00.000Z',
+      },
+    ]);
+    const nextFocus = advanceLiveFocus(
+      { projectScope: UNATTRIBUTED_PROJECT, activeRootRunId: 'conv:c-direct' },
+      summarizeProjects(directTrees),
+      directTrees,
+    );
+    assert.equal(nextFocus.projectScope, projectTarget);
+    assert.equal(nextFocus.activeRootRunId, 'conv:c-direct');
+
+    // 2. End-to-end mounted Live panel check (modern scoped bots_run_history)
+    let includeHostConv = true;
+    let allHistoryCalls = 0;
+    const allRuns: BotRunRecord[] = [
+      {
+        runId: 'r-move-1',
+        botId: 'dev',
+        botName: '后端开发',
+        agent: 'antigravity',
+        permissionMode: 'full',
+        task: 'Initial unattributed run',
+        cwd: '/tmp/implicit',
+        projectUnattributed: true,
+        conversationId: 'conv-move',
+        status: 'running',
+        exitCode: null,
+        output: '',
+        commandPreview: 'agy',
+        startedAt: '2026-12-03T01:10:00.000Z',
+      },
+      {
+        runId: 'r-keep-other',
+        botId: 'dev',
+        botName: '后端开发',
+        agent: 'antigravity',
+        permissionMode: 'full',
+        task: 'Other project tree',
+        cwd: projectOther,
+        projectId: projectOther,
+        conversationId: 'conv-other',
+        status: 'completed',
+        exitCode: 0,
+        output: 'done',
+        commandPreview: 'agy',
+        startedAt: '2026-12-03T01:05:00.000Z',
+        finishedAt: '2026-12-03T01:06:00.000Z',
+      },
+    ];
+
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ theme: 'light' } as HostContext),
+      getHostCapabilities: () => ({ serverTools: {} } as HostCapabilities),
+      callServerTool: async ({ name, arguments: args = {} }, opts) => {
+        if (name === 'bots_list') {
+          return jsonRes({ bots: [], enabledCount: 0, pluginEnabled: false, effectiveEnabledCount: 0, buildId: 'b-m', uiBuildId: 'u-m' });
+        }
+        if (name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (name === 'bots_run_events') return jsonRes({ streams: [] });
+        if (name === 'bots_run_history') {
+          const typed = args as { afterHostConversationSeq?: number; projectId?: string; rootRunId?: string };
+          if (typed.afterHostConversationSeq !== undefined) {
+            return new Promise<AppCallToolResult>((resolve) => {
+              opts?.signal?.addEventListener('abort', () => resolve(jsonRes({ runs: [], changed: false })), { once: true });
+            });
+          }
+          const trees = buildRunTrees(allRuns);
+          const projects = summarizeProjects(trees);
+          if (typed.rootRunId) {
+            const matched = trees.find((tree) => tree.rootRunId === typed.rootRunId && tree.projectId === typed.projectId);
+            return jsonRes({ projects, runs: matched?.runs ?? [] });
+          }
+          const scope = typed.projectId ?? ALL_PROJECTS;
+          if (scope === ALL_PROJECTS) allHistoryCalls += 1;
+          const matchedHost = trees.find((tree) => tree.rootRunId === 'conv:conv-move');
+          return jsonRes({
+            projects,
+            trees: trees.filter((tree) => scope === ALL_PROJECTS || tree.projectId === scope),
+            runs: [],
+            ...(includeHostConv
+              ? {
+                  hostConversation: {
+                    conversationId: 'conv-move',
+                    seq: 1,
+                    ...(matchedHost
+                      ? { projectId: matchedHost.projectId, rootRunId: matchedHost.rootRunId, hasRuns: true }
+                      : { hasRuns: false }),
+                  },
+                }
+              : {}),
+          });
+        }
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    };
+
+    const doc = new FakeDocument();
+    const root = doc.createElement('div');
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+    try {
+      await settle();
+      assert.equal(root.querySelector(`[data-live-focus="${UNATTRIBUTED_PROJECT}"]`)?.getAttribute('aria-pressed'), 'true');
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'r-move-1'));
+
+      // 2a. Same hostConversation seq=1, but conv:conv-move's projectId updates to projectTarget -> panel follows immediately
+      allRuns[0] = { ...allRuns[0], projectUnattributed: undefined, projectId: projectTarget, cwd: projectTarget };
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.equal(root.querySelector(`[data-live-focus="${projectTarget}"]`)?.getAttribute('aria-pressed'), 'true');
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'r-move-1'));
+
+      // 2b. Without hostConversation, modern scoped mode still detects conv:conv-move moving to projectOther via single ALL_PROJECTS lookup
+      includeHostConv = false;
+      const callsBeforeMove = allHistoryCalls;
+      allRuns[0] = {
+        ...allRuns[0],
+        projectId: projectOther,
+        cwd: projectOther,
+        status: 'completed',
+        exitCode: 0,
+        finishedAt: '2026-12-03T01:12:00.000Z',
+      };
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.equal(root.querySelector(`[data-live-focus="${projectOther}"]`)?.getAttribute('aria-pressed'), 'true');
+      assert.equal(allHistoryCalls - callsBeforeMove, 1, 'Fetched ALL_PROJECTS once to locate moved tree');
+
+      // 2c. Evicting terminal conv:conv-move while another project still has trees checks ALL_PROJECTS at most once (no poll loop)
+      allRuns.push({
+        runId: 'r-target-keep',
+        botId: 'dev',
+        botName: '后端开发',
+        agent: 'antigravity',
+        permissionMode: 'full',
+        task: 'Target project tree',
+        cwd: projectTarget,
+        projectId: projectTarget,
+        conversationId: 'conv-target',
+        status: 'completed',
+        exitCode: 0,
+        output: 'ok',
+        commandPreview: 'agy',
+        startedAt: '2026-12-03T01:13:00.000Z',
+        finishedAt: '2026-12-03T01:14:00.000Z',
+      });
+      allRuns.splice(
+        allRuns.findIndex((r) => r.runId === 'r-move-1'),
+        1,
+      );
+      allRuns.splice(
+        allRuns.findIndex((r) => r.runId === 'r-keep-other'),
+        1,
+      );
+      const callsBeforeEvict = allHistoryCalls;
+      t.mock.timers.tick(4_000);
+      await settle();
+      assert.equal(allHistoryCalls - callsBeforeEvict, 1, 'First poll after eviction checks ALL_PROJECTS once');
+      t.mock.timers.tick(4_000);
+      await settle();
+      assert.equal(allHistoryCalls - callsBeforeEvict, 1, 'Subsequent polls do not repeat ALL_PROJECTS check on evicted replay');
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+    }
+  });
+
+  it('promotes top-3 cards immediately on new messages without 3s delay and unpins on outside click', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const settle = async () => {
+      for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    };
+    const makeLiveRun = (idx: number, actIso: string, calls: number): BotRunRecord => ({
+      runId: `dyn-r${idx}`,
+      ...(idx > 1 ? { rootRunId: 'dyn-r1', parentRunId: 'dyn-r1', callDepth: 1 } : {}),
+      botId: `bot-${idx}`,
+      botName: `Agent ${idx}`,
+      agent: 'codex',
+      permissionMode: 'full',
+      cwd: '/ws/dyn',
+      projectId: '/ws/dyn',
+      task: `Task ${idx}`,
+      status: 'running',
+      exitCode: null,
+      output: '',
+      commandPreview: 'codex',
+      startedAt: `2026-12-03T01:00:0${idx}.000Z`,
+      lastActivityAt: actIso,
+      lastProgress: `step ${calls}`,
+      telemetry: { throughSeq: calls, totalToolCalls: calls, tools: [] },
+    });
+
+    let step = 0;
+    const bridge: McpAppBridge = {
+      async connect() {},
+      getHostCapabilities: () => ({ serverTools: {} }),
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      async callServerTool({ name }) {
+        if (name === 'bots_list') return jsonRes({ bots: [] });
+        if (name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (name === 'bots_run_events') {
+          const ev4 = step >= 1 ? [{
+            seq: 2, at: '2026-12-03T01:01:10.000Z', runId: 'dyn-r4', botId: 'bot-4', botName: 'Agent 4', kind: 'message', text: 'new msg from 4',
+          }] : [];
+          const ev3 = step >= 2 ? [{
+            seq: 2, at: '2026-12-03T01:01:11.000Z', runId: 'dyn-r3', botId: 'bot-3', botName: 'Agent 3', kind: 'message', text: 'new msg from 3',
+          }] : [];
+          return jsonRes({
+            rootRunId: 'dyn-r1',
+            streams: [
+              { runId: 'dyn-r4', events: ev4, nextSeq: ev4.length ? 2 : 0, hasMore: false },
+              { runId: 'dyn-r3', events: ev3, nextSeq: ev3.length ? 2 : 0, hasMore: false },
+            ],
+          });
+        }
+        const runs: BotRunRecord[] = [
+          makeLiveRun(1, '2026-12-03T01:00:10.000Z', 1),
+          makeLiveRun(2, '2026-12-03T01:00:09.000Z', 1),
+          makeLiveRun(3, step >= 2 ? '2026-12-03T01:01:11.000Z' : '2026-12-03T01:00:08.000Z', step >= 2 ? 2 : 1),
+          makeLiveRun(4, step >= 1 ? '2026-12-03T01:01:10.000Z' : '2026-12-03T01:00:07.000Z', step >= 1 ? 2 : 1),
+        ];
+        const trees = buildRunTrees(runs);
+        return jsonRes({ projects: summarizeProjects(trees), trees, runs });
+      },
+    };
+    const doc = Object.assign(new FakeDocument(), {
+      createElementNS: (_ns: string, tag: string) => doc.createElement(tag),
+    });
+    const root = doc.createElement('div');
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+    try {
+      await settle();
+      const getOrder = () =>
+        root.findAll((el) => el.className.startsWith('flow-telemetry-card')).map((el) => el.getAttribute('data-run-id'));
+      assert.deepEqual(getOrder(), ['dyn-r1', 'dyn-r2', 'dyn-r3', 'dyn-r4']);
+
+      const findCard = (runId: string) =>
+        root.findOne((el) => el.className.includes('flow-telemetry-card') && el.getAttribute('data-run-id') === runId)!;
+
+      // Pin slot 1 (dyn-r1) by clicking its card
+      findCard('dyn-r1').click();
+      assert.equal(findCard('dyn-r1').getAttribute('data-spotlight-locked'), 'true');
+
+      // New message arrives for dyn-r4: dyn-r1 stays pinned at 01, dyn-r4 immediately moves into 02 (no 3s wait)
+      step = 1;
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['dyn-r1', 'dyn-r4', 'dyn-r2', 'dyn-r3']);
+
+      // Click outside cards/popover (on stream viewport) -> unpins dyn-r1 immediately
+      const vp = root.querySelector('.flow-stream-viewport')!;
+      doc.dispatch('click', { target: vp });
+      assert.equal(findCard('dyn-r1').getAttribute('data-spotlight-locked'), 'false');
+
+      // New message arrives for dyn-r3 -> now unpinned, dyn-r3 immediately takes slot 01!
+      step = 2;
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['dyn-r3', 'dyn-r1', 'dyn-r4', 'dyn-r2']);
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+    }
+  });
+
+  it('glides moved telemetry cards smoothly with FLIP translate3d deltas across slots and respects reduced motion', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const settle = async () => {
+      for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    };
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    const prevCaf = (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+
+    let reducedMotion = false;
+    let rafSeq = 1;
+    const rafQueue = new Map<number, (ts: number) => void>();
+    (globalThis as { window?: unknown }).window = {
+      matchMedia: (q: string) => ({ matches: q.includes('prefers-reduced-motion: reduce') && reducedMotion }),
+    };
+    (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = (cb: (ts: number) => void) => {
+      const id = rafSeq++;
+      rafQueue.set(id, cb);
+      return id;
+    };
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = (id: number) => {
+      rafQueue.delete(id);
+    };
+    const flushNextRafFrame = () => {
+      const items = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of items) cb(Date.now());
+    };
+    t.after(() => {
+      if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWin;
+      if (prevRaf === undefined) delete (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+      else (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = prevRaf;
+      if (prevCaf === undefined) delete (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+      else (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = prevCaf;
+    });
+
+    const makeRun = (idx: number, actIso: string, calls: number): BotRunRecord => ({
+      runId: `flip-r${idx}`,
+      ...(idx > 1 ? { rootRunId: 'flip-r1', parentRunId: 'flip-r1', callDepth: 1 } : {}),
+      botId: `bot-${idx}`,
+      botName: `Agent ${idx}`,
+      agent: 'codex',
+      permissionMode: 'full',
+      cwd: '/ws/flip',
+      projectId: '/ws/flip',
+      task: `Task ${idx}`,
+      status: 'running',
+      exitCode: null,
+      output: '',
+      commandPreview: 'codex',
+      startedAt: `2026-12-03T02:00:0${idx}.000Z`,
+      lastActivityAt: actIso,
+      lastProgress: `step ${calls}`,
+      telemetry: { throughSeq: calls, totalToolCalls: calls, tools: [] },
+    });
+
+    let step = 0;
+    const bridge: McpAppBridge = {
+      async connect() {},
+      getHostCapabilities: () => ({ serverTools: {} }),
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      async callServerTool({ name }) {
+        if (name === 'bots_list') return jsonRes({ bots: [] });
+        if (name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (name === 'bots_run_events') {
+          const ev4 = step >= 1 ? [{
+            seq: 2, at: '2026-12-03T02:01:10.000Z', runId: 'flip-r4', botId: 'bot-4', botName: 'Agent 4', kind: 'message', text: 'msg 4',
+          }] : [];
+          const ev3 = step >= 2 ? [{
+            seq: 2, at: '2026-12-03T02:01:12.000Z', runId: 'flip-r3', botId: 'bot-3', botName: 'Agent 3', kind: 'message', text: 'msg 3',
+          }] : [];
+          return jsonRes({
+            rootRunId: 'flip-r1',
+            streams: [
+              { runId: 'flip-r4', events: ev4, nextSeq: ev4.length ? 2 : 0, hasMore: false },
+              { runId: 'flip-r3', events: ev3, nextSeq: ev3.length ? 2 : 0, hasMore: false },
+            ],
+          });
+        }
+        const runs: BotRunRecord[] = [
+          makeRun(1, '2026-12-03T02:00:10.000Z', 1),
+          makeRun(2, '2026-12-03T02:00:09.000Z', 1),
+          makeRun(3, step >= 2 ? '2026-12-03T02:01:12.000Z' : '2026-12-03T02:00:08.000Z', step >= 2 ? 2 : 1),
+          makeRun(4, step >= 1 ? '2026-12-03T02:01:10.000Z' : '2026-12-03T02:00:07.000Z', step >= 1 ? 2 : 1),
+        ];
+        const trees = buildRunTrees(runs);
+        return jsonRes({ projects: summarizeProjects(trees), trees, runs });
+      },
+    };
+
+    const doc = Object.assign(new FakeDocument(), {
+      createElementNS: (_ns: string, tag: string) => doc.createElement(tag),
+    });
+    const root = doc.createElement('div');
+    const origCreate = doc.createElement.bind(doc);
+    doc.createElement = (tag: string) => {
+      const node = origCreate(tag) as FakeElement & {
+        style?: { transition: string; transform: string };
+        offsetHeight?: number;
+        getBoundingClientRect?: () => { left: number; top: number; right: number; bottom: number; width: number; height: number };
+      };
+      node.style = { transition: '', transform: '' };
+      node.offsetHeight = 100;
+      node.getBoundingClientRect = () => {
+        if (!node.className.includes('flow-telemetry-card')) {
+          return { left: 0, top: 0, right: 200, bottom: 100, width: 200, height: 100 };
+        }
+        const grid = root.querySelector('.flow-telemetry-grid');
+        const cards = grid ? grid.findAll((c) => c.className.includes('flow-telemetry-card')) : [];
+        const idx = Math.max(0, cards.indexOf(node));
+        // Slots 0..2 sit at y=0, 110, 220; rest slot 3 sits below .tc-rest-divider at y=350
+        const top = idx >= 3 ? 350 : idx * 110;
+        return { left: 10, top, right: 230, bottom: top + 100, width: 220, height: 100 };
+      };
+      return node;
+    };
+
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+    try {
+      await settle();
+      const findCard = (runId: string) =>
+        root.findOne((el) => el.className.includes('flow-telemetry-card') && el.getAttribute('data-run-id') === runId)! as FakeElement & {
+          style: { transition: string; transform: string };
+        };
+
+      // 1. Trigger reorder: flip-r4 moves from rest (y=350) to slot 01 (y=0), pushing r1->110, r2->220, r3->350
+      step = 1;
+      t.mock.timers.tick(1_500);
+      await settle();
+
+      const c4 = findCard('flip-r4');
+      const c1 = findCard('flip-r1');
+      const c2 = findCard('flip-r2');
+      const c3 = findCard('flip-r3');
+
+      // Invert phase: every moved card receives exact delta translate3d and FLIP classes without conflicting keyframe animation
+      assert.ok(c4.className.includes('is-flip-moving'));
+      assert.ok(c4.className.includes('is-flip-promoted'));
+      assert.ok(!c4.className.includes('is-spotlight-entering'));
+      assert.equal(c4.style.transition, 'none');
+      assert.equal(c4.style.transform, 'translate3d(0px, 350px, 0)');
+
+      assert.ok(c1.className.includes('is-flip-moving'));
+      assert.equal(c1.style.transform, 'translate3d(0px, -110px, 0)');
+      assert.ok(c2.className.includes('is-flip-moving'));
+      assert.equal(c2.style.transform, 'translate3d(0px, -110px, 0)');
+      assert.ok(c3.className.includes('is-flip-moving'));
+      assert.equal(c3.style.transform, 'translate3d(0px, -130px, 0)');
+
+      // Play phase across double-rAF: frame 1 commits inverted state, frame 2 clears transition & transform to start CSS glide
+      flushNextRafFrame();
+      assert.equal(c4.style.transform, 'translate3d(0px, 350px, 0)');
+      flushNextRafFrame();
+      assert.equal(c4.style.transition, '');
+      assert.equal(c4.style.transform, '');
+      assert.equal(c1.style.transform, '');
+      assert.equal(c2.style.transform, '');
+      assert.equal(c3.style.transform, '');
+      assert.ok(c4.className.includes('is-flip-moving'));
+
+      // Cleanup on transitionend (or 520ms timer) removes moving/promoted classes
+      c4.dispatch('transitionend', { propertyName: 'transform' });
+      assert.ok(!c4.className.includes('is-flip-moving'));
+      assert.ok(!c4.className.includes('is-flip-promoted'));
+      t.mock.timers.tick(550);
+      assert.ok(!c1.className.includes('is-flip-moving'));
+      assert.ok(!c2.className.includes('is-flip-moving'));
+      assert.ok(!c3.className.includes('is-flip-moving'));
+
+      // 2. With prefers-reduced-motion: reduce, reordering skips FLIP transforms
+      reducedMotion = true;
+      step = 2;
+      t.mock.timers.tick(1_500);
+      await settle();
+      const c3Reduced = findCard('flip-r3');
+      assert.ok(!c3Reduced.className.includes('is-flip-moving'));
+      assert.equal(c3Reduced.style.transform, '');
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+    }
+  });
+
+  it('keeps spotlight order stable across silent telemetry heartbeats and promotes only on visible stream events with event-time tie-breaking', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const settle = async () => {
+      for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    };
+    const makeRun = (
+      idx: number,
+      opts: {
+        status?: BotRunRecord['status'];
+        lastActivityAt: string;
+        lastProgress: string;
+        throughSeq: number;
+        totalToolCalls: number;
+        totalTokens: number;
+      },
+    ): BotRunRecord => ({
+      runId: `conv-r${idx}`,
+      ...(idx > 1 ? { rootRunId: 'conv-r1', parentRunId: 'conv-r1', callDepth: 1 } : {}),
+      botId: `bot-${idx}`,
+      botName: `Agent ${idx}`,
+      agent: 'codex',
+      permissionMode: 'full',
+      cwd: '/ws/conv',
+      projectId: '/ws/conv',
+      task: `Task ${idx}`,
+      status: opts.status ?? 'running',
+      exitCode: opts.status === 'cancelled' ? 130 : null,
+      output: '',
+      commandPreview: 'codex',
+      startedAt: `2026-12-03T03:00:0${idx}.000Z`,
+      ...(opts.status === 'cancelled' ? { finishedAt: '2026-12-03T03:00:12.000Z' } : {}),
+      lastActivityAt: opts.lastActivityAt,
+      lastProgress: opts.lastProgress,
+      telemetry: {
+        throughSeq: opts.throughSeq,
+        totalToolCalls: opts.totalToolCalls,
+        tools: [],
+        usage: { totalTokens: opts.totalTokens, inputTokens: opts.totalTokens, outputTokens: 0 },
+      },
+    });
+
+    let step = 0;
+    const bridge: McpAppBridge = {
+      async connect() {},
+      getHostCapabilities: () => ({ serverTools: {} }),
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      async callServerTool({ name, arguments: args }) {
+        if (name === 'bots_list') return jsonRes({ bots: [] });
+        if (name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (name === 'bots_run_events') {
+          const cursors = ((args as { afterSeqByRun?: Record<string, number> } | undefined)?.afterSeqByRun) ?? {};
+          const ev1 = step >= 4 && (cursors['conv-r1'] ?? 0) < 3
+            ? [{ seq: 3, at: '2026-12-03T03:02:20.000Z', runId: 'conv-r1', botId: 'bot-1', botName: 'Agent 1', kind: 'message', text: 'r1 newer event' }]
+            : [];
+          const ev2 = step === 3 && (cursors['conv-r2'] ?? 0) < 2
+            ? [{ seq: 2, at: '2026-12-03T03:01:10.000Z', runId: 'conv-r2', botId: 'bot-2', botName: 'Agent 2', kind: 'tool_start', toolName: 'rg', text: 'rg: foo' }]
+            : step >= 4 && (cursors['conv-r2'] ?? 0) < 3
+              ? [{ seq: 3, at: '2026-12-03T03:02:15.000Z', runId: 'conv-r2', botId: 'bot-2', botName: 'Agent 2', kind: 'message', text: 'r2 earlier event' }]
+              : [];
+          return jsonRes({
+            rootRunId: 'conv-r1',
+            streams: [
+              { runId: 'conv-r1', events: ev1, nextSeq: step >= 4 ? 3 : 0, hasMore: false },
+              { runId: 'conv-r2', events: ev2, nextSeq: step >= 4 ? 3 : step >= 3 ? 2 : 0, hasMore: false },
+              { runId: 'conv-r3', events: [], nextSeq: 0, hasMore: false },
+            ],
+          });
+        }
+        const runs: BotRunRecord[] = [
+          makeRun(1, {
+            lastActivityAt: step === 0 ? '2026-12-03T03:00:10.000Z'
+              : step === 1 ? '2026-12-03T03:00:20.000Z'
+              : step === 2 ? '2026-12-03T03:00:45.000Z'
+              : step === 3 ? '2026-12-03T03:00:45.000Z'
+              : '2026-12-03T03:02:20.000Z',
+            lastProgress: `r1 heartbeat ${step}`,
+            throughSeq: 1 + step,
+            totalToolCalls: 1 + step,
+            totalTokens: 1_000 + step * 500,
+          }),
+          makeRun(2, {
+            lastActivityAt: step === 0 ? '2026-12-03T03:00:09.000Z'
+              : step === 1 ? '2026-12-03T03:00:35.000Z'
+              : step === 2 ? '2026-12-03T03:00:40.000Z'
+              : step === 3 ? '2026-12-03T03:01:10.000Z'
+              : '2026-12-03T03:05:00.000Z',
+            lastProgress: `r2 heartbeat ${step}`,
+            throughSeq: 1 + step * 2,
+            totalToolCalls: 1 + step * 2,
+            totalTokens: 2_000 + step * 1_200,
+          }),
+          makeRun(3, {
+            status: 'cancelled',
+            lastActivityAt: '2026-12-03T03:00:12.000Z',
+            lastProgress: 'cancelled',
+            throughSeq: 1,
+            totalToolCalls: 0,
+            totalTokens: 500,
+          }),
+        ];
+        const trees = buildRunTrees(runs);
+        return jsonRes({ projects: summarizeProjects(trees), trees, runs });
+      },
+    };
+    const doc = Object.assign(new FakeDocument(), {
+      createElementNS: (_ns: string, tag: string) => doc.createElement(tag),
+    });
+    const root = doc.createElement('div');
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+    try {
+      await settle();
+      const getOrder = () =>
+        root.findAll((el) => el.className.startsWith('flow-telemetry-card')).map((el) => el.getAttribute('data-run-id'));
+      assert.deepEqual(getOrder(), ['conv-r1', 'conv-r2', 'conv-r3']);
+
+      // Repeated silent telemetry heartbeats (advancing lastActivityAt, lastProgress, totalTokens, throughSeq, totalToolCalls)
+      // without new bots_run_events must NOT swap card order.
+      step = 1;
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['conv-r1', 'conv-r2', 'conv-r3']);
+      const r2CardStep1 = root.findOne((el) => el.className.includes('flow-telemetry-card') && el.getAttribute('data-run-id') === 'conv-r2')!;
+      assert.match(r2CardStep1.textContent, /3\.2k/);
+
+      step = 2;
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['conv-r1', 'conv-r2', 'conv-r3']);
+
+      // Visible stream event for r2 immediately promotes r2 to slot 01.
+      step = 3;
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['conv-r2', 'conv-r1', 'conv-r3']);
+
+      // Both r1 and r2 emit visible events in the same poll:
+      // r1 has later event `at` (03:02:20) while r2 has newer `lastActivityAt` (03:05:00) -> r1 wins slot 01.
+      step = 4;
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['conv-r1', 'conv-r2', 'conv-r3']);
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+    }
+  });
+
+  it('aligns spotlight sorting with dialogue mode visibility and avoids spurious swaps when toggling stream modes', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const settle = async () => {
+      for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    };
+    const makeRun = (idx: number, status: BotRunRecord['status'], actIso: string): BotRunRecord => ({
+      runId: `dlg-r${idx}`,
+      ...(idx > 1 ? { rootRunId: 'dlg-r1', parentRunId: 'dlg-r1', callDepth: 1 } : {}),
+      botId: `bot-${idx}`,
+      botName: `Agent ${idx}`,
+      agent: 'codex',
+      permissionMode: 'full',
+      cwd: '/ws/dlg',
+      projectId: '/ws/dlg',
+      task: `Task ${idx}`,
+      status,
+      exitCode: status === 'cancelled' ? 130 : null,
+      output: '',
+      commandPreview: 'codex',
+      startedAt: `2026-12-03T04:00:0${idx}.000Z`,
+      ...(status === 'cancelled' ? { finishedAt: '2026-12-03T04:00:12.000Z' } : {}),
+      lastActivityAt: actIso,
+      lastProgress: `step`,
+      telemetry: { throughSeq: 10, totalToolCalls: 2, tools: [] },
+    });
+
+    const eventsByRun: Record<string, Array<{ seq: number; at: string; runId: string; botId: string; botName: string; kind: string; text: string; toolName?: string }>> = {
+      'dlg-r1': [
+        { seq: 1, at: '2026-12-03T04:00:05.000Z', runId: 'dlg-r1', botId: 'bot-1', botName: 'Agent 1', kind: 'message', text: 'r1 msg' },
+        { seq: 2, at: '2026-12-03T04:00:08.000Z', runId: 'dlg-r1', botId: 'bot-1', botName: 'Agent 1', kind: 'tool_start', toolName: 'rg', text: 'rg: a' },
+      ],
+      'dlg-r2': [
+        { seq: 1, at: '2026-12-03T04:00:06.000Z', runId: 'dlg-r2', botId: 'bot-2', botName: 'Agent 2', kind: 'message', text: 'r2 msg' },
+        { seq: 2, at: '2026-12-03T04:00:09.000Z', runId: 'dlg-r2', botId: 'bot-2', botName: 'Agent 2', kind: 'thinking', text: 'r2 think' },
+      ],
+      'dlg-r3': [
+        { seq: 1, at: '2026-12-03T04:00:04.000Z', runId: 'dlg-r3', botId: 'bot-3', botName: 'Agent 3', kind: 'task', text: 'r3 task' },
+        { seq: 2, at: '2026-12-03T04:00:07.000Z', runId: 'dlg-r3', botId: 'bot-3', botName: 'Agent 3', kind: 'tool_end', toolName: 'rg', text: 'rg: done' },
+      ],
+    };
+
+    const bridge: McpAppBridge = {
+      async connect() {},
+      getHostCapabilities: () => ({ serverTools: {} }),
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      async callServerTool({ name, arguments: args }) {
+        if (name === 'bots_list') return jsonRes({ bots: [] });
+        if (name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (name === 'bots_run_events') {
+          const cursors = ((args as { afterSeqByRun?: Record<string, number> } | undefined)?.afterSeqByRun) ?? {};
+          return jsonRes({
+            rootRunId: 'dlg-r1',
+            streams: ['dlg-r1', 'dlg-r2', 'dlg-r3'].map((runId) => {
+              const after = cursors[runId] ?? 0;
+              const all = eventsByRun[runId];
+              const delta = all.filter((ev) => ev.seq > after);
+              return { runId, events: delta, nextSeq: all[all.length - 1]?.seq ?? 0, hasMore: false };
+            }),
+          });
+        }
+        const runs: BotRunRecord[] = [
+          makeRun(1, 'running', '2026-12-03T04:00:10.000Z'),
+          makeRun(2, 'running', '2026-12-03T04:00:11.000Z'),
+          makeRun(3, 'cancelled', '2026-12-03T04:00:12.000Z'),
+        ];
+        const trees = buildRunTrees(runs);
+        return jsonRes({ projects: summarizeProjects(trees), trees, runs });
+      },
+    };
+    const doc = Object.assign(new FakeDocument(), {
+      createElementNS: (_ns: string, tag: string) => doc.createElement(tag),
+    });
+    const root = doc.createElement('div');
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+    try {
+      await settle();
+      const getOrder = () =>
+        root.findAll((el) => el.className.startsWith('flow-telemetry-card')).map((el) => el.getAttribute('data-run-id'));
+      assert.deepEqual(getOrder(), ['dlg-r1', 'dlg-r2', 'dlg-r3']);
+
+      // Switching from 'all' to 'dialogue' re-baselines signatures without a spurious swap.
+      root.querySelector('[data-live-focus="stream-mode:dialogue"]')!.click();
+      assert.deepEqual(getOrder(), ['dlg-r1', 'dlg-r2', 'dlg-r3']);
+
+      // In dialogue mode, tool_start / tool_end / thinking events must NOT swap cards.
+      eventsByRun['dlg-r2'].push(
+        { seq: 3, at: '2026-12-03T04:01:01.000Z', runId: 'dlg-r2', botId: 'bot-2', botName: 'Agent 2', kind: 'tool_start', toolName: 'bash', text: 'bash: ls' },
+        { seq: 4, at: '2026-12-03T04:01:02.000Z', runId: 'dlg-r2', botId: 'bot-2', botName: 'Agent 2', kind: 'tool_end', toolName: 'bash', text: 'bash: ok' },
+        { seq: 5, at: '2026-12-03T04:01:03.000Z', runId: 'dlg-r2', botId: 'bot-2', botName: 'Agent 2', kind: 'thinking', text: 'analyzing' },
+      );
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['dlg-r1', 'dlg-r2', 'dlg-r3']);
+
+      // Visible dialogue events (message, error, handoff) DO immediately promote that agent to slot 01.
+      eventsByRun['dlg-r2'].push(
+        { seq: 6, at: '2026-12-03T04:01:10.000Z', runId: 'dlg-r2', botId: 'bot-2', botName: 'Agent 2', kind: 'message', text: 'visible reply' },
+      );
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['dlg-r2', 'dlg-r1', 'dlg-r3']);
+
+      eventsByRun['dlg-r3'].push(
+        { seq: 3, at: '2026-12-03T04:01:15.000Z', runId: 'dlg-r3', botId: 'bot-3', botName: 'Agent 3', kind: 'error', text: 'fatal err' },
+      );
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['dlg-r3', 'dlg-r2', 'dlg-r1']);
+
+      eventsByRun['dlg-r1'].push(
+        { seq: 3, at: '2026-12-03T04:01:20.000Z', runId: 'dlg-r1', botId: 'bot-1', botName: 'Agent 1', kind: 'handoff', text: '[done] ok' },
+      );
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['dlg-r1', 'dlg-r3', 'dlg-r2']);
+
+      // Hidden event emitted in dialogue mode followed by switching back to 'all' must NOT cause a spurious swap on toggle.
+      eventsByRun['dlg-r2'].push(
+        { seq: 7, at: '2026-12-03T04:01:25.000Z', runId: 'dlg-r2', botId: 'bot-2', botName: 'Agent 2', kind: 'tool_start', toolName: 'read_file', text: 'read_file: x' },
+      );
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['dlg-r1', 'dlg-r3', 'dlg-r2']);
+
+      root.querySelector('[data-live-focus="stream-mode:all"]')!.click();
+      assert.deepEqual(getOrder(), ['dlg-r1', 'dlg-r3', 'dlg-r2']);
+
+      // Back in 'all' mode, a new tool_end event DOES promote r2 to slot 01.
+      eventsByRun['dlg-r2'].push(
+        { seq: 8, at: '2026-12-03T04:01:30.000Z', runId: 'dlg-r2', botId: 'bot-2', botName: 'Agent 2', kind: 'tool_end', toolName: 'read_file', text: 'read_file: done' },
+      );
+      t.mock.timers.tick(2_000);
+      await settle();
+      assert.deepEqual(getOrder(), ['dlg-r2', 'dlg-r1', 'dlg-r3']);
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+    }
+  });
+
+  it('syncs pluginEnabled from bots_run_history polling in live view when another conversation toggles the switch', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const settle = async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+
+    let externalPluginEnabled = true;
+    const doc = new FakeDocument();
+    const root = doc.createElement('div');
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({}),
+      getHostCapabilities: () => ({}),
+      callServerTool: async (params) => {
+        if (params.name === 'bots_list') {
+          return jsonRes({
+            bots: [],
+            pluginEnabled: externalPluginEnabled,
+            buildId: 'b-live-sync',
+            uiBuildId: 'u-live-sync',
+          });
+        }
+        if (params.name === 'bots_check_health') return jsonRes({ statuses: makeFakeHealth() });
+        if (params.name === 'bots_run_history') {
+          return jsonRes({
+            runs: [],
+            projects: [],
+            trees: [],
+            pluginEnabled: externalPluginEnabled,
+          });
+        }
+        return jsonRes({});
+      },
+    };
+
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+    try {
+      await settle();
+      const toggleBtn = () => root.querySelector('[data-action="toggle-plugin"]');
+      assert.equal(toggleBtn()?.getAttribute('aria-checked'), 'true');
+      assert.ok(!root.textContent.includes('已停用'));
+
+      externalPluginEnabled = false;
+      t.mock.timers.tick(4_000);
+      await settle();
+
+      assert.equal(toggleBtn()?.getAttribute('aria-checked'), 'false');
+      assert.match(root.textContent, /已停用/);
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+    }
+  });
+
+  it('syncs pluginEnabled on visibilitychange and window focus in non-live views and unbinds focus listener on teardown', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const settle = async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+
+    let externalPluginEnabled = true;
+    let botsListCalls = 0;
+    const windowListeners = new Map<string, Set<() => void>>();
+    const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: {
+        addEventListener: (type: string, cb: () => void) => {
+          const set = windowListeners.get(type) ?? new Set();
+          set.add(cb);
+          windowListeners.set(type, set);
+        },
+        removeEventListener: (type: string, cb: () => void) => {
+          windowListeners.get(type)?.delete(cb);
+        },
+      },
+    });
+
+    const doc = Object.assign(new FakeDocument(), { hidden: false });
+    const root = doc.createElement('div');
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({}),
+      getHostCapabilities: () => ({}),
+      callServerTool: async (params) => {
+        if (params.name === 'bots_list') {
+          botsListCalls += 1;
+          return jsonRes({
+            bots: [],
+            pluginEnabled: externalPluginEnabled,
+            buildId: 'b-fg-sync',
+            uiBuildId: 'u-fg-sync',
+          });
+        }
+        if (params.name === 'bots_check_health') return jsonRes({ statuses: makeFakeHealth() });
+        if (params.name === 'bots_run_history') return jsonRes({ runs: [], projects: [], trees: [] });
+        return jsonRes({});
+      },
+    };
+
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
+    try {
+      await settle();
+      const toggleBtn = () => root.querySelector('[data-action="toggle-plugin"]');
+      assert.equal(toggleBtn()?.getAttribute('aria-checked'), 'true');
+      assert.equal(windowListeners.get('focus')?.size, 1);
+
+      // 1. Another conversation disables the plugin; returning via visibilitychange syncs bots view
+      externalPluginEnabled = false;
+      doc.hidden = false;
+      doc.dispatch('visibilitychange');
+      await settle();
+      assert.equal(toggleBtn()?.getAttribute('aria-checked'), 'false');
+      assert.match(root.textContent, /已停用/);
+
+      // 2. Immediate duplicate focus within 500ms throttle does not double-fetch bots_list
+      const callsAfterVis = botsListCalls;
+      for (const cb of windowListeners.get('focus') ?? []) cb();
+      await settle();
+      assert.equal(botsListCalls, callsAfterVis);
+
+      // 3. After throttle window, another conversation re-enables; window focus restores enabled state
+      externalPluginEnabled = true;
+      t.mock.timers.tick(600);
+      for (const cb of windowListeners.get('focus') ?? []) cb();
+      await settle();
+      assert.equal(toggleBtn()?.getAttribute('aria-checked'), 'true');
+      assert.ok(!root.textContent.includes('已停用'));
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+      assert.equal(windowListeners.get('focus')?.size ?? 0, 0);
+      if (hadWindow) {
+        Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: prevWindow });
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
+  });
+
+  it('unpins and resumes auto-follow on blank canvas click, window blur, and deferred mount scroll', async (t) => {
+    const settle = async () => {
+      for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    };
+    const windowListeners = new Map<string, Set<() => void>>();
+    const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const hadRaf = Object.prototype.hasOwnProperty.call(globalThis, 'requestAnimationFrame');
+    const prevRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    const hadCancelRaf = Object.prototype.hasOwnProperty.call(globalThis, 'cancelAnimationFrame');
+    const prevCancelRaf = (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+
+    const rafQueue: Array<{ id: number; cb: () => void }> = [];
+    let nextRafId = 1;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: {
+        addEventListener: (type: string, cb: () => void) => {
+          const set = windowListeners.get(type) ?? new Set();
+          set.add(cb);
+          windowListeners.set(type, set);
+        },
+        removeEventListener: (type: string, cb: () => void) => {
+          windowListeners.get(type)?.delete(cb);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {
+      configurable: true,
+      writable: true,
+      value: (cb: () => void) => {
+        const id = nextRafId++;
+        rafQueue.push({ id, cb });
+        return id;
+      },
+    });
+    Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+      configurable: true,
+      writable: true,
+      value: (id: number) => {
+        const idx = rafQueue.findIndex((item) => item.id === id);
+        if (idx >= 0) rafQueue.splice(idx, 1);
+      },
+    });
+
+    const runs: BotRunRecord[] = [
+      {
+        runId: 'run-web',
+        rootRunId: 'run-web',
+        slotId: 'slot-web',
+        botId: 'web',
+        botName: 'web端开发',
+        agent: 'antigravity',
+        permissionMode: 'full',
+        cwd: '/tmp/ws',
+        projectId: '/tmp/ws',
+        task: 'UI task',
+        status: 'completed',
+        exitCode: 0,
+        output: 'done',
+        commandPreview: 'agy',
+        startedAt: '2026-12-03T07:35:00.000Z',
+        telemetry: { throughSeq: 2, totalToolCalls: 1, tools: [] },
+      },
+      {
+        runId: 'run-review',
+        rootRunId: 'run-web',
+        parentRunId: 'run-web',
+        botId: 'code-reviewer',
+        botName: '代码评审专家',
+        agent: 'antigravity',
+        permissionMode: 'plan',
+        cwd: '/tmp/ws',
+        projectId: '/tmp/ws',
+        task: 'Review task',
+        status: 'running',
+        exitCode: null,
+        output: '',
+        commandPreview: 'agy',
+        startedAt: '2026-12-03T07:36:00.000Z',
+        telemetry: { throughSeq: 1, totalToolCalls: 0, tools: [] },
+      },
+    ];
+    const trees = buildRunTrees(runs);
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      getHostCapabilities: () => ({ serverTools: {} }),
+      callServerTool: async ({ name }) => {
+        if (name === 'bots_list') return jsonRes({ bots: [], pluginEnabled: true });
+        if (name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (name === 'bots_run_events') {
+          return jsonRes({
+            rootRunId: 'run-web',
+            streams: [
+              {
+                runId: 'run-web',
+                events: [
+                  { seq: 1, at: '2026-12-03T07:35:01.000Z', runId: 'run-web', botId: 'web', botName: 'web端开发', kind: 'task', text: 'start web' },
+                  { seq: 2, at: '2026-12-03T07:35:10.000Z', runId: 'run-web', botId: 'web', botName: 'web端开发', kind: 'message', text: 'done web' },
+                ],
+                nextSeq: 2,
+                hasMore: false,
+              },
+              {
+                runId: 'run-review',
+                events: [
+                  { seq: 1, at: '2026-12-03T07:36:05.000Z', runId: 'run-review', botId: 'code-reviewer', botName: '代码评审专家', kind: 'message', text: 'reviewing latest' },
+                ],
+                nextSeq: 1,
+                hasMore: false,
+              },
+            ],
+          });
+        }
+        return jsonRes({ projects: summarizeProjects(trees), trees, runs });
+      },
+    };
+
+    const doc = new FakeDocument();
+    const root = doc.createElement('div');
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+    try {
+      await waitFor(() => Boolean(root.querySelector('.flow-stream-viewport')), 'stream viewport mounted');
+      await settle();
+
+      const vp = root.querySelector('.flow-stream-viewport')! as FakeElement & {
+        scrollHeight: number;
+        clientHeight: number;
+        scrollTop: number;
+      };
+      const autoBtn = () => root.querySelector('[data-live-focus="stream-autofollow"]');
+      const findWebCard = () =>
+        root.findOne((el) => el.className.includes('flow-telemetry-card') && el.getAttribute('data-run-id') === 'run-web');
+      const scroller = root.querySelector('.flow-scroll')!;
+      const term = root.querySelector('.flow-terminal')!;
+
+      // 1. Detached initial mount queued rAF scroll; zero-size scroll event does not pause auto-follow
+      vp.scrollHeight = 0;
+      vp.clientHeight = 0;
+      vp.scrollTop = 0;
+      vp.dispatch('scroll');
+      assert.equal(autoBtn()?.getAttribute('aria-pressed'), 'true');
+
+      vp.scrollHeight = 1200;
+      vp.clientHeight = 300;
+      while (rafQueue.length > 0) rafQueue.shift()!.cb();
+      assert.equal(vp.scrollTop, 1200);
+      assert.equal(autoBtn()?.getAttribute('aria-pressed'), 'true');
+
+      // 2. Pin web card, scroll up to pause auto-follow, then click blank topology canvas -> unpins + resumes auto-follow to bottom
+      findWebCard()!.click();
+      assert.equal(findWebCard()!.getAttribute('data-spotlight-locked'), 'true');
+      assert.equal(root.querySelectorAll('.flow-terminal-row').length, 2);
+
+      vp.scrollTop = 0;
+      vp.dispatch('scroll');
+      assert.equal(autoBtn()?.getAttribute('aria-pressed'), 'false');
+
+      doc.dispatch('click', { target: scroller });
+      assert.equal(findWebCard()!.getAttribute('data-spotlight-locked'), 'false');
+      assert.equal(root.querySelectorAll('.flow-terminal-row').length, 3);
+      assert.equal(autoBtn()?.getAttribute('aria-pressed'), 'true');
+      assert.equal(vp.scrollTop, 1200);
+
+      // 3. Clicking auto-follow button calls stopPropagation and stays paused; clicking inside .flow-stream-controls also stays paused
+      let stopped = false;
+      autoBtn()!.dispatch('click', { stopPropagation: () => { stopped = true; } });
+      assert.equal(stopped, true);
+      const streamControlsTarget = {
+        closest: (sel: string) => (sel === '.flow-stream-controls' || sel === '.flow-terminal' ? term : null),
+      };
+      doc.dispatch('click', { target: streamControlsTarget });
+      assert.equal(autoBtn()?.getAttribute('aria-pressed'), 'false');
+
+      // Clicking inside terminal keeps paused; clicking blank canvas resumes auto-follow
+      const termTarget = {
+        closest: (sel: string) => (sel === '.flow-terminal' ? term : null),
+      };
+      doc.dispatch('click', { target: termTarget });
+      assert.equal(autoBtn()?.getAttribute('aria-pressed'), 'false');
+      doc.dispatch('click', { target: scroller });
+      assert.equal(autoBtn()?.getAttribute('aria-pressed'), 'true');
+      assert.equal(vp.scrollTop, 1200);
+
+      // 4. Window blur (clicking external pane) unpins & resumes auto-follow, unless hot-swap popover form is open
+      findWebCard()!.click();
+      vp.scrollTop = 0;
+      vp.dispatch('scroll');
+      assert.equal(findWebCard()!.getAttribute('data-spotlight-locked'), 'true');
+      assert.equal(autoBtn()?.getAttribute('aria-pressed'), 'false');
+      for (const cb of windowListeners.get('blur') ?? []) cb();
+      assert.equal(findWebCard()!.getAttribute('data-spotlight-locked'), 'false');
+      assert.equal(autoBtn()?.getAttribute('aria-pressed'), 'true');
+      assert.equal(vp.scrollTop, 1200);
+
+      // Open topology node popover -> open hot-swap inline form -> window blur must keep it open
+      const webNodeCard = root.findOne((el) => el.className.includes('flow-node-card') && el.getAttribute('data-run-id') === 'run-web')!;
+      webNodeCard.click();
+      const hotSwapTrigger = root.querySelector('[data-action="open-hotswap"]');
+      assert.ok(hotSwapTrigger, 'hot-swap button rendered in popover');
+      hotSwapTrigger!.click();
+      assert.ok(root.querySelector('[data-action="hotswap-task"]'), 'hot-swap form opened');
+      for (const cb of windowListeners.get('blur') ?? []) cb();
+      assert.ok(root.querySelector('[data-action="hotswap-task"]'), 'hot-swap form preserved on window blur');
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+      assert.equal(windowListeners.get('blur')?.size ?? 0, 0);
+      if (hadWindow) {
+        Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: prevWindow });
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+      if (hadRaf) {
+        Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, writable: true, value: prevRaf });
+      } else {
+        delete (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+      }
+      if (hadCancelRaf) {
+        Object.defineProperty(globalThis, 'cancelAnimationFrame', { configurable: true, writable: true, value: prevCancelRaf });
+      } else {
+        delete (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+      }
+    }
+  });
+
+  it('distinguishes abnormal terminal tool status from ok/running and renders semantic telemetry status pills in zh & en', async () => {
+    const bots = [
+      {
+        id: 'codex-ops',
+        name: 'Worker',
+        agent: 'codex',
+        permissionMode: 'full',
+        routingPrompt: 'Worker',
+        enabled: true,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ];
+    const mkRun = (
+      runId: string,
+      status: BotRunRecord['status'],
+      tool: { name: string; count: number; running: number; errors: number },
+      extra: Partial<BotRunRecord> = {},
+    ): BotRunRecord => ({
+      runId,
+      rootRunId: 'run-tel-root',
+      ...(runId === 'run-tel-root' ? {} : { parentRunId: 'run-tel-root' }),
+      botId: 'codex-ops',
+      botName: 'Worker',
+      agent: 'codex',
+      permissionMode: 'full',
+      cwd: '/tmp/ws-tel-status',
+      projectId: '/tmp/ws-tel-status',
+      task: `Task ${runId}`,
+      status,
+      exitCode: status === 'completed' ? 0 : null,
+      output: '',
+      commandPreview: 'codex exec',
+      startedAt: '2026-12-01T04:00:00.000Z',
+      ...(status === 'running' ? {} : { finishedAt: '2026-12-01T04:00:10.000Z' }),
+      telemetry: {
+        steps: { value: 2, unit: 'step' },
+        tools: [tool],
+        totalToolCalls: tool.count,
+        throughSeq: 4,
+      },
+      ...extra,
+    });
+
+    const runs: BotRunRecord[] = [
+      mkRun('run-tel-root', 'completed', { name: 'read_file', count: 2, running: 0, errors: 0 }),
+      mkRun('run-tel-completed-stale', 'completed', { name: 'read_file', count: 2, running: 1, errors: 0 }),
+      mkRun('run-tel-running', 'running', { name: 'read_file', count: 1, running: 0, errors: 0 }),
+      mkRun('run-tel-cancelled', 'cancelled', { name: 'bash', count: 3, running: 1, errors: 0 }),
+      mkRun('run-tel-superseded', 'cancelled', { name: 'bash', count: 1, running: 0, errors: 0 }, { supersededByRunId: 'run-tel-root' }),
+      mkRun('run-tel-failed', 'failed', { name: 'bash', count: 2, running: 0, errors: 0 }),
+      mkRun('run-tel-timeout', 'timeout', { name: 'bash', count: 2, running: 1, errors: 0 }),
+      mkRun('run-tel-denied', 'denied', { name: 'bash', count: 1, running: 0, errors: 0 }),
+      mkRun('run-tel-failed-err', 'failed', { name: 'bash', count: 2, running: 1, errors: 2 }),
+    ];
+
+    const mountWithLocale = async (locale: 'zh' | 'en') => {
+      const bridge: McpAppBridge = {
+        async connect() {},
+        getHostCapabilities: () => ({ serverTools: {} }),
+        getHostContext: () => ({ theme: 'light', locale }),
+        async callServerTool({ name }) {
+          if (name === 'bots_list') return jsonRes({ bots, pluginEnabled: true, buildId: 'b1', uiBuildId: 'u1' });
+          if (name === 'bots_check_health') return jsonRes({ statuses: [] });
+          if (name === 'bots_run_events') return jsonRes({ rootRunId: 'run-tel-root', streams: [] });
+          const trees = buildRunTrees(runs);
+          return jsonRes({ projects: summarizeProjects(trees), trees, runs });
+        },
+      };
+      const doc = new FakeDocument();
+      const root = doc.createElement('div');
+      await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: locale });
+      await waitFor(() => Boolean(root.findOne((e) => e.className.startsWith('flow-telemetry-card') && e.getAttribute('data-run-id') === 'run-tel-failed-err')), `${locale} cards mounted`);
+      return { root, bridge };
+    };
+
+    const cardFor = (root: FakeElement, runId: string) =>
+      root.findOne((e) => e.className.startsWith('flow-telemetry-card') && e.getAttribute('data-run-id') === runId)!;
+
+    // zh assertions
+    const zh = await mountWithLocale('zh');
+    try {
+      const abnormalCases: Array<[string, BotRunRecord['status'], string]> = [
+        ['run-tel-cancelled', 'cancelled', '已取消'],
+        ['run-tel-superseded', 'cancelled', '已取消 · 已热替换'],
+        ['run-tel-failed', 'failed', '失败'],
+        ['run-tel-timeout', 'timeout', '超时'],
+        ['run-tel-denied', 'denied', '已拒绝'],
+      ];
+      for (const [runId, status, label] of abnormalCases) {
+        const card = cardFor(zh.root, runId);
+        const toolStatus = card.querySelector('.tc-tools-status')!;
+        assert.ok(toolStatus.className.includes('is-muted'), `${runId} should use is-muted`);
+        assert.ok(!toolStatus.className.includes('is-ok'), `${runId} must not use is-ok`);
+        assert.ok(!toolStatus.className.includes('is-running'), `${runId} must not use is-running`);
+        assert.equal(toolStatus.textContent, '工具无报错');
+        assert.notEqual(toolStatus.textContent, '全部成功');
+        const pill = card.querySelector('.tc-status-pill');
+        assert.ok(pill, `${runId} status pill missing`);
+        assert.ok(pill!.className.includes(`flow-status-${status}`), `${runId} status pill missing flow-status-${status}`);
+        assert.equal(pill!.textContent, label);
+        assert.equal(pill!.getAttribute('title'), label);
+      }
+      const cancelledDot = cardFor(zh.root, 'run-tel-cancelled').querySelector('.tc-dot');
+      assert.ok(cancelledDot && cancelledDot.className.includes('flow-status-cancelled'));
+
+      const failedErrCard = cardFor(zh.root, 'run-tel-failed-err');
+      const failedErrStatus = failedErrCard.querySelector('.tc-tools-status')!;
+      assert.ok(failedErrStatus.className.includes('is-error'));
+      assert.ok(!failedErrStatus.className.includes('is-running'));
+      assert.equal(failedErrStatus.textContent, '2 次异常');
+      const failedErrPill = failedErrCard.querySelector('.tc-status-pill');
+      assert.ok(failedErrPill && failedErrPill.className.includes('flow-status-failed'));
+      assert.equal(failedErrPill!.getAttribute('title'), '失败');
+
+      for (const [runId, status, label] of [
+        ['run-tel-root', 'completed', '已完成'],
+        ['run-tel-completed-stale', 'completed', '已完成'],
+        ['run-tel-running', 'running', '运行中'],
+      ] as const) {
+        const card = cardFor(zh.root, runId);
+        const toolStatus = card.querySelector('.tc-tools-status')!;
+        assert.ok(toolStatus.className.includes('is-ok'), `${runId} should use is-ok`);
+        assert.ok(!toolStatus.className.includes('is-running'), `${runId} must not use is-running`);
+        assert.equal(toolStatus.textContent, '全部成功');
+        const pill = card.querySelector('.tc-status-pill');
+        assert.ok(pill && pill.className.includes(`flow-status-${status}`));
+        assert.equal(pill!.textContent, label);
+        assert.equal(pill!.getAttribute('title'), label);
+      }
+
+      // Expanded tool chips on terminal runs must never show running dot/class even with stale tool.running > 0
+      cardFor(zh.root, 'run-tel-timeout').querySelector('[data-action="toggle-tools"]')!.click();
+      const timeoutChip = cardFor(zh.root, 'run-tel-timeout').querySelector('.tc-tool-chip')!;
+      assert.ok(timeoutChip, 'timeout expanded tool chip missing');
+      assert.ok(!timeoutChip.className.includes('is-running'));
+      assert.ok(!timeoutChip.className.includes('is-error'));
+      assert.ok(!timeoutChip.textContent.startsWith('● '));
+
+      cardFor(zh.root, 'run-tel-failed-err').querySelector('[data-action="toggle-tools"]')!.click();
+      const failedErrChip = cardFor(zh.root, 'run-tel-failed-err').querySelector('.tc-tool-chip')!;
+      assert.ok(failedErrChip, 'failed-err expanded tool chip missing');
+      assert.ok(failedErrChip.className.includes('is-error'));
+      assert.ok(!failedErrChip.className.includes('is-running'));
+      assert.ok(!failedErrChip.textContent.startsWith('● '));
+
+      cardFor(zh.root, 'run-tel-completed-stale').querySelector('[data-action="toggle-tools"]')!.click();
+      const completedStaleChip = cardFor(zh.root, 'run-tel-completed-stale').querySelector('.tc-tool-chip')!;
+      assert.ok(completedStaleChip, 'completed-stale expanded tool chip missing');
+      assert.ok(!completedStaleChip.className.includes('is-running'));
+      assert.ok(!completedStaleChip.textContent.startsWith('● '));
+    } finally {
+      zh.bridge.onteardown?.({} as never, {} as never);
+    }
+
+    // en assertions
+    const en = await mountWithLocale('en');
+    try {
+      const cancelledStatus = cardFor(en.root, 'run-tel-cancelled').querySelector('.tc-tools-status')!;
+      assert.ok(cancelledStatus.className.includes('is-muted'));
+      assert.equal(cancelledStatus.textContent, 'No tool errors');
+
+      const completedStatus = cardFor(en.root, 'run-tel-root').querySelector('.tc-tools-status')!;
+      assert.ok(completedStatus.className.includes('is-ok'));
+      assert.equal(completedStatus.textContent, 'All succeeded');
+
+      const completedStaleStatus = cardFor(en.root, 'run-tel-completed-stale').querySelector('.tc-tools-status')!;
+      assert.ok(completedStaleStatus.className.includes('is-ok'));
+      assert.ok(!completedStaleStatus.className.includes('is-running'));
+      assert.equal(completedStaleStatus.textContent, 'All succeeded');
+
+      const enSupersededPill = cardFor(en.root, 'run-tel-superseded').querySelector('.tc-status-pill')!;
+      assert.equal(enSupersededPill.getAttribute('title'), enSupersededPill.textContent);
+    } finally {
+      en.bridge.onteardown?.({} as never, {} as never);
+    }
+  });
+
+  it('supports adding, validating, saving cross-engine extraModels and rendering multi-model bot badges', async () => {
+    const doc = new FakeDocument();
+    const root = doc.createElement('div');
+    const savedPayloads: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const currentBots: BotConfig[] = [
+      {
+        id: 'reviewer',
+        name: '代码评审',
+        agent: 'antigravity',
+        model: 'gemini-4-carbon-high',
+        extraModels: [{ agent: 'codex', model: 'gpt-6.1-terra', reasoningEffort: 'high' }],
+        routingPrompt: 'Review code',
+        permissionMode: 'plan',
+        enabled: true,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ];
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      getHostCapabilities: () => undefined,
+      callServerTool: async ({ name, arguments: args }) => {
+        if (name === 'bots_list') {
+          return jsonRes({ bots: currentBots, pluginEnabled: true, locale: 'zh' });
+        }
+        if (name === 'bots_run_history') return jsonRes({ runs: [], projects: [], trees: [] });
+        if (name === 'bots_check_health') return jsonRes({ statuses: makeFakeHealth() });
+        if (name === 'bots_agent_options') {
+          const ag = (args?.agent as string) || 'antigravity';
+          return jsonRes({
+            catalogs: [
+              {
+                agent: ag,
+                source: 'mock',
+                models: [{ id: `${ag}-m1`, label: `${ag}-m1` }],
+                supportsReasoningEffort: true,
+                defaultReasoningEfforts: ['medium', 'high', 'xhigh'],
+                supportsSpeedMode: false,
+              },
+            ],
+          });
+        }
+        if (name === 'bots_update') {
+          savedPayloads.push({ tool: name, args: (args ?? {}) as Record<string, unknown> });
+          return jsonRes({ bot: { ...currentBots[0], ...(args ?? {}) } });
+        }
+        return jsonRes({});
+      },
+    };
+
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
+    await flushMicrotasks();
+
+    // Card renders multi-model badge and summary
+    const card = root.querySelector('[data-bot-id="reviewer"]');
+    assert.ok(card);
+    assert.match(card!.textContent, /\+1 模型/);
+    assert.match(card!.textContent, /codex\/gpt-6\.1-terra/);
+
+    // Open edit modal -> extraModels row appears
+    card!.querySelector('[data-action="edit-bot"]')!.click();
+    await waitFor(() => Boolean(root.querySelector('[data-role="bot-form"]')));
+
+    // Add a second extra model row and test duplicate rejection against row 0
+    root.querySelector('[data-action="add-extra-model"]')!.click();
+    await flushMicrotasks();
+    const extraAgent1 = root.querySelector('[name="extraModelAgent_1"]')!;
+    extraAgent1.value = 'codex';
+    extraAgent1.dispatch('change');
+    await flushMicrotasks();
+    const extraInput1 = root.querySelector('[name="extraModel_1"]')!;
+    extraInput1.value = 'gpt-6.1-terra';
+    extraInput1.dispatch('input');
+    const extraEffort1 = root.querySelector('[name="extraModelEffort_1"]')!;
+    extraEffort1.value = 'high';
+    extraEffort1.dispatch('change');
+
+    root.querySelector('[data-role="bot-form"]')!.dispatch('submit');
+    await flushMicrotasks();
+    assert.match(root.querySelector('[data-role="bot-form"]')!.textContent, /存在重复的模型配置/);
+    assert.equal(savedPayloads.length, 0);
+
+    // Fix model name to distinct model, set speedMode on codex row, and submit
+    root.querySelector('[name="extraModel_1"]')!.value = 'gpt-6.2-sol';
+    root.querySelector('[name="extraModel_1"]')!.dispatch('input');
+    const extraSpeed1 = root.querySelector('[name="extraModelSpeed_1"]')!;
+    extraSpeed1.value = 'priority';
+    extraSpeed1.dispatch('input');
+    root.querySelector('[data-role="bot-form"]')!.dispatch('submit');
+    await waitFor(() => savedPayloads.length === 1);
+    const sentExtra = savedPayloads[0].args.extraModels as Array<{ agent: string; model?: string; speedMode?: string }>;
+    assert.equal(sentExtra.length, 2);
+    assert.equal(sentExtra[1].model, 'gpt-6.2-sol');
+    assert.equal(sentExtra[1].speedMode, 'priority');
+
+    bridge.onteardown?.({} as never, {} as never);
+  });
+
+  it('long-polls active multi-model Quick Test runId without tight-looping and settles cleanly', async () => {
+    const doc = new FakeDocument();
+    const root = doc.createElement('div');
+    const historyCalls: Array<Record<string, unknown>> = [];
+    let pollStep = 0;
+    const bots: BotConfig[] = [
+      {
+        id: 'reviewer',
+        name: '代码评审',
+        agent: 'pi',
+        model: 'm1',
+        extraModels: [{ agent: 'codex', model: 'm2' }],
+        routingPrompt: 'Review',
+        permissionMode: 'plan',
+        enabled: true,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ];
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      getHostCapabilities: () => undefined,
+      callServerTool: async ({ name, arguments: args }) => {
+        if (name === 'bots_list') return jsonRes({ bots, pluginEnabled: true, locale: 'zh' });
+        if (name === 'bots_check_health') return jsonRes({ statuses: makeFakeHealth() });
+        if (name === 'bots_test_dispatch') {
+          return jsonRes({
+            multiModel: true,
+            multiModelGroupId: 'grp-qt-1',
+            multiModelTaskHash: 'hash-qt',
+            botId: 'reviewer',
+            botName: '代码评审',
+            permissionMode: 'plan',
+            status: 'running',
+            skipMerge: false,
+            runIds: ['qt-r1', 'qt-r2'],
+            summary: { total: 2, running: 2, completed: 0, failed: 0, denied: 0 },
+            output: 'running',
+            runs: [
+              { runId: 'qt-r1', botId: 'reviewer', agent: 'pi', modelProfileKey: 'pi:m1', permissionMode: 'plan', status: 'running', exitCode: null, output: '', durationMs: 0 },
+              { runId: 'qt-r2', botId: 'reviewer', agent: 'codex', modelProfileKey: 'codex:m2', permissionMode: 'plan', status: 'running', exitCode: null, output: '', durationMs: 0 },
+            ],
+          });
+        }
+        if (name === 'bots_run_history') {
+          const payload = (args ?? {}) as Record<string, unknown>;
+          historyCalls.push(payload);
+          if (payload.runId === 'qt-r1') {
+            pollStep += 1;
+            return jsonRes({ runs: [{ runId: 'qt-r1', status: 'completed', output: 'pi ok' }] });
+          }
+          if (payload.rootRunId === 'grp-qt-1') {
+            return jsonRes({
+              runs: [
+                { runId: 'qt-r1', botId: 'reviewer', agent: 'pi', status: 'completed', exitCode: 0, output: 'pi ok', durationMs: 50 },
+                { runId: 'qt-r2', botId: 'reviewer', agent: 'codex', status: 'completed', exitCode: 0, output: 'codex ok', durationMs: 80 },
+              ],
+            });
+          }
+          return jsonRes({ runs: [], projects: [], trees: [] });
+        }
+        return jsonRes({});
+      },
+    };
+
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
+    await flushMicrotasks();
+
+    root.querySelector('[data-action="test-bot"]')!.click();
+    await flushMicrotasks();
+    const mmCheck = root.querySelector('[name="testMultiModel"]')!;
+    mmCheck.checked = true;
+    mmCheck.dispatch('change');
+    const taskEl = root.querySelector('[name="testTask"]')!;
+    taskEl.value = 'Check auth';
+    taskEl.dispatch('input');
+    root.querySelector('[data-role="test-form"]')!.dispatch('submit');
+
+    await waitFor(() => root.querySelector('[data-role="test-form"]')!.textContent.includes('codex ok'));
+    assert.ok(historyCalls.some((c) => c.runId === 'qt-r1' && c.waitMs === 4000));
+    assert.ok(historyCalls.length <= 4, `expected <= 4 history polls, got ${historyCalls.length}`);
+    assert.equal(pollStep, 1);
+
+    bridge.onteardown?.({} as never, {} as never);
+  });
+
+  it('replaces all native selects across all views, supports searchable extra-model dropdowns with IME guard, and flips above near viewport bottom', async () => {
+    // 1. Direct unit check of positionFloatingPopover geometry (below, bottom-edge flip, modal clip hide)
+    const oldWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { innerWidth: 1000, innerHeight: 700 },
+    });
+    try {
+      const geoDoc = new FakeDocument();
+      const modalBody = geoDoc.createElement('div');
+      modalBody.className = 'modal-body';
+      (modalBody as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+        ({ top: 80, bottom: 620, left: 100, right: 900, width: 800, height: 540 } as DOMRect);
+
+      const trigger = geoDoc.createElement('button');
+      let triggerRect = { top: 200, bottom: 236, left: 140, right: 420, width: 280, height: 36 } as DOMRect;
+      (trigger as unknown as { getBoundingClientRect: () => DOMRect; closest: (s: string) => unknown }).getBoundingClientRect = () => triggerRect;
+      (trigger as unknown as { closest: (s: string) => unknown }).closest = (s: string) => (s.includes('.modal-body') ? modalBody : null);
+
+      const menu = geoDoc.createElement('div');
+      menu.scrollHeight = 180;
+
+      // Case A: plenty of space below -> places strictly below trigger with 6px gap (zero occlusion)
+      const sideBelow = positionFloatingPopover(trigger as unknown as HTMLElement, menu as unknown as HTMLElement);
+      assert.equal(sideBelow, 'bottom');
+      assert.equal(menu.getAttribute('data-placement'), 'bottom');
+      assert.equal(menu.style.top, '242px'); // 236 + 6
+
+      // Case B: near bottom of viewport -> flips above trigger with 6px gap (zero occlusion)
+      triggerRect = { top: 560, bottom: 596, left: 140, right: 420, width: 280, height: 36 } as DOMRect;
+      const sideAbove = positionFloatingPopover(trigger as unknown as HTMLElement, menu as unknown as HTMLElement);
+      assert.equal(sideAbove, 'top');
+      assert.equal(menu.getAttribute('data-placement'), 'top');
+      assert.equal(menu.style.top, '374px'); // 560 - 6 - 180 -> bottom edge = 554 <= 560
+
+      // Case B2: list shrinks during search while preferredSide='top' -> stays on 'top' without jumping below
+      menu.scrollHeight = 64;
+      const sideLockedTop = positionFloatingPopover(trigger as unknown as HTMLElement, menu as unknown as HTMLElement, {
+        preferredSide: 'top',
+      });
+      assert.equal(sideLockedTop, 'top');
+      assert.equal(menu.style.top, '490px'); // 560 - 6 - 64 -> bottom edge = 554 <= 560
+      menu.scrollHeight = 180;
+
+      // Case C: scrolled outside modal-body -> returns 'hidden' so caller auto-closes
+      triggerRect = { top: 640, bottom: 676, left: 140, right: 420, width: 280, height: 36 } as DOMRect;
+      const sideClipped = positionFloatingPopover(trigger as unknown as HTMLElement, menu as unknown as HTMLElement);
+      assert.equal(sideClipped, 'hidden');
+
+      // Case D: scrolled outside .flow-node-popover -> returns 'hidden'
+      (trigger as unknown as { closest: (s: string) => unknown }).closest = (s: string) =>
+        s.includes('.flow-node-popover') ? modalBody : null;
+      const sideFlowClipped = positionFloatingPopover(trigger as unknown as HTMLElement, menu as unknown as HTMLElement);
+      assert.equal(sideFlowClipped, 'hidden');
+    } finally {
+      if (oldWinDesc) Object.defineProperty(globalThis, 'window', oldWinDesc);
+      else delete (globalThis as { window?: unknown }).window;
+    }
+
+    // 2. Direct CustomSelect keyboard / single-open / disabled / click-outside check
+    {
+      const csDoc = new FakeDocument();
+      const csRoot = csDoc.createElement('div');
+      const reg = createCustomSelectRegistry();
+      let pickedA = 'a1';
+      let pickedB = 'b1';
+      const selA = createCustomSelect({
+        doc: csDoc as unknown as Document,
+        registry: reg,
+        name: 'selA',
+        value: pickedA,
+        options: [
+          { value: 'a1', label: 'Alpha One' },
+          { value: 'a2', label: 'Alpha Two' },
+          { value: 'a3', label: 'Alpha Three' },
+        ],
+        onChange: (v) => { pickedA = v; },
+      });
+      const selB = createCustomSelect({
+        doc: csDoc as unknown as Document,
+        registry: reg,
+        name: 'selB',
+        value: pickedB,
+        options: [
+          { value: 'b1', label: 'Beta One' },
+          { value: 'b2', label: 'Beta Two' },
+        ],
+        onChange: (v) => { pickedB = v; },
+      });
+      const selDisabled = createCustomSelect({
+        doc: csDoc as unknown as Document,
+        registry: reg,
+        name: 'selDisabled',
+        value: 'x',
+        disabled: true,
+        options: [{ value: 'x', label: 'Disabled Opt' }],
+        onChange: () => { throw new Error('must not fire'); },
+      });
+      csRoot.replaceChildren(
+        selA as unknown as FakeElement,
+        selB as unknown as FakeElement,
+        selDisabled as unknown as FakeElement,
+      );
+
+      // Disabled does not open
+      csRoot.querySelector('[name="selDisabled"]')!.click();
+      assert.equal(csRoot.querySelectorAll('[data-role="custom-select-menu"]').length, 0);
+
+      // ArrowDown opens selA, moves highlight, Enter commits a2
+      const trigA = csRoot.querySelector('[name="selA"]')!;
+      trigA.dispatch('keydown', { key: 'ArrowDown' });
+      assert.equal(csRoot.querySelectorAll('[data-role="custom-select-menu"]').length, 1);
+      trigA.dispatch('keydown', { key: 'ArrowDown' });
+      trigA.dispatch('keydown', { key: 'Enter' });
+      assert.equal(pickedA, 'a2');
+      assert.equal(trigA.value, 'a2');
+      assert.equal(csRoot.querySelectorAll('[data-role="custom-select-menu"]').length, 0);
+
+      // Opening selB while selA is open closes selA (mutual exclusion)
+      trigA.click();
+      assert.equal(csRoot.querySelector('[data-select-name="selA"][data-role="custom-select-menu"]') !== null, true);
+      csRoot.querySelector('[name="selB"]')!.click();
+      assert.equal(csRoot.querySelector('[data-select-name="selA"][data-role="custom-select-menu"]'), null);
+      assert.equal(csRoot.querySelector('[data-select-name="selB"][data-role="custom-select-menu"]') !== null, true);
+      reg.close(false);
+    }
+
+    // 3. Full Manager App integration: zero <select>, searchable extraModelPick_0 + IME guard, Esc keeps dialog open, save & readback
+    const doc = new FakeDocument();
+    const root = doc.createElement('div');
+    const savedCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    let botsState: BotConfig[] = [
+      {
+        id: 'reviewer',
+        name: '代码评审专家',
+        agent: 'antigravity',
+        model: 'gemini-4-carbon-high',
+        extraModels: [{ agent: 'codex', model: 'gpt-6.1-terra', reasoningEffort: 'high' }],
+        routingPrompt: 'Review code',
+        permissionMode: 'plan',
+        enabled: true,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ];
+    const codexCatalog = {
+      agent: 'codex',
+      source: 'models_cache.json',
+      supportsContextWindow: true,
+      supportsReasoningEffort: true,
+      supportsSpeedMode: true,
+      models: [
+        {
+          id: 'gpt-6.1-terra',
+          label: 'gpt-6.1-terra — GPT 6.1 Terra',
+          provider: 'openai',
+          reasoningEfforts: ['medium', 'high'],
+        },
+        {
+          id: 'grok-4.7-fast',
+          label: 'grok-4.7-fast — Grok 4.7 Fast',
+          provider: 'xai',
+          reasoningEfforts: ['low', 'high'],
+          contextWindows: [{ value: '256k', label: '256K' }],
+          speedModes: [{ value: 'priority', label: 'Priority' }],
+        },
+      ],
+    };
+    const agyCatalog = {
+      agent: 'antigravity',
+      source: 'agy models',
+      supportsContextWindow: false,
+      supportsReasoningEffort: true,
+      supportsSpeedMode: false,
+      models: [
+        {
+          id: 'gemini-4-carbon-high',
+          label: 'gemini-4-carbon — Gemini 4 Carbon',
+          provider: 'google',
+          reasoningEfforts: ['medium', 'high'],
+        },
+      ],
+    };
+
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      getHostCapabilities: () => undefined,
+      callServerTool: async ({ name, arguments: args }) => {
+        if (name === 'bots_list') return jsonRes({ bots: botsState, pluginEnabled: true, locale: 'zh' });
+        if (name === 'bots_check_health') return jsonRes({ statuses: makeFakeHealth() });
+        if (name === 'bots_agent_options') {
+          const agent = args?.agent;
+          return jsonRes({ catalogs: [agent === 'codex' ? codexCatalog : agyCatalog] });
+        }
+        if (name === 'bots_run_history') {
+          return jsonRes({
+            runs: [
+              {
+                runId: 'run-1',
+                rootRunId: 'run-1',
+                slotId: 'slot-1',
+                slotEpoch: 1,
+                botId: 'reviewer',
+                botName: '代码评审专家',
+                agent: 'antigravity',
+                permissionMode: 'plan',
+                status: 'failed',
+                task: 'Check',
+                cwd: '/tmp/proj',
+                projectId: '/tmp/proj',
+                startedAt: '2026-12-04T00:00:00.000Z',
+                output: 'ok',
+              },
+            ],
+            projects: [{ projectId: '/tmp/proj', label: 'proj', activeTreeCount: 0, runningCount: 0, abnormalCount: 0, totalTreeCount: 1, lastActivityAt: '2026-12-04T00:00:00.000Z' }],
+            trees: [{ rootRunId: 'run-1', projectId: '/tmp/proj', botId: 'reviewer', botName: '代码评审专家', runningCount: 0, completedCount: 1, abnormalCount: 0, cancelledCount: 0, lastActivityAt: '2026-12-04T00:00:00.000Z', botIds: ['reviewer'] }],
+          });
+        }
+        if (name === 'bots_update') {
+          const payload = (args ?? {}) as Record<string, unknown>;
+          savedCalls.push({ tool: name, args: payload });
+          botsState = botsState.map((b) =>
+            b.id === payload.id
+              ? {
+                  ...b,
+                  permissionMode: (payload.permissionMode as BotConfig['permissionMode']) ?? b.permissionMode,
+                  extraModels: (payload.extraModels as BotConfig['extraModels']) ?? b.extraModels,
+                }
+              : b,
+          );
+          return jsonRes({ bot: botsState[0] });
+        }
+        return jsonRes({});
+      },
+    };
+
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
+    await flushMicrotasks();
+
+    // Open Edit modal
+    root.querySelector('[data-action="edit-bot"]')!.click();
+    await waitFor(
+      () => Boolean(root.querySelector('[name="extraModelPick_0"]')),
+      'extra model searchable dropdown rendered',
+    );
+    assert.equal(root.querySelectorAll('select').length, 0, 'Edit modal must have zero native <select>');
+
+    // Escape closes dropdown only, leaving modal dialog present
+    root.querySelector('[name="permissionMode"]')!.click();
+    assert.ok(root.querySelector('[data-role="custom-select-menu"][data-select-name="permissionMode"]'));
+    doc.dispatch('keydown', { key: 'Escape' });
+    assert.equal(root.querySelector('[data-role="custom-select-menu"]'), null);
+    assert.ok(root.querySelector('[data-role="bot-form"]'), 'Escape on dropdown must keep Edit modal open');
+
+    // Open permissionMode via real click and pick 'ask'
+    root.querySelector('[name="permissionMode"]')!.click();
+    const permMenu = root.querySelector('[data-role="custom-select-menu"][data-select-name="permissionMode"]')!;
+    assert.ok(permMenu);
+    permMenu.querySelector('[data-value="ask"]')!.click();
+    assert.equal(root.querySelector('[name="permissionMode"]')!.value, 'ask');
+
+    // Open extraModelPick_0 and test live typeahead search + IME guard
+    root.querySelector('[name="extraModelPick_0"]')!.click();
+    const extraMenu = root.querySelector('[data-select-name="extraModelPick_0"][data-role="custom-select-menu"]')!;
+    assert.ok(extraMenu, 'Expected extraModelPick_0 menu to open');
+    const extraSearch = extraMenu.querySelector('[data-role="custom-select-search"]')!;
+    assert.ok(extraSearch, 'Expected search input inside extraModelPick_0');
+
+    // Empty search feedback
+    extraSearch.value = 'does-not-exist';
+    extraSearch.dispatch('input');
+    assert.ok(extraMenu.textContent.includes('未找到匹配的模型'));
+
+    // Chinese IME composition protects Enter/Escape
+    extraSearch.dispatch('compositionstart');
+    extraSearch.value = 'grok';
+    const enterDuringIme = extraSearch.dispatch('keydown', { key: 'Enter', isComposing: true });
+    assert.equal(enterDuringIme.defaultPrevented, false);
+    extraSearch.dispatch('compositionend');
+    assert.equal(extraMenu.querySelectorAll('[role="option"]').length, 1);
+
+    // Click matched option 'grok-4.7-fast'
+    extraMenu.querySelector('[data-value="grok-4.7-fast"]')!.click();
+    assert.equal(root.querySelector('[name="extraModel_0"]')!.value, 'grok-4.7-fast');
+
+    // Submit and verify saved payload + readback on reopen
+    root.querySelector('[data-role="bot-form"]')!.dispatch('submit');
+    await waitFor(() => savedCalls.length === 1 && root.querySelector('[data-role="bot-form"]') === null);
+    assert.equal(savedCalls[0].args.permissionMode, 'ask');
+    const savedExtra = savedCalls[0].args.extraModels as Array<{ model?: string }>;
+    assert.equal(savedExtra[0].model, 'grok-4.7-fast');
+
+    // Reopen Edit modal -> readback matches saved state, then check main model-picker keyboard flow
+    root.querySelector('[data-action="edit-bot"]')!.click();
+    await waitFor(() => Boolean(root.querySelector('[name="permissionMode"]')));
+    assert.equal(root.querySelector('[name="permissionMode"]')!.value, 'ask');
+    assert.equal(root.querySelector('[name="extraModel_0"]')!.value, 'grok-4.7-fast');
+
+    const mainTrigger = root.querySelector('[data-action="toggle-model-picker"]')!;
+    mainTrigger.focus();
+    mainTrigger.dispatch('keydown', { key: 'ArrowDown' });
+    assert.ok(root.querySelector('[data-role="model-picker-popover"]'), 'ArrowDown on model-picker trigger must open popover');
+    const mainSearch = root.querySelector('[data-role="model-search"]')!;
+    mainSearch.dispatch('keydown', { key: 'Enter' });
+    assert.equal(root.querySelector('[data-role="model-picker-popover"]'), null);
+    assert.equal(doc.activeElement?.getAttribute('data-action'), 'toggle-model-picker', 'Selecting model must restore focus to trigger');
+
+    // Tab inside model-picker search closes popover cleanly
+    root.querySelector('[data-action="toggle-model-picker"]')!.click();
+    assert.ok(root.querySelector('[data-role="model-picker-popover"]'));
+    root.querySelector('[data-role="model-search"]')!.dispatch('keydown', { key: 'Tab' });
+    await flushMicrotasks();
+    assert.equal(root.querySelector('[data-role="model-picker-popover"]'), null);
+
+    doc.dispatch('keydown', { key: 'Escape' });
+
+    // Check Quick Test & Runs views also contain zero native <select>
+    root.querySelector('[data-action="test-bot"]')!.click();
+    await flushMicrotasks();
+    assert.equal(root.querySelectorAll('select').length, 0, 'Quick Test must have zero native <select>');
+    root.querySelector('[data-action="close-test"]')!.click();
+
+    root.querySelector('[data-tab="runs"]')!.click();
+    await flushMicrotasks();
+    assert.equal(root.querySelectorAll('select').length, 0, 'Runs view must have zero native <select>');
+
+    // Live view: opening hotswap-bot then closing node popover cleans up dropdownRegistry
+    root.querySelector('[data-tab="live"]')!.click();
+    await waitFor(() => Boolean(root.querySelector('.flow-node-card')));
+    root.querySelector('.flow-node-card')!.click();
+    await waitFor(() => Boolean(root.querySelector('[data-action="open-hotswap"]')));
+    root.querySelector('[data-action="open-hotswap"]')!.click();
+    await waitFor(() => Boolean(root.querySelector('[data-action="hotswap-bot"]')));
+    root.querySelector('[data-action="hotswap-bot"]')!.click();
+    assert.ok(root.querySelector('[data-role="custom-select-menu"]'));
+    root.querySelector('[data-action="close-node-popover"]')!.click();
+    assert.equal(root.querySelector('.flow-node-popover'), null);
+    assert.equal(root.querySelector('[data-role="custom-select-menu"]'), null);
+    // Ensure dropdownRegistry was cleared (subsequent document click/Escape does not get swallowed)
+    root.querySelector('[data-tab="bots"]')!.click();
+    assert.ok(root.querySelector('[data-bot-id="reviewer"]'));
+
+    bridge.onteardown?.({} as never, {} as never);
+  });
+
+  it('tracks supersededByRunId in Quick Test multi-model polling and prunes incompatible extra-model params on model change', async () => {
+    const doc = new FakeDocument();
+    const root = doc.createElement('div');
+    const savedExtraPayloads: Array<Record<string, unknown>> = [];
+    const bots: BotConfig[] = [
+      {
+        id: 'reviewer',
+        name: '代码评审',
+        agent: 'pi',
+        model: 'm1',
+        extraModels: [{ agent: 'codex', model: 'gpt-xhigh', reasoningEffort: 'xhigh', speedMode: 'priority' }],
+        routingPrompt: 'Review',
+        permissionMode: 'plan',
+        enabled: true,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ];
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      getHostCapabilities: () => undefined,
+      callServerTool: async ({ name, arguments: args }) => {
+        if (name === 'bots_list') return jsonRes({ bots, pluginEnabled: true, locale: 'zh' });
+        if (name === 'bots_check_health') return jsonRes({ statuses: makeFakeHealth() });
+        if (name === 'bots_agent_options') {
+          const ag = (args?.agent as string) || 'codex';
+          return jsonRes({
+            catalogs: [
+              {
+                agent: ag,
+                source: 'mock',
+                models:
+                  ag === 'codex'
+                    ? [
+                        { id: 'gpt-xhigh', label: 'gpt-xhigh', reasoningEfforts: ['high', 'xhigh'], speedModes: [{ value: 'priority', label: 'Priority' }] },
+                        { id: 'gpt-lite', label: 'gpt-lite', reasoningEfforts: ['low', 'medium'], speedModes: [{ value: 'standard', label: 'Standard' }] },
+                      ]
+                    : [{ id: 'm1', label: 'm1' }],
+                supportsReasoningEffort: true,
+                defaultReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+                supportsSpeedMode: ag === 'codex',
+                defaultSpeedModes: ag === 'codex' ? [{ value: 'standard', label: 'Standard' }] : [],
+              },
+            ],
+          });
+        }
+        if (name === 'bots_update') {
+          savedExtraPayloads.push((args ?? {}) as Record<string, unknown>);
+          return jsonRes({ bot: { ...bots[0], ...(args ?? {}) } });
+        }
+        if (name === 'bots_test_dispatch') {
+          return jsonRes({
+            multiModel: true,
+            multiModelGroupId: 'grp-qt-sup',
+            multiModelTaskHash: 'hash-qt-sup',
+            botId: 'reviewer',
+            botName: '代码评审',
+            permissionMode: 'plan',
+            status: 'running',
+            skipMerge: false,
+            runIds: ['qt-e1-a', 'qt-e1-b'],
+            summary: { total: 2, running: 2, completed: 0, failed: 0, denied: 0 },
+            output: 'running',
+            runs: [
+              { runId: 'qt-e1-a', botId: 'reviewer', agent: 'pi', modelProfileKey: 'pi:m1', permissionMode: 'plan', status: 'running', exitCode: null, output: '', durationMs: 0 },
+              { runId: 'qt-e1-b', botId: 'reviewer', agent: 'codex', modelProfileKey: 'codex:gpt-xhigh', permissionMode: 'plan', status: 'running', exitCode: null, output: '', durationMs: 0 },
+            ],
+          });
+        }
+        if (name === 'bots_run_history') {
+          const payload = (args ?? {}) as Record<string, unknown>;
+          if (payload.runId === 'qt-e1-a') {
+            return jsonRes({ runs: [{ runId: 'qt-e1-a', status: 'denied', error: 'blocked by guard' }] });
+          }
+          if (payload.rootRunId === 'grp-qt-sup') {
+            return jsonRes({
+              runs: [
+                { runId: 'qt-e1-a', botId: 'reviewer', agent: 'pi', status: 'denied', exitCode: 1, output: '', error: 'blocked by guard', durationMs: 20 },
+                { runId: 'qt-e1-b', botId: 'reviewer', agent: 'codex', status: 'failed', exitCode: 1, output: '', error: 'epoch-1 err', supersededByRunId: 'qt-e2-b', durationMs: 30 },
+                { runId: 'qt-e2-b', botId: 'reviewer', agent: 'codex', status: 'denied', exitCode: 1, output: '', error: 'epoch-2 denied', durationMs: 45 },
+              ],
+            });
+          }
+          return jsonRes({ runs: [], projects: [], trees: [] });
+        }
+        return jsonRes({});
+      },
+    };
+
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
+    await flushMicrotasks();
+
+    // 1. Edit modal: switching extra model from gpt-xhigh to gpt-lite prunes incompatible reasoningEffort/speedMode
+    root.querySelector('[data-action="edit-bot"]')!.click();
+    await waitFor(() => Boolean(root.querySelector('[name="extraModelPick_0"]')));
+    const extraPick = root.querySelector('[name="extraModelPick_0"]')!;
+    extraPick.value = 'gpt-lite';
+    extraPick.dispatch('change');
+    await flushMicrotasks();
+    assert.equal(root.querySelector('[name="extraModelEffort_0"]')!.value, '');
+    assert.equal(root.querySelector('[name="extraModelSpeed_0"]')!.value, '');
+
+    root.querySelector('[data-role="bot-form"]')!.dispatch('submit');
+    await waitFor(() => savedExtraPayloads.length === 1);
+    const savedExtra = savedExtraPayloads[0].extraModels as Array<{ model?: string; reasoningEffort?: string; speedMode?: string }>;
+    assert.equal(savedExtra[0]?.model, 'gpt-lite');
+    assert.equal(savedExtra[0]?.reasoningEffort, undefined);
+    assert.equal(savedExtra[0]?.speedMode, undefined);
+
+    // 2. Quick Test follows supersededByRunId to epoch-2 and preserves aggregate 'denied'
+    root.querySelector('[data-action="test-bot"]')!.click();
+    await flushMicrotasks();
+    const mmCheck = root.querySelector('[name="testMultiModel"]')!;
+    mmCheck.checked = true;
+    mmCheck.dispatch('change');
+    const taskEl = root.querySelector('[name="testTask"]')!;
+    taskEl.value = 'Check superseded';
+    taskEl.dispatch('input');
+    root.querySelector('[data-role="test-form"]')!.dispatch('submit');
+    await waitFor(() => root.querySelector('[data-role="test-form"]')!.textContent.includes('epoch-2 denied'));
+    assert.doesNotMatch(root.querySelector('[data-role="test-form"]')!.textContent, /epoch-1 err/);
+
+    bridge.onteardown?.({} as never, {} as never);
   });
 });

@@ -81,6 +81,7 @@ async function compileUi(entryRel, cssRel, templateRel) {
 const nodeEntries = [
   ['src/mcp/server.ts', 'mcp/server.mjs', true],
   ['src/hooks/pre-invocation.ts', 'hooks/pre-invocation.mjs'],
+  ['src/hooks/stop.ts', 'hooks/stop.mjs'],
   ['src/adapters/pi-ask-guard.ts', 'adapters/pi-ask-guard.mjs'],
   ['src/adapters/pi-bridge.ts', 'adapters/pi-bridge.mjs'],
   ['src/cli/peer.ts', 'cli/peer.mjs', true],

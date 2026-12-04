@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import {
+  conversationHookStateFileName,
+  readConversationTitle,
+  readConversationWorkspace,
+} from '../../../src/shared/plugin-data.ts';
+import { BotStore } from '../../../src/store/bot-store.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const HOOK_PATH = path.join(REPO_ROOT, 'dist/hooks/pre-invocation.mjs');
@@ -13,22 +20,28 @@ function runHook(
   dataDir: string,
   stdinPayload: string,
   extraEnv?: Record<string, string>,
-): Promise<{ code: number | null; stdout: string; durationMs: number }> {
+): Promise<{ code: number | null; stdout: string; stderr: string; durationMs: number }> {
   return new Promise((resolve) => {
     const start = performance.now();
     const cleanEnv = { ...process.env };
     delete cleanEnv.ANTIGRAVITY_CONVERSATION_ID;
+    delete cleanEnv.ANTIGRAVITY_LS_ADDRESS;
+    delete cleanEnv.ANTIGRAVITY_CSRF_TOKEN;
+    delete cleanEnv.ZEROGROK_DISABLE_CONVERSATION_TITLES;
     const child = spawn(process.execPath, [HOOK_PATH], {
       cwd: REPO_ROOT,
       env: { ...cleanEnv, ...extraEnv, AGENT_BOTS_DATA_DIR: dataDir },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const out: Buffer[] = [];
+    const err: Buffer[] = [];
     child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => err.push(chunk));
     child.on('close', (code) => {
       resolve({
         code,
         stdout: Buffer.concat(out).toString('utf8').trim(),
+        stderr: Buffer.concat(err).toString('utf8').trim(),
         durationMs: performance.now() - start,
       });
     });
@@ -286,5 +299,114 @@ describe('PreInvocation Hook (dist/hooks/pre-invocation.mjs)', () => {
     );
     assert.equal(childSecond.code, 0);
     assert.deepEqual(JSON.parse(childSecond.stdout), {});
+  });
+
+  it('records absolute workspacePath from stdin (including silent backfill on unchanged digest) without polluting on relative cwd or ZEROGROK_CHILD_RUN=1', async () => {
+    const first = await runHook(tmpDir, JSON.stringify({ conversationId: 'conv-ws', cwd: 'relative/subpath' }));
+    assert.equal(first.code, 0);
+    assert.equal(readConversationWorkspace(tmpDir, 'conv-ws'), undefined);
+
+    const hostWorkspace = path.join(tmpDir, 'projects', '测试');
+    const second = await runHook(
+      tmpDir,
+      JSON.stringify({ conversationId: 'conv-ws', workspacePaths: [hostWorkspace] }),
+    );
+    assert.equal(second.code, 0);
+    assert.deepEqual(JSON.parse(second.stdout), {}, 'Unchanged digest keeps stdout deduplicated');
+    assert.equal(readConversationWorkspace(tmpDir, 'conv-ws'), hostWorkspace);
+
+    const child = await runHook(
+      tmpDir,
+      JSON.stringify({ conversationId: 'conv-ws', cwd: path.join(tmpDir, 'child-sandbox') }),
+      { ZEROGROK_CHILD_RUN: '1' },
+    );
+    assert.equal(child.code, 0);
+    assert.equal(readConversationWorkspace(tmpDir, 'conv-ws'), hostWorkspace);
+  });
+
+  it('stays synchronous without contacting LS and preserves pre-existing hook-state title', async () => {
+    let hits = 0;
+    const server = http.createServer((_req, res) => {
+      hits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+
+    try {
+      const stateDir = path.join(tmpDir, '.hook-state');
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(
+        path.join(stateDir, conversationHookStateFileName('conv-keep-title')),
+        JSON.stringify({ digest: 'ON_EMPTY', count: 0, title: '  Preserved\nTitle  ' }),
+        'utf8',
+      );
+      await writeFile(
+        path.join(tmpDir, 'bots.json'),
+        JSON.stringify({
+          version: 1,
+          bots: [
+            {
+              id: 'worker-bot',
+              name: 'Worker Bot',
+              agent: 'pi',
+              permissionMode: 'plan',
+              routingPrompt: 'Test routing',
+              enabled: true,
+            },
+          ],
+        }),
+      );
+
+      const hostWs = path.join(tmpDir, 'repo');
+      const res = await runHook(
+        tmpDir,
+        JSON.stringify({ conversationId: 'conv-keep-title', workspacePaths: [hostWs] }),
+        {
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${addr.port}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'unused-token',
+        },
+      );
+      assert.equal(res.code, 0);
+      assert.equal(res.stderr, '');
+      assert.equal(hits, 0, 'PreInvocation hook must not issue async LS requests');
+      assert.equal(readConversationTitle(tmpDir, 'conv-keep-title'), 'Preserved Title');
+      assert.equal(readConversationWorkspace(tmpDir, 'conv-keep-title'), hostWs);
+
+      const childRes = await runHook(
+        tmpDir,
+        JSON.stringify({ conversationId: 'conv-keep-title' }),
+        { ZEROGROK_CHILD_RUN: '1' },
+      );
+      assert.equal(childRes.code, 0);
+      assert.equal(readConversationTitle(tmpDir, 'conv-keep-title'), 'Preserved Title');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('includes extra_models and multi-model policy in roster when configured while remaining compatible with single-model bots', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    await store.createBot({
+      id: 'reviewer',
+      name: 'Code Reviewer',
+      agent: 'antigravity',
+      model: 'gemini-4-carbon-high',
+      extraModels: [
+        { agent: 'codex', model: 'gpt-6.1-terra', reasoningEffort: 'xhigh', contextWindow: '200k' },
+        { agent: 'pi' },
+      ],
+      routingPrompt: 'Review code',
+      permissionMode: 'plan',
+    });
+
+    const res = await runHook(tmpDir, JSON.stringify({ conversationId: 'conv-extra-models' }));
+    assert.equal(res.code, 0);
+    const out = JSON.parse(res.stdout) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+    const msg = out.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    assert.match(msg, /extra_models: codex\/gpt-6\.1-terra \(xhigh, 200k\), pi\/default/);
+    assert.match(msg, /Multi-model policy: normal tasks MUST run single-model/);
   });
 });

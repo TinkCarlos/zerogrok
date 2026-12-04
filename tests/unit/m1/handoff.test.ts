@@ -366,4 +366,142 @@ describe('Handoff envelope & output spillover', () => {
     assert.match(rendered, /clean \(no_forbidden_changes\)/);
     assert.match(rendered, /submit_handoff/);
   });
+
+  it('builds compact FailureReport, strips/deduplicates recovery blocks, and caps 18-node peer_wait with failureReports <= 8KB', async () => {
+    const {
+      buildFailureReport,
+      buildPriorAttemptRecoveryContext,
+      stripPriorAttemptRecoveryContext,
+    } = await import('../../../src/mcp/handoff.ts');
+
+    const report = buildFailureReport({
+      status: 'failed',
+      errorText: 'guardrail tripped: SemanticStall { stall_ms: 300111 }',
+      stderr: 'root agent idle',
+      telemetry: {
+        steps: { value: 12, unit: 'turn' },
+        tools: [
+          { name: 'read_file', count: 19, running: 0, errors: 0 },
+          { name: 'edit_file', count: 5, running: 0, errors: 0 },
+        ],
+        totalToolCalls: 24,
+        throughSeq: 40,
+      },
+      events: [
+        {
+          seq: 1,
+          at: '2026-12-03T01:33:00.000Z',
+          runId: 'run-fail-1',
+          botId: 'bot-680f2e1e',
+          botName: '后端开发',
+          kind: 'tool_end',
+          toolName: 'edit_file',
+          text: '/Users/libo/projects/app/src/router.ts (L10-L20)',
+        },
+        {
+          seq: 2,
+          at: '2026-12-03T01:34:00.000Z',
+          runId: 'run-fail-1',
+          botId: 'bot-680f2e1e',
+          botName: '后端开发',
+          kind: 'tool_start',
+          toolName: 'run_command',
+          text: 'npm test',
+        },
+      ],
+      attemptEpoch: 1,
+      maxEpochs: 4,
+    });
+
+    assert.equal(report.category, 'semantic_stall');
+    assert.equal(report.recoverable, true);
+    assert.equal(report.recommendedAction, 'hot_swap_same_bot');
+    assert.equal(report.stepsCompleted, 12);
+    assert.equal(report.toolCallsTotal, 24);
+    assert.deepEqual(report.touchedFiles, ['/Users/libo/projects/app/src/router.ts']);
+    assert.equal(report.recentActions.length, 2);
+
+    const quotaReport = buildFailureReport({
+      status: 'failed',
+      stderr: "You've hit your usage limit. Try again later.",
+    });
+    assert.equal(quotaReport.category, 'quota_or_rate_limit');
+    assert.equal(quotaReport.recoverable, false);
+    assert.equal(quotaReport.recommendedAction, 'hot_swap_fallback_bot');
+
+    const gateReport = buildFailureReport({
+      status: 'failed',
+      errorText: 'OBJECTIVE_GATE_FAILED: typecheck exited 1',
+      attemptEpoch: 1,
+      maxEpochs: 4,
+    });
+    assert.equal(gateReport.category, 'contract_gate_failed');
+    assert.equal(gateReport.recommendedAction, 'revise_task_or_scope');
+
+    const recovery = buildPriorAttemptRecoveryContext({
+      sourceRunId: 'run-fail-1',
+      sourceBotId: 'bot-680f2e1e',
+      sourceEpoch: 1,
+      isolationMode: 'cow',
+      report,
+    });
+    const combined = `BASE_CONTEXT\n\n${recovery}`;
+    assert.equal(stripPriorAttemptRecoveryContext(combined), 'BASE_CONTEXT');
+
+    // 18 failed nodes carrying FailureReports must still fit strictly <= 8,192 bytes in capPeerWaitPayload.
+    const cappedFailed = capPeerWaitPayload({
+      settled: true,
+      summary: { total: 18, running: 0, completed: 0, failed: 18, blocked: 0 },
+      results: Array.from({ length: 18 }, (_, i) => ({
+        runId: `550e8400-e29b-41d4-a716-4466554401${String(i).padStart(2, '0')}`,
+        botId: `worker-${i}`,
+        status: 'failed' as const,
+        durationMs: 300_000,
+        failureReport: {
+          ...report,
+          reason: `SemanticStall reason ${i}: ` + '错'.repeat(120),
+          touchedFiles: ['/a/b/c.ts', '/d/e/f.ts'],
+        },
+        handoff: {
+          status: 'failed' as const,
+          summary: `failed node ${i}: ` + '异'.repeat(300),
+          artifacts: [],
+          evidence: [],
+          source: 'fallback_excerpt' as const,
+        },
+      })),
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(cappedFailed), 'utf8') <= 8_192);
+  });
+
+  it('renders progressSummary, inherited sandbox edits, and re-linked child runs in recovery context', async () => {
+    const { buildPriorAttemptRecoveryContext, stripPriorAttemptRecoveryContext } = await import(
+      '../../../src/mcp/handoff.ts'
+    );
+    const ctx = buildPriorAttemptRecoveryContext({
+      sourceRunId: 'run-be-1',
+      sourceBotId: 'bot-680f2e1e',
+      sourceEpoch: 1,
+      isolationMode: 'cow',
+      progressSummary: 'Already created DB migration and UserService; only unit tests remain.',
+      inheritedSandbox: true,
+      inheritedChangedFiles: ['+ src/user.ts', '~ src/routes.ts'],
+      linkedChildren: [
+        {
+          runId: 'run-test-1',
+          slotId: 'slot-test-1',
+          botId: 'bot-d02da751',
+          botName: '测试用例编写专家',
+          status: 'completed',
+          summary: 'Generated 4 API test cases',
+        },
+      ],
+    });
+    assert.match(ctx, /Coordinator \/ Parent Progress Summary: Already created DB migration/);
+    assert.match(ctx, /Inherited sandbox changes from prior attempt: \+ src\/user\.ts, ~ src\/routes\.ts/);
+    assert.match(ctx, /ALREADY INHERITS uncommitted edits/);
+    assert.match(ctx, /Re-linked downstream child runs/);
+    assert.match(ctx, /runId=run-test-1 slotId=slot-test-1 bot=bot-d02da751/);
+    assert.equal(stripPriorAttemptRecoveryContext(`HEADER\n\n${ctx}`), 'HEADER');
+  });
 });

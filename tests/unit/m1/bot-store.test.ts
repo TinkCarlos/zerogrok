@@ -3,9 +3,13 @@ import { mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, utimes,
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { resolveEffectivePluginSettings } from '../../../src/shared/plugin-data.ts';
+import {
+  CONVERSATION_TITLES_CACHE_FILE,
+  conversationHookStateFileName,
+  resolveEffectivePluginSettings,
+} from '../../../src/shared/plugin-data.ts';
 import type { AgentOptionsCatalog, BotRunRecord } from '../../../src/shared/types.ts';
-import { BotStore } from '../../../src/store/bot-store.ts';
+import { BotStore, RunAdmissionError } from '../../../src/store/bot-store.ts';
 
 describe('BotStore', () => {
   let tmpDir: string;
@@ -438,6 +442,7 @@ describe('BotStore', () => {
     });
     await store.appendRun({
       runId: 'run-keep',
+      conversationId: 'conv-retained',
       botId: bot.id,
       botName: bot.name,
       agent: bot.agent,
@@ -462,9 +467,15 @@ describe('BotStore', () => {
     await writeFile(path.join(outputsDir, 'run-orphan.txt'), 'orphan-output', 'utf8');
     await writeFile(path.join(eventsDir, 'run-orphan.jsonl'), '{"seq":1}\n', 'utf8');
     await writeFile(path.join(hookDir, 'conv-fresh.json'), '{}', 'utf8');
+    const retainedHook = path.join(hookDir, conversationHookStateFileName('conv-retained'));
+    await writeFile(retainedHook, '{"digest":"OFF","count":0,"workspacePath":"/workspace/retained"}', 'utf8');
+    const titlesIndex = path.join(hookDir, CONVERSATION_TITLES_CACHE_FILE);
+    await writeFile(titlesIndex, '{"updatedAtMs":1,"titles":{"conv-old":"Retained Batch Title"}}', 'utf8');
     const staleHook = path.join(hookDir, 'conv-stale.json');
     await writeFile(staleHook, '{"digest":"old"}', 'utf8');
     const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    await utimes(retainedHook, oldTime, oldTime);
+    await utimes(titlesIndex, oldTime, oldTime);
     await utimes(staleHook, oldTime, oldTime);
 
     const dry = await store.gcAuxiliaryFiles({ dryRun: true });
@@ -484,6 +495,8 @@ describe('BotStore', () => {
     await assert.rejects(stat(staleHook), { code: 'ENOENT' });
     assert.equal(await readFile(path.join(outputsDir, 'run-keep.txt'), 'utf8'), 'kept');
     assert.equal(await readFile(path.join(hookDir, 'conv-fresh.json'), 'utf8'), '{}');
+    assert.ok((await readFile(retainedHook, 'utf8')).includes('/workspace/retained'));
+    assert.ok((await readFile(titlesIndex, 'utf8')).includes('Retained Batch Title'));
   });
 
   it('reclaims stale dead-PID lock using configurable staleLockMs/lockTimeoutMs gradient without timing out', async () => {
@@ -605,5 +618,158 @@ describe('BotStore', () => {
     await store.updatePluginSettings({ maxRunsRetained: 5000 });
     assert.equal(store.getPluginSettings().maxRunsRetained, 5000);
     await assert.rejects(store.updatePluginSettings({ maxRunsRetained: 5001 }), /between 20 and 5000/);
+  });
+
+  it('validates, persists, and clears cross-engine extraModels on bots', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const bot = await store.createBot({
+      id: 'reviewer',
+      name: 'Code Reviewer',
+      agent: 'antigravity',
+      model: 'gemini-4-carbon-high',
+      reasoningEffort: 'high',
+      extraModels: [
+        { agent: 'codex', model: 'gpt-6.1-terra', reasoningEffort: 'xhigh', contextWindow: '872000' },
+        { agent: 'pi', model: 'openai/gpt-6.2-sol' },
+      ],
+      routingPrompt: 'Review code',
+      permissionMode: 'plan',
+    });
+    assert.equal(bot.extraModels?.length, 2);
+    assert.equal(bot.extraModels?.[0].agent, 'codex');
+
+    await assert.rejects(
+      store.createBot({
+        id: 'dup-primary',
+        name: 'Dup Primary',
+        agent: 'codex',
+        model: 'gpt-5',
+        extraModels: [{ agent: 'codex', model: 'gpt-5' }],
+        routingPrompt: 'Dup',
+        permissionMode: 'plan',
+      }),
+      /duplicates the bot primary model/,
+    );
+
+    await assert.rejects(
+      store.updateBot({
+        id: 'reviewer',
+        model: 'gpt-6.1-terra',
+        agent: 'codex',
+        reasoningEffort: 'xhigh',
+        contextWindow: '872000',
+      }),
+      /duplicates the bot primary model/,
+    );
+
+    await assert.rejects(
+      store.updateBot({
+        id: 'reviewer',
+        extraModels: [
+          { agent: 'codex', model: 'm1' },
+          { agent: 'codex', model: 'm2' },
+          { agent: 'pi', model: 'm3' },
+          { agent: 'cursor', model: 'm4' },
+          { agent: 'opencode', model: 'm5' },
+        ],
+      }),
+      /at most 4 extra models/,
+    );
+
+    const cleared = await store.updateBot({ id: 'reviewer', extraModels: null });
+    assert.equal(cleared.extraModels, undefined);
+  });
+
+  it('enforces multi_model_task_mismatch before bot_limit while preserving same-model and same-task multi-model concurrency', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    await store.createBot({
+      id: 'rev',
+      name: 'Reviewer',
+      agent: 'codex',
+      model: 'm1',
+      extraModels: [{ agent: 'pi', model: 'm2' }],
+      routingPrompt: 'Review',
+      permissionMode: 'plan',
+    });
+
+    const baseRecord = (over: Partial<BotRunRecord>): BotRunRecord => ({
+      runId: `run-${Math.random().toString(16).slice(2)}`,
+      botId: 'rev',
+      botName: 'Reviewer',
+      agent: 'codex',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 'task-1',
+      status: 'running',
+      exitCode: null,
+      output: '',
+      commandPreview: 'codex',
+      ownerPid: process.pid,
+      startedAt: new Date().toISOString(),
+      modelProfileKey: 'codex:m1',
+      ...over,
+    });
+
+    // 1. Same bot + same primary model + different tasks is still allowed
+    const rSame1 = await store.appendRun(baseRecord({ runId: 'same-1', task: 'subtask-a' }));
+    const rSame2 = await store.appendRun(baseRecord({ runId: 'same-2', task: 'subtask-b' }));
+    assert.equal(rSame1.runId, 'same-1');
+    assert.equal(rSame2.runId, 'same-2');
+
+    // 2. Different model on different task MUST fail with multi_model_task_mismatch (even before bot_limit)
+    await assert.rejects(
+      store.appendRun(baseRecord({ runId: 'diff-1', agent: 'pi', modelProfileKey: 'pi:m2', task: 'other-task' })),
+      (err: unknown) => err instanceof RunAdmissionError && err.code === 'multi_model_task_mismatch',
+    );
+
+    // Finish primary runs
+    await store.updateRun('same-1', { status: 'completed', exitCode: 0 });
+    await store.updateRun('same-2', { status: 'completed', exitCode: 0 });
+
+    // 3. Same bot + different models on the EXACT SAME multiModelGroupId + multiModelTaskHash succeeds atomically
+    const admitted = await store.appendRunsAtomic([
+      baseRecord({
+        runId: 'mm-1',
+        agent: 'codex',
+        modelProfileKey: 'codex:m1',
+        multiModelGroupId: 'grp-1',
+        multiModelTaskHash: 'hash-same',
+        task: 'review-x',
+      }),
+      baseRecord({
+        runId: 'mm-2',
+        agent: 'pi',
+        modelProfileKey: 'pi:m2',
+        multiModelGroupId: 'grp-1',
+        multiModelTaskHash: 'hash-same',
+        task: 'review-x',
+      }),
+    ]);
+    assert.equal(admitted.length, 2);
+
+    // 4. Another task using a different group or different task hash while mm-1/mm-2 are running is rejected atomically
+    await assert.rejects(
+      store.appendRunsAtomic([
+        baseRecord({
+          runId: 'bad-batch-1',
+          agent: 'codex',
+          modelProfileKey: 'codex:m1',
+          multiModelGroupId: 'grp-2',
+          multiModelTaskHash: 'hash-other',
+          task: 'review-y',
+        }),
+        baseRecord({
+          runId: 'bad-batch-2',
+          agent: 'pi',
+          modelProfileKey: 'pi:m2',
+          multiModelGroupId: 'grp-2',
+          multiModelTaskHash: 'hash-other',
+          task: 'review-y',
+        }),
+      ]),
+      (err: unknown) => err instanceof RunAdmissionError && err.code === 'multi_model_task_mismatch',
+    );
+    assert.equal(await store.getRun('bad-batch-1'), undefined);
+    assert.equal(await store.getRun('bad-batch-2'), undefined);
   });
 });

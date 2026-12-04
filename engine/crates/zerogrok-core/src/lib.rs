@@ -259,6 +259,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 3".into()],
@@ -306,6 +307,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo bad > backend/evil.txt; sleep 5".into()],
@@ -335,7 +337,7 @@ mod tests {
         let slot_for_wait = slot_ui.clone();
         let wait_task = tokio::spawn(async move { orch_wait.wait_for_slot(&slot_for_wait).await });
 
-        let (_r_ui2, f2, _) = orch
+        let swap_out = orch
             .hot_swap_slot(HotSwapRequest {
                 slot_id: slot_ui.clone(),
                 new_bot_id: Some("ui-expert-v2".into()),
@@ -354,9 +356,11 @@ mod tests {
                     resume_stdin_prompt: None,
                 },
                 reason: "bypass parent after scope violation".into(),
+                ..Default::default()
             })
             .await
             .unwrap();
+        let f2 = swap_out.fencing;
         assert_eq!(f2.epoch, 2);
 
         let resolution = tokio::time::timeout(std::time::Duration::from_secs(5), wait_task)
@@ -403,6 +407,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 0.08; echo 'parent_exiting_now'".into()],
@@ -449,6 +454,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     // Child sleeps 220ms so parent (`sleep 0.08`) has ALREADY exited cleanly while child is running!
@@ -525,6 +531,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo 'dirty_v1' > ui/v.txt".into()],
@@ -571,6 +578,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "cat ui/v.txt".into()],
@@ -650,6 +658,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "exit 1".into()],
@@ -729,6 +738,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo fake_exit_0".into()],
@@ -836,6 +846,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), cmd],
@@ -905,6 +916,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo cg >> .codegraph/daemon.log".into()],
@@ -953,6 +965,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo bad > src/illegal.txt && sleep 0.2".into()],
@@ -1016,6 +1029,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo ok > allowed/ok.txt".into()],
@@ -1064,6 +1078,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo oob > forbidden.txt".into()],
@@ -1112,6 +1127,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo hi".into()],
@@ -1410,6 +1426,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 10".into()],
@@ -1485,6 +1502,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/usr/bin/true".into(),
                     args: vec![],
@@ -1526,6 +1544,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 2".into()],
@@ -1598,6 +1617,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/usr/bin/true".into(),
                     args: vec![],
@@ -1639,6 +1659,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/usr/bin/true".into(),
                     args: vec![],
@@ -1719,6 +1740,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 0.15 && echo fe > frontend/app.js".into()],
@@ -1760,6 +1782,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo be > backend/api.rs".into()],
@@ -1877,6 +1900,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 15".into()],
@@ -1930,6 +1954,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/usr/bin/false".into(),
                     args: vec![],
@@ -1997,6 +2022,7 @@ mod tests {
                 max_epochs: 2,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 0.1".into()],
@@ -2051,6 +2077,7 @@ mod tests {
                 max_epochs: 3,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec![
@@ -2099,6 +2126,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/usr/bin/true".into(),
                     args: vec![],
@@ -2156,6 +2184,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 250,
                 semantic_timeout_ms: 250,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 5".into()],
@@ -2198,6 +2227,7 @@ mod tests {
                 max_epochs: 1,
                 transport_timeout_ms: 10_000,
                 semantic_timeout_ms: 10_000,
+                skip_merge: false,
                 worker: WorkerExecSpec {
                     cmd: "/usr/bin/true".into(),
                     args: vec![],
@@ -2219,6 +2249,580 @@ mod tests {
         .unwrap();
         assert_eq!(trip_res.state, SlotStatus::FailedTerminal);
         assert!(!work.join("zombie.txt").exists(), "must never resume tripped parent");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cow_failure_sandbox_carryover_merges_both_epochs_and_relinks_children() {
+        let tmp = std::env::temp_dir().join(format!("zg-carryover-{}", uuid::Uuid::new_v4()));
+        let work = tmp.join("work");
+        let sroot = tmp.join("sandboxes");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("host_other.txt"), "initial\n").unwrap();
+
+        let store = Store::open(tmp.join("test.db")).unwrap();
+        let orch = SlotOrchestrator::new(store.clone(), &sroot);
+        let root_id = format!("root-{}", uuid::Uuid::new_v4());
+        store
+            .with_immediate_tx(|tx| -> zerogrok_store::DbResult<()> {
+                zerogrok_store::runs_repo::insert_run_tx(
+                    tx,
+                    &zerogrok_store::runs_repo::NewRunRecord {
+                        run_id: root_id.clone(),
+                        bot_id: "coordinator".into(),
+                        bot_name: "Coordinator".into(),
+                        agent: "antigravity".into(),
+                        permission_mode: "full".into(),
+                        cwd: work.to_string_lossy().to_string(),
+                        canonical_cwd: Some(fs::canonicalize(&work).unwrap().to_string_lossy().to_string()),
+                        cwd_identity: None,
+                        sandbox_dir: None,
+                        isolation_mode: IsolationMode::Shared,
+                        task: "root".into(),
+                        parent_run_id: None,
+                        sync_peer_call: false,
+                        root_run_id: root_id.clone(),
+                        slot_id: None,
+                        epoch: None,
+                        now_ms: 1,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // 1. Epoch 1 writes `part1.txt` and exits 1 (recoverable failure -> sandbox preserved).
+        let (slot_be, run_be1, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-backend".into()),
+                root_run_id: root_id.clone(),
+                parent_run_id: Some(root_id.clone()),
+                parent_slot_id: None,
+                bot_id: "bot-680f2e1e".into(),
+                bot_name: "后端开发".into(),
+                agent: "antigravity".into(),
+                permission_mode: "full".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Cow,
+                sync_peer_call: false,
+                contract: TaskContract {
+                    contract_version: 1,
+                    goal_spec: "build part1 and part2".into(),
+                    write_scope_globs: vec![],
+                    forbidden_patterns: vec![],
+                    side_effect_class: SideEffectClass::Idempotent,
+                    compensation_cmd: None,
+                    objective_gates: vec![],
+                    required_output_fields: vec![],
+                    require_mcp_handoff: false,
+                },
+                depends_on_slots: vec![],
+                supervision: SupervisionStrategy::OneForOne,
+                max_epochs: 3,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                skip_merge: false,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec!["-c".into(), "echo 'from_epoch1' > part1.txt; exit 1".into()],
+                    env: Default::default(),
+                    stdin_prompt: None,
+                    resume_cmd: None,
+                    resume_args: vec![],
+                    resume_stdin_prompt: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        // Spawn a child `测试` slot linked to epoch 1 while epoch 1 or root is active.
+        let (slot_test, run_test, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-test".into()),
+                root_run_id: root_id.clone(),
+                parent_run_id: Some(run_be1.clone()),
+                parent_slot_id: Some(slot_be.clone()),
+                bot_id: "bot-d02da751".into(),
+                bot_name: "测试".into(),
+                agent: "pi".into(),
+                permission_mode: "plan".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Readonly,
+                sync_peer_call: false,
+                contract: TaskContract {
+                    contract_version: 1,
+                    goal_spec: "test".into(),
+                    write_scope_globs: vec![],
+                    forbidden_patterns: vec![],
+                    side_effect_class: SideEffectClass::ReadOnly,
+                    compensation_cmd: None,
+                    objective_gates: vec![],
+                    required_output_fields: vec![],
+                    require_mcp_handoff: false,
+                },
+                depends_on_slots: vec![],
+                supervision: SupervisionStrategy::OneForOne,
+                max_epochs: 2,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                skip_merge: false,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec!["-c".into(), "sleep 0.2; exit 0".into()],
+                    env: Default::default(),
+                    stdin_prompt: None,
+                    resume_cmd: None,
+                    resume_args: vec![],
+                    resume_stdin_prompt: None,
+                },
+            })
+            .await
+            .unwrap();
+        let _ = run_test;
+
+        // Wait until epoch 1 settles to `failed` and emits `SlotAttemptFailed` with `sandboxPreserved`.
+        for _ in 0..50 {
+            let row = store.with_conn(|c| zerogrok_store::runs_repo::get_run(c, &run_be1)).unwrap().unwrap();
+            if row.status == "failed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        let r1 = store.with_conn(|c| zerogrok_store::runs_repo::get_run(c, &run_be1)).unwrap().unwrap();
+        assert_eq!(r1.status, "failed");
+        assert!(!work.join("part1.txt").exists(), "failed epoch 1 must not merge to real_cwd");
+
+        // Concurrent host edit on `host_other.txt` must survive 3-way merge when epoch 2 finishes.
+        fs::write(work.join("host_other.txt"), "concurrent_host_edit\n").unwrap();
+
+        // 2. Hot-swap backend slot (default inherit_prior_sandbox): epoch 2 reads part1.txt and writes part2.txt.
+        let swap_out = orch
+            .hot_swap_slot(HotSwapRequest {
+                slot_id: slot_be.clone(),
+                expected_epoch: Some(1),
+                inherit_prior_sandbox: None,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "test -f part1.txt && cp part1.txt part2.txt && echo 'from_epoch2' >> part2.txt".into(),
+                    ],
+                    env: Default::default(),
+                    stdin_prompt: None,
+                    resume_cmd: None,
+                    resume_args: vec![],
+                    resume_stdin_prompt: None,
+                },
+                reason: "resume failed backend with sandbox carryover".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(swap_out.inherited_prior_sandbox, "epoch 2 should inherit epoch 1 sandbox");
+        assert!(
+            swap_out.inherited_changed_files.iter().any(|f| f.contains("part1.txt")),
+            "changed_files={:?}",
+            swap_out.inherited_changed_files
+        );
+        assert_eq!(swap_out.relinked_child_run_ids, vec![run_test.clone()]);
+
+        let res = orch.wait_for_slot(&slot_be).await.unwrap();
+        assert_eq!(res.state, SlotStatus::Completed);
+        assert_eq!(fs::read_to_string(work.join("part1.txt")).unwrap(), "from_epoch1\n");
+        assert_eq!(fs::read_to_string(work.join("part2.txt")).unwrap(), "from_epoch1\nfrom_epoch2\n");
+        assert_eq!(fs::read_to_string(work.join("host_other.txt")).unwrap(), "concurrent_host_edit\n");
+
+        let relinked_test = store.with_conn(|c| zerogrok_store::runs_repo::get_run(c, &run_test)).unwrap().unwrap();
+        assert_eq!(relinked_test.parent_run_id.as_deref(), Some(swap_out.new_run_id.as_str()));
+        let _ = orch.wait_for_slot(&slot_test).await;
+
+        // Preserved sandbox dirs must be cleaned up on completion.
+        assert!(!sroot.join(&run_be1).exists());
+
+        // 3. Verify `inherit_prior_sandbox = Some(false)` discards prior changes, and `cancel_run` cleans up checkpoints.
+        let (slot_discard, run_d1, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-discard".into()),
+                root_run_id: root_id.clone(),
+                parent_run_id: Some(root_id.clone()),
+                parent_slot_id: None,
+                bot_id: "bot-680f2e1e".into(),
+                bot_name: "后端开发".into(),
+                agent: "antigravity".into(),
+                permission_mode: "full".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Cow,
+                sync_peer_call: false,
+                contract: TaskContract {
+                    contract_version: 1,
+                    goal_spec: "discard test".into(),
+                    write_scope_globs: vec![],
+                    forbidden_patterns: vec![],
+                    side_effect_class: SideEffectClass::Idempotent,
+                    compensation_cmd: None,
+                    objective_gates: vec![],
+                    required_output_fields: vec![],
+                    require_mcp_handoff: false,
+                },
+                depends_on_slots: vec![],
+                supervision: SupervisionStrategy::OneForOne,
+                max_epochs: 3,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                skip_merge: false,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec!["-c".into(), "echo 'stale' > stale_only.txt; exit 1".into()],
+                    env: Default::default(),
+                    stdin_prompt: None,
+                    resume_cmd: None,
+                    resume_args: vec![],
+                    resume_stdin_prompt: None,
+                },
+            })
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            let row = store.with_conn(|c| zerogrok_store::runs_repo::get_run(c, &run_d1)).unwrap().unwrap();
+            if row.status == "failed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        let discard_out = orch
+            .hot_swap_slot(HotSwapRequest {
+                slot_id: slot_discard.clone(),
+                expected_epoch: Some(1),
+                inherit_prior_sandbox: Some(false),
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "test ! -f stale_only.txt && echo 'clean' > clean_epoch2.txt".into(),
+                    ],
+                    env: Default::default(),
+                    stdin_prompt: None,
+                    resume_cmd: None,
+                    resume_args: vec![],
+                    resume_stdin_prompt: None,
+                },
+                reason: "explicit clean restart".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!discard_out.inherited_prior_sandbox);
+        let d_res = orch.wait_for_slot(&slot_discard).await.unwrap();
+        assert_eq!(d_res.state, SlotStatus::Completed);
+        assert!(!work.join("stale_only.txt").exists());
+        assert!(work.join("clean_epoch2.txt").exists());
+
+        // Cancel cleanup test
+        let (slot_can, run_can, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-cancel-cp".into()),
+                root_run_id: root_id.clone(),
+                parent_run_id: Some(root_id.clone()),
+                parent_slot_id: None,
+                bot_id: "bot-680f2e1e".into(),
+                bot_name: "后端开发".into(),
+                agent: "antigravity".into(),
+                permission_mode: "full".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Cow,
+                sync_peer_call: false,
+                contract: TaskContract {
+                    contract_version: 1,
+                    goal_spec: "cancel cleanup".into(),
+                    write_scope_globs: vec![],
+                    forbidden_patterns: vec![],
+                    side_effect_class: SideEffectClass::Idempotent,
+                    compensation_cmd: None,
+                    objective_gates: vec![],
+                    required_output_fields: vec![],
+                    require_mcp_handoff: false,
+                },
+                depends_on_slots: vec![],
+                supervision: SupervisionStrategy::OneForOne,
+                max_epochs: 3,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                skip_merge: false,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec!["-c".into(), "echo 'temp' > temp_can.txt; exit 1".into()],
+                    env: Default::default(),
+                    stdin_prompt: None,
+                    resume_cmd: None,
+                    resume_args: vec![],
+                    resume_stdin_prompt: None,
+                },
+            })
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            let row = store.with_conn(|c| zerogrok_store::runs_repo::get_run(c, &run_can)).unwrap().unwrap();
+            if row.status == "failed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert!(sroot.join(&run_can).exists(), "failed recoverable epoch should keep sandbox");
+        orch.cancel_run(&run_can, false, "test_cancel").await;
+        assert!(!sroot.join(&run_can).exists(), "cancel_run must clean up preserved sandbox");
+        let _ = slot_can;
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cow_skip_merge_exports_diff_patch_without_mutating_real_cwd() {
+        let tmp = make_temp_dir("zg-skip-merge");
+        let work = tmp.join("work");
+        let sroot = tmp.join("sandboxes");
+        let db = tmp.join("zg.db");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("review.ts"), "export const v = 1;\n\nexport const tail = true;\n").unwrap();
+        fs::write(work.join("obsolete.txt"), "to be deleted\n").unwrap();
+
+        let store = Store::open(&db).unwrap();
+        let orch = SlotOrchestrator::new(store, &sroot);
+        let root_id = "root-skip-merge".to_string();
+        let (slot_id, run_id, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-skip-merge-1".into()),
+                root_run_id: root_id,
+                parent_run_id: None,
+                parent_slot_id: None,
+                bot_id: "bot-680f2e1e".into(),
+                bot_name: "后端开发".into(),
+                agent: "antigravity".into(),
+                permission_mode: "full".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Cow,
+                sync_peer_call: false,
+                contract: TaskContract {
+                    contract_version: 1,
+                    goal_spec: "skip merge test".into(),
+                    write_scope_globs: vec![],
+                    forbidden_patterns: vec![],
+                    side_effect_class: SideEffectClass::Idempotent,
+                    compensation_cmd: None,
+                    objective_gates: vec![],
+                    required_output_fields: vec![],
+                    require_mcp_handoff: false,
+                },
+                depends_on_slots: vec![],
+                supervision: SupervisionStrategy::OneForOne,
+                max_epochs: 2,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                skip_merge: true,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "printf 'export const v = 2;\\n\\nexport const tail = true;\\n' > review.ts && echo 'extra' > added.txt && rm -f obsolete.txt && echo '{\"status\":\"done\",\"summary\":\"ok\",\"artifacts\":[],\"evidence\":[\"patched\"]}'"
+                            .into(),
+                    ],
+                    env: Default::default(),
+                    stdin_prompt: None,
+                    resume_cmd: None,
+                    resume_args: vec![],
+                    resume_stdin_prompt: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        let res = orch.wait_for_slot(&slot_id).await.unwrap();
+        assert_eq!(res.state, SlotStatus::Completed);
+        let mo = res.merge_outcome.expect("merge_outcome expected");
+        assert_eq!(mo.status, MergeStatus::Skipped);
+        assert!(mo.write_set.modified.contains(&PathBuf::from("review.ts")));
+        assert!(mo.write_set.added.contains(&PathBuf::from("added.txt")));
+        assert!(mo.write_set.deleted.contains(&PathBuf::from("obsolete.txt")));
+        let patch_path = mo.conflict_patch_path.expect("diff patch path expected");
+        let patch_text = fs::read_to_string(&patch_path).unwrap();
+        assert!(patch_text.ends_with('\n'));
+        assert!(patch_text.contains("export const v = 2;"));
+        assert!(patch_text.contains("extra"));
+        // real_cwd must stay completely untouched!
+        assert_eq!(
+            fs::read_to_string(work.join("review.ts")).unwrap(),
+            "export const v = 1;\n\nexport const tail = true;\n"
+        );
+        assert!(!work.join("added.txt").exists());
+        assert!(work.join("obsolete.txt").exists());
+        assert!(!sroot.join(&run_id).exists(), "sandbox should be cleaned up");
+
+        // Verify the exported patch passes `git apply --check` and applies cleanly on a copy of `work`.
+        let apply_dir = tmp.join("apply-verify");
+        fs::create_dir_all(&apply_dir).unwrap();
+        fs::write(apply_dir.join("review.ts"), "export const v = 1;\n\nexport const tail = true;\n").unwrap();
+        fs::write(apply_dir.join("obsolete.txt"), "to be deleted\n").unwrap();
+        let init_out = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&apply_dir)
+            .output()
+            .unwrap();
+        assert!(init_out.status.success(), "git init failed");
+        let check_out = std::process::Command::new("git")
+            .args(["apply", "--check", patch_path.to_str().unwrap()])
+            .current_dir(&apply_dir)
+            .output()
+            .unwrap();
+        assert!(
+            check_out.status.success(),
+            "git apply --check failed: {}",
+            String::from_utf8_lossy(&check_out.stderr)
+        );
+        let apply_out = std::process::Command::new("git")
+            .args(["apply", patch_path.to_str().unwrap()])
+            .current_dir(&apply_dir)
+            .output()
+            .unwrap();
+        assert!(
+            apply_out.status.success(),
+            "git apply failed: {}",
+            String::from_utf8_lossy(&apply_out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(apply_dir.join("review.ts")).unwrap(),
+            "export const v = 2;\n\nexport const tail = true;\n"
+        );
+        assert_eq!(fs::read_to_string(apply_dir.join("added.txt")).unwrap(), "extra\n");
+        assert!(!apply_dir.join("obsolete.txt").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn skip_merge_rejects_non_cow_isolation_fail_closed() {
+        let tmp = make_temp_dir("zg-skip-merge-non-cow");
+        let work = tmp.join("work");
+        let sroot = tmp.join("sandboxes");
+        let db = tmp.join("zg.db");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("marker.txt"), "original\n").unwrap();
+
+        let store = Store::open(&db).unwrap();
+        let orch = SlotOrchestrator::new(store, &sroot);
+        let (slot_id, _, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-skip-merge-shared".into()),
+                root_run_id: "root-skip-merge-shared".into(),
+                parent_run_id: None,
+                parent_slot_id: None,
+                bot_id: "bot-shared".into(),
+                bot_name: "SharedBot".into(),
+                agent: "antigravity".into(),
+                permission_mode: "full".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Shared,
+                sync_peer_call: false,
+                contract: TaskContract {
+                    contract_version: 1,
+                    goal_spec: "must fail before spawn".into(),
+                    write_scope_globs: vec![],
+                    forbidden_patterns: vec![],
+                    side_effect_class: SideEffectClass::Idempotent,
+                    compensation_cmd: None,
+                    objective_gates: vec![],
+                    required_output_fields: vec![],
+                    require_mcp_handoff: false,
+                },
+                depends_on_slots: vec![],
+                supervision: SupervisionStrategy::OneForOne,
+                max_epochs: 1,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                skip_merge: true,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec!["-c".into(), "echo mutated > marker.txt".into()],
+                    env: Default::default(),
+                    stdin_prompt: None,
+                    resume_cmd: None,
+                    resume_args: vec![],
+                    resume_stdin_prompt: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        let res = orch.wait_for_slot(&slot_id).await.unwrap();
+        assert_eq!(res.state, SlotStatus::FailedTerminal);
+        assert_eq!(fs::read_to_string(work.join("marker.txt")).unwrap(), "original\n");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn skip_merge_fails_when_patch_export_cannot_write() {
+        let tmp = make_temp_dir("zg-skip-merge-write-fail");
+        let work = tmp.join("work");
+        let sroot = tmp.join("sandboxes");
+        let db = tmp.join("zg.db");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&sroot).unwrap();
+        // Block conflicts directory creation by placing a regular file at `sroot/conflicts`.
+        fs::write(sroot.join("conflicts"), "not-a-dir\n").unwrap();
+        fs::write(work.join("app.ts"), "export const a = 1;\n").unwrap();
+
+        let store = Store::open(&db).unwrap();
+        let orch = SlotOrchestrator::new(store, &sroot);
+        let (slot_id, run_id, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-skip-merge-write-fail".into()),
+                root_run_id: "root-skip-merge-write-fail".into(),
+                parent_run_id: None,
+                parent_slot_id: None,
+                bot_id: "bot-cow".into(),
+                bot_name: "CowBot".into(),
+                agent: "antigravity".into(),
+                permission_mode: "full".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Cow,
+                sync_peer_call: false,
+                contract: TaskContract {
+                    contract_version: 1,
+                    goal_spec: "write fail".into(),
+                    write_scope_globs: vec![],
+                    forbidden_patterns: vec![],
+                    side_effect_class: SideEffectClass::Idempotent,
+                    compensation_cmd: None,
+                    objective_gates: vec![],
+                    required_output_fields: vec![],
+                    require_mcp_handoff: false,
+                },
+                depends_on_slots: vec![],
+                supervision: SupervisionStrategy::OneForOne,
+                max_epochs: 1,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                skip_merge: true,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "echo 'export const a = 2;' > app.ts && echo '{\"status\":\"done\",\"summary\":\"ok\",\"artifacts\":[],\"evidence\":[\"x\"]}'".into(),
+                    ],
+                    env: Default::default(),
+                    stdin_prompt: None,
+                    resume_cmd: None,
+                    resume_args: vec![],
+                    resume_stdin_prompt: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        let res = orch.wait_for_slot(&slot_id).await.unwrap();
+        assert_eq!(res.state, SlotStatus::FailedTerminal);
+        assert!(sroot.join(&run_id).exists(), "sandbox must be preserved when patch write fails");
 
         let _ = fs::remove_dir_all(&tmp);
     }

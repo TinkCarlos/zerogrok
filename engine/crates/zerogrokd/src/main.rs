@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Notify;
+use zerogrok_core::line_scanner::cached_current_exe_build_id;
 use zerogrok_core::slot_engine::{CreateSlotRequest, HotSwapRequest, SlotOrchestrator};
 use zerogrok_proto::{
     fnv1a_64, read_frame, write_frame, RpcRequest, RpcResponse, MAX_FRAME_BYTES,
@@ -183,15 +184,20 @@ async fn dispatch_rpc(
 ) -> RpcResponse {
     let id = req.id.clone();
     match req.op.as_str() {
-        "daemon.ping" => RpcResponse::ok(
-            id,
-            json!({
-                "pid": std::process::id(),
-                "version": env!("CARGO_PKG_VERSION"),
-                "dbPath": orch.store.db_path(),
-                "sandboxRoot": orch.sandbox_root,
-            }),
-        ),
+        "daemon.ping" => {
+            let active_runs = orch.active_run_count();
+            RpcResponse::ok(
+                id,
+                json!({
+                    "pid": std::process::id(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "buildId": cached_current_exe_build_id(),
+                    "activeRuns": active_runs,
+                    "dbPath": orch.store.db_path(),
+                    "sandboxRoot": orch.sandbox_root,
+                }),
+            )
+        }
         "daemon.resolve_codex" => {
             let requested = req.params["cmd"].as_str().unwrap_or("codex");
             let resolved = zerogrok_core::native_bin::find_and_resolve_codex(requested);
@@ -255,9 +261,16 @@ async fn dispatch_rpc(
         }
         "slot.hot_swap" => match serde_json::from_value::<HotSwapRequest>(req.params) {
             Ok(parsed) => match orch.hot_swap_slot(parsed).await {
-                Ok((new_run_id, fencing, old_run_id)) => RpcResponse::ok(
+                Ok(out) => RpcResponse::ok(
                     id,
-                    json!({ "newRunId": new_run_id, "fencing": fencing, "oldRunId": old_run_id }),
+                    json!({
+                        "newRunId": out.new_run_id,
+                        "fencing": out.fencing,
+                        "oldRunId": out.old_run_id,
+                        "inheritedPriorSandbox": out.inherited_prior_sandbox,
+                        "inheritedChangedFiles": out.inherited_changed_files,
+                        "relinkedChildRunIds": out.relinked_child_run_ids,
+                    }),
                 ),
                 Err(e) => RpcResponse::err(id, "hot_swap_failed", e),
             },
@@ -308,6 +321,13 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "--build-id" {
+        if let Some(build_id) = cached_current_exe_build_id() {
+            println!("{build_id}");
+            return;
+        }
+        std::process::exit(1);
+    }
     if args.len() < 2 || args[1] == "--version" || args[1] == "-V" {
         println!("zerogrokd {}", env!("CARGO_PKG_VERSION"));
         return;

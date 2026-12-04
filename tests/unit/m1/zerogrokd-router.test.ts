@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1012,5 +1012,828 @@ if (prompt.includes('HOLD_FOR_EP3')) {
     assert.match(postFailCaptured.prompt, /TERMINAL_SWAP_CTX/);
     assert.match(postFailCaptured.prompt, /\[Task Contract\]/);
     assert.match(postFailCaptured.prompt, /after-fail\/\*\*/);
+  });
+
+  it('performs Option B 1x silent same-bot auto-retry with failureReport injection, stops on 2nd fail, supports upstream peer_hot_swap, and skips quota failures', { timeout: 35000 }, async (t) => {
+    const { dataDir, workspaceDir, binDir } = await makeTempFixture(t);
+    await writeMockCodexBinary(binDir);
+
+    const retryStateFile = path.join(dataDir, 'flaky-count.txt');
+    const ep2ContextFile = path.join(dataDir, 'ep2-context.txt');
+    const ep3ContextFile = path.join(dataDir, 'ep3-context.txt');
+    const codexPath = path.join(binDir, 'codex');
+    const sdkClientUrl = import.meta.resolve('@modelcontextprotocol/sdk/client/index.js');
+    const sdkHttpUrl = import.meta.resolve('@modelcontextprotocol/sdk/client/streamableHttp.js');
+    const customCodexJs = `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+
+const stdin = readFileSync(0, 'utf8');
+
+if (stdin.includes('QUOTA_FAIL')) {
+  console.error("You've hit your usage limit. Try again later.");
+  process.exit(1);
+} else if (stdin.includes('DOUBLE_FAIL_THEN_PEER_SWAP')) {
+  const { Client } = await import(${JSON.stringify(sdkClientUrl)});
+  const { StreamableHTTPClientTransport } = await import(${JSON.stringify(sdkHttpUrl)});
+  let bridgeUrl = '';
+  let tokenEnvVar = 'ZEROGROK_BRIDGE_TOKEN';
+  for (const arg of process.argv) {
+    const urlMatch = /^mcp_servers\\.zerogrok\\.url=(.+)$/.exec(arg);
+    if (urlMatch) bridgeUrl = JSON.parse(urlMatch[1]);
+    const tokMatch = /^mcp_servers\\.zerogrok\\.bearer_token_env_var=(.+)$/.exec(arg);
+    if (tokMatch) tokenEnvVar = JSON.parse(tokMatch[1]);
+  }
+  const bridgeToken = process.env[tokenEnvVar] || '';
+  const client = new Client({ name: 'optb-parent', version: '1.0.0' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(bridgeUrl), {
+    requestInit: { headers: { Authorization: 'Bearer ' + bridgeToken } },
+  }));
+  const disp = JSON.parse((await client.callTool({
+    name: 'peer_dispatch',
+    arguments: { botId: 'child-worker', task: 'ALWAYS_FAIL_UNTIL_REVISED' },
+  })).content[0].text);
+  const waited = JSON.parse((await client.callTool({
+    name: 'peer_wait',
+    arguments: { runIds: [disp.runId], waitMs: 20000 },
+  })).content[0].text);
+  const failedItem = waited.results[0];
+
+  // Attempt invalid privilege escalation via peer_hot_swap -> must error
+  const badEsc = await client.callTool({
+    name: 'peer_hot_swap',
+    arguments: { runId: failedItem.runId, newBotId: 'child-full-forbidden', revisedTask: 'FIXED_TASK', waitMs: 5000 },
+  });
+  // Attempt cycle swap back to caller -> must error
+  const badCycle = await client.callTool({
+    name: 'peer_hot_swap',
+    arguments: { runId: failedItem.runId, newBotId: 'optb-parent', revisedTask: 'FIXED_TASK', waitMs: 5000 },
+  });
+  // Attempt mismatched slotId + runId -> must error
+  const badSlot = await client.callTool({
+    name: 'peer_hot_swap',
+    arguments: { runId: failedItem.runId, slotId: 'slot-wrong-id', revisedTask: 'FIXED_TASK', waitMs: 5000 },
+  });
+  // Valid upstream peer_hot_swap with revisedTask -> settles ep.3
+  const swapped = JSON.parse((await client.callTool({
+    name: 'peer_hot_swap',
+    arguments: { runId: failedItem.runId, revisedTask: 'FIXED_TASK', reason: 'parent_revised', waitMs: 15000 },
+  })).content[0].text);
+
+  const summaryObj = {
+    dispatchedRunId: disp.runId,
+    waitedStatus: failedItem.status,
+    waitedRunId: failedItem.runId,
+    waitedEpoch: failedItem.slotEpoch,
+    waitedCategory: failedItem.failureReport?.category,
+    badEscError: Boolean(badEsc.isError),
+    badCycleError: Boolean(badCycle.isError),
+    badSlotError: Boolean(badSlot.isError),
+    swappedEpoch: swapped.epoch,
+    swappedStatus: swapped.status,
+  };
+  await client.callTool({
+    name: 'submit_handoff',
+    arguments: { status: 'done', summary: JSON.stringify(summaryObj), artifacts: [], evidence: ['peer_hot_swap_ok'] },
+  });
+  await client.close();
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-optb-p' }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'msg-p', type: 'agent_message', text: 'OK' } }));
+  console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 } }));
+} else if (stdin.includes('FIXED_TASK')) {
+  writeFileSync(${JSON.stringify(ep3ContextFile)}, stdin, 'utf8');
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-ep3' }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm3', type: 'agent_message', text: '\\x60\\x60\\x60zerogrok-handoff\\n{"status":"done","summary":"ep3 fixed ok","artifacts":[],"evidence":["fixed"]}\\n\\x60\\x60\\x60' } }));
+  console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 20, total_tokens: 70 } }));
+} else if (stdin.includes('ALWAYS_FAIL_UNTIL_REVISED')) {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-af' }));
+  console.log(JSON.stringify({ type: 'item.started', item: { id: 'c1', type: 'command_execution', command: 'echo step' } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'c1', type: 'command_execution', command: 'echo step', exit_code: 0, status: 'completed' } }));
+  console.error('TRANSIENT_FAILURE_NEED_REVISION');
+  process.exit(1);
+} else if (stdin.includes('RECOVER_ON_EP2')) {
+  const prev = existsSync(${JSON.stringify(retryStateFile)}) ? Number(readFileSync(${JSON.stringify(retryStateFile)}, 'utf8')) : 0;
+  const attempt = prev + 1;
+  writeFileSync(${JSON.stringify(retryStateFile)}, String(attempt), 'utf8');
+  if (attempt === 1) {
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-ep1' }));
+    console.log(JSON.stringify({ type: 'item.started', item: { id: 'e1', type: 'tool_call', name: 'edit_file', arguments: { Path: 'src/demo.ts' } } }));
+    console.log(JSON.stringify({ type: 'item.completed', item: { id: 'e1', type: 'tool_call', name: 'edit_file', arguments: { Path: 'src/demo.ts' }, status: 'completed' } }));
+    console.error('EP1_TRANSIENT_EXIT');
+    process.exit(1);
+  }
+  writeFileSync(${JSON.stringify(ep2ContextFile)}, stdin, 'utf8');
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-ep2' }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm2', type: 'agent_message', text: '\\x60\\x60\\x60zerogrok-handoff\\n{"status":"done","summary":"recovered on silent ep2","artifacts":[],"evidence":["ep2 ok"]}\\n\\x60\\x60\\x60' } }));
+  console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 60, output_tokens: 20, total_tokens: 80 } }));
+} else if (stdin.includes('FAIL_OOB_EP3')) {
+  const args = process.argv.slice(2);
+  const cdIdx = args.indexOf('--cd');
+  const cdDir = cdIdx >= 0 ? args[cdIdx + 1] : process.cwd();
+  writeFileSync(cdDir + '/oob.txt', 'bad\\n', 'utf8');
+  console.error('STDERR_NOISE_BEFORE_SCOPE_VIOLATION');
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-oob-ep3' }));
+  process.exit(1);
+} else {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-other' }));
+  console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } }));
+}
+`;
+    await writeFile(`${codexPath}.mjs`, customCodexJs, 'utf8');
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+    t.after(() => {
+      process.env.PATH = prevPath;
+    });
+
+    const store = new BotStore({ dataDir });
+    const registry = createDefaultAdapterRegistry();
+    const router = new BotRouter({ store, registry, zerogrokdBin: RELEASE_BIN });
+    t.after(() => router.shutdownAsync());
+
+    await store.createBot({
+      id: 'flaky-bot',
+      name: 'Flaky Bot',
+      agent: 'codex',
+      permissionMode: 'full',
+      routingPrompt: 'Worker without fallbackBotIds',
+    });
+    await store.createBot({
+      id: 'optb-parent',
+      name: 'OptB Parent',
+      agent: 'codex',
+      permissionMode: 'full',
+      allowedPeerIds: ['child-worker', 'child-full-forbidden'],
+      routingPrompt: 'Lead orchestrator',
+    });
+    await store.createBot({
+      id: 'child-worker',
+      name: 'Child Worker',
+      agent: 'codex',
+      permissionMode: 'plan',
+      routingPrompt: 'Plan worker',
+    });
+    await store.createBot({
+      id: 'child-full-forbidden',
+      name: 'Child Full',
+      agent: 'codex',
+      permissionMode: 'full',
+      routingPrompt: 'Full worker',
+    });
+
+    // 1. Silent 1x same-bot auto-retry succeeds on ep.2 and returns ep.2 to dispatchBot with recoveredFromRunId
+    const silentRecovered = await router.dispatchBot({
+      botId: 'flaky-bot',
+      task: 'RECOVER_ON_EP2',
+      cwd: workspaceDir,
+      waitMs: 15_000,
+    });
+    assert.equal(silentRecovered.result.status, 'completed');
+    assert.equal(silentRecovered.result.slotEpoch, 2);
+    assert.ok(silentRecovered.result.recoveredFromRunId);
+    assert.notEqual(silentRecovered.result.runId, silentRecovered.result.recoveredFromRunId);
+    const ep2Prompt = await readFile(ep2ContextFile, 'utf8');
+    assert.match(ep2Prompt, /\[Prior Attempt Recovery Context\]/);
+    assert.match(ep2Prompt, /EP1_TRANSIENT_EXIT/);
+    assert.equal(ep2Prompt.split('[Prior Attempt Recovery Context]').length - 1, 1);
+
+    // 2. Non-recoverable quota_or_rate_limit must NOT trigger silent same-bot ep.2 retry
+    const runsBeforeQuota = (await store.listRuns()).length;
+    const quotaFail = await router.dispatchBot({
+      botId: 'flaky-bot',
+      task: 'QUOTA_FAIL',
+      cwd: workspaceDir,
+      waitMs: 15_000,
+    });
+    assert.equal(quotaFail.result.status, 'failed');
+    assert.equal(quotaFail.result.recoveredFromRunId, undefined);
+    assert.equal(quotaFail.result.failureReport?.category, 'quota_or_rate_limit');
+    assert.equal(quotaFail.result.failureReport?.recommendedAction, 'hot_swap_fallback_bot');
+    assert.equal((await store.listRuns()).length - runsBeforeQuota, 1);
+
+    // 3. Double failure stops after 1x silent retry (ep.2), delivers failureReport to upstream peer_wait,
+    //    and upstream peer_hot_swap finishes ep.3 while enforcing security/cycle/slot guards.
+    const parentRes = await router.dispatchBot({
+      botId: 'optb-parent',
+      task: 'DOUBLE_FAIL_THEN_PEER_SWAP',
+      cwd: workspaceDir,
+      waitMs: 25_000,
+    });
+    assert.equal(parentRes.result.status, 'completed');
+    const summary = JSON.parse(parentRes.result.handoff!.summary) as {
+      dispatchedRunId: string;
+      waitedStatus: string;
+      waitedRunId: string;
+      waitedEpoch: number;
+      waitedCategory: string;
+      badEscError: boolean;
+      badCycleError: boolean;
+      badSlotError: boolean;
+      swappedEpoch: number;
+      swappedStatus: string;
+    };
+    assert.equal(summary.waitedStatus, 'failed');
+    assert.equal(summary.waitedEpoch, 2);
+    assert.notEqual(summary.waitedRunId, summary.dispatchedRunId);
+    assert.equal(summary.waitedCategory, 'worker_crash');
+    assert.equal(summary.badEscError, true);
+    assert.equal(summary.badCycleError, true);
+    assert.equal(summary.badSlotError, true);
+    assert.equal(summary.swappedEpoch, 3);
+    assert.equal(summary.swappedStatus, 'completed');
+
+    const ep3Prompt = await readFile(ep3ContextFile, 'utf8');
+    assert.equal(ep3Prompt.split('[Prior Attempt Recovery Context]').length - 1, 1);
+    assert.match(ep3Prompt, /TRANSIENT_FAILURE_NEED_REVISION/);
+
+    // 4. Rejects empty/whitespace slotId mismatch & preserves daemonRow.error across hotSwapSlot when stderr is non-empty
+    await store.createBot({
+      id: 'scope-fail-ep2',
+      name: 'Scope Fail Ep2',
+      agent: 'codex',
+      permissionMode: 'full',
+      routingPrompt: 'Worker writing OOB file after stderr noise',
+    });
+    const gateEp1 = await router.dispatchBot({
+      botId: 'scope-fail-ep2',
+      task: 'ALWAYS_FAIL_UNTIL_REVISED',
+      cwd: workspaceDir,
+      writeScopeGlobs: ['allowed/**'],
+      waitMs: 15_000,
+    });
+    assert.equal(gateEp1.result.status, 'failed');
+    await assert.rejects(
+      () =>
+        router.hotSwapSlot({
+          runId: gateEp1.result.runId,
+          slotId: '   ',
+          newBotId: 'flaky-bot',
+        }),
+      (err: unknown) => (err as { code?: string })?.code === 'invalid_request',
+    );
+    const gateEp3 = await router.hotSwapSlot({
+      runId: gateEp1.result.runId,
+      newBotId: 'flaky-bot',
+      revisedTask: 'FAIL_OOB_EP3',
+      waitMs: 15_000,
+    });
+    assert.equal(gateEp3.status, 'failed');
+    assert.equal(gateEp3.failureReport?.category, 'scope_violation');
+  });
+
+  it('keeps silent thinking and silent CoW code edits alive while auto-restarting true dead stalls', { timeout: 30000 }, async (t) => {
+    const { root, dataDir, workspaceDir, binDir } = await makeTempFixture(t);
+    const fakeHome = path.join(root, 'fake-home');
+    await mkdir(fakeHome, { recursive: true });
+    const prevHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    t.after(() => {
+      process.env.HOME = prevHome;
+    });
+
+    const agyPath = path.join(binDir, 'agy');
+    const agyAttemptsFile = path.join(workspaceDir, 'agy-attempts.txt');
+    const agyScript = `#!/bin/sh
+exec "${process.execPath}" "${agyPath}.mjs" "$@"
+`;
+    const agyJs = `
+import { appendFileSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+
+const args = process.argv.slice(2);
+const prompt = args[args.length - 1] || '';
+
+if (prompt.includes('SILENT_THINKING_ALIVE')) {
+  const cid = 'conv-think-alive-1';
+  const convDir = path.join(${JSON.stringify(fakeHome)}, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const walPath = path.join(convDir, cid + '.db-wal');
+  appendFileSync(walPath, 'init');
+  console.log(JSON.stringify({ event: 'init', conversation_id: cid, init: { model: 'gemini-4-carbon-high' } }));
+  let count = 0;
+  const iv = setInterval(() => {
+    count += 1;
+    appendFileSync(walPath, 'thinking chunk ' + count + '\\n');
+    if (count >= 9) {
+      clearInterval(iv);
+      console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, step_type: 'agent_response', state: 'DONE', text_delta: 'THINKING_COMPLETED_EP1' } }));
+      console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'THINKING_COMPLETED_EP1' } }));
+    }
+  }, 250);
+} else {
+  appendFileSync(${JSON.stringify(agyAttemptsFile)}, prompt.includes('[Prior Attempt Recovery Context]') ? 'ep2\\n' : 'ep1\\n');
+  if (!prompt.includes('[Prior Attempt Recovery Context]')) {
+    console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-true-stall-1', init: { model: 'gemini-4-carbon-high' } }));
+    // Genuine dead stall: zero stdout/stderr AND zero DB/file writes -> MUST timeout & auto-retry.
+    setInterval(() => {}, 1000);
+  } else {
+    console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-ok-ep2', init: { model: 'gemini-4-carbon-high' } }));
+    console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, step_type: 'agent_response', state: 'DONE', text_delta: 'RECOVERED_EP2' } }));
+    console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'RECOVERED_EP2' } }));
+  }
+}
+`;
+    const codexPath = path.join(binDir, 'codex');
+    const codexScript = `#!/bin/sh
+exec "${process.execPath}" "${codexPath}.mjs" "$@"
+`;
+    const codexJs = `
+import { appendFileSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+
+const stdin = readFileSync(0, 'utf8');
+if (stdin.includes('SILENT_CODE_EDIT_ALIVE')) {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-silent-edit' }));
+  let count = 0;
+  const iv = setInterval(() => {
+    count += 1;
+    appendFileSync(path.join(process.cwd(), 'silent-work.txt'), 'edit-' + count + '\\n');
+    if (count >= 8) {
+      clearInterval(iv);
+      console.log(JSON.stringify({ type: 'item.completed', item: { id: 'msg-edit', type: 'agent_message', text: 'SILENT_EDIT_DONE' } }));
+      console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 } }));
+    }
+  }, 280);
+}
+`;
+    await Promise.all([
+      writeFile(agyPath, agyScript, { mode: 0o755 }),
+      writeFile(`${agyPath}.mjs`, agyJs, 'utf8'),
+      writeFile(codexPath, codexScript, { mode: 0o755 }),
+      writeFile(`${codexPath}.mjs`, codexJs, 'utf8'),
+    ]);
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+    t.after(() => {
+      process.env.PATH = prevPath;
+    });
+
+    const store = new BotStore({ dataDir });
+    await store.createBot({
+      id: 'agy-reviewer',
+      name: 'Agy Reviewer',
+      agent: 'antigravity',
+      permissionMode: 'plan',
+      routingPrompt: 'Review code',
+    });
+    await store.createBot({
+      id: 'codex-editor',
+      name: 'Codex Editor',
+      agent: 'codex',
+      permissionMode: 'full',
+      routingPrompt: 'Edit code',
+    });
+
+    const daemonBin = existsSync(DIST_BIN) ? DIST_BIN : RELEASE_BIN;
+    if (!existsSync(daemonBin)) {
+      t.skip('zerogrokd binary not built');
+      return;
+    }
+    const router = new BotRouter({
+      store,
+      registry: createDefaultAdapterRegistry(),
+      zerogrokdBin: daemonBin,
+      idleWatchdogTickMs: 50,
+      daemonIdleFallbackGraceMs: 4_000,
+    });
+    t.after(async () => {
+      await router.shutdownAsync();
+    });
+
+    // 1. Silent thinking (stdout silent ~2.25s > idleTimeoutMs=1000ms) survives without being killed or restarted
+    const thinkingAlive = await router.dispatchBot({
+      botId: 'agy-reviewer',
+      task: 'SILENT_THINKING_ALIVE',
+      cwd: workspaceDir,
+      idleTimeoutMs: 1_000,
+      waitMs: 20_000,
+    });
+    assert.equal(thinkingAlive.result.status, 'completed', JSON.stringify(thinkingAlive));
+    assert.equal(thinkingAlive.result.slotEpoch, 1);
+    assert.equal(thinkingAlive.result.recoveredFromRunId, undefined);
+    assert.match(thinkingAlive.result.output, /THINKING_COMPLETED_EP1/);
+
+    // 2. Silent workspace code edits in CoW sandbox (stdout silent ~2.24s > idleTimeoutMs=1000ms) survive and merge
+    const codingAlive = await router.dispatchBot({
+      botId: 'codex-editor',
+      task: 'SILENT_CODE_EDIT_ALIVE',
+      cwd: workspaceDir,
+      idleTimeoutMs: 1_000,
+      waitMs: 20_000,
+    });
+    assert.equal(codingAlive.result.status, 'completed', JSON.stringify(codingAlive));
+    assert.equal(codingAlive.result.slotEpoch, 1);
+    assert.equal(codingAlive.result.recoveredFromRunId, undefined);
+    assert.match(await readFile(path.join(workspaceDir, 'silent-work.txt'), 'utf8'), /edit-8/);
+
+    // 3. Genuine dead stall (zero stdout + zero thinking DB + zero workspace writes) triggers TransportTimeout & ep.2 recovery
+    const recovered = await router.dispatchBot({
+      botId: 'agy-reviewer',
+      task: 'STALL_EP1_THEN_RECOVER',
+      cwd: workspaceDir,
+      idleTimeoutMs: 1_000,
+      waitMs: 20_000,
+    });
+    assert.equal(recovered.result.status, 'completed', JSON.stringify(recovered));
+    assert.equal(recovered.result.slotEpoch, 2);
+    assert.ok(recovered.result.recoveredFromRunId, 'Expected recoveredFromRunId pointing to timed-out ep.1');
+    assert.match(recovered.result.output, /RECOVERED_EP2/);
+    const attempts = (await readFile(agyAttemptsFile, 'utf8')).trim().split('\n');
+    assert.deepEqual(attempts, ['ep1', 'ep2']);
+  });
+
+  it('cancels zerogrokd running bot and descendant process tree immediately via cancelConversationRuns while isolating other conversations', {
+    skip: process.platform === 'win32',
+    timeout: 20_000,
+  }, async (t) => {
+    const { dataDir, workspaceDir, binDir } = await makeTempFixture(t);
+    const daemonBin = existsSync(DIST_BIN) ? DIST_BIN : RELEASE_BIN;
+    if (!existsSync(daemonBin)) {
+      t.skip('zerogrokd binary not built');
+      return;
+    }
+
+    const childPidFile = path.join(dataDir, 'child-pid.txt');
+    const convBPidFile = path.join(dataDir, 'conv-b-pid.txt');
+    const mockPiPath = path.join(binDir, 'pi');
+    await writeFile(
+      mockPiPath,
+      `#!/bin/sh
+exec "${process.execPath}" "${mockPiPath}.mjs" "$@"
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(
+      `${mockPiPath}.mjs`,
+      `import { readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+
+const args = process.argv.slice(2);
+const prompt = args.join(' ');
+
+if (prompt.includes('KEEP_RUNNING_CONVB')) {
+  writeFileSync(${JSON.stringify(convBPidFile)}, String(process.pid));
+  console.log(JSON.stringify({ type: 'agent_start' }));
+  setTimeout(() => {
+    console.log(JSON.stringify({
+      type: 'message_end',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'CONVB_DONE' }] },
+    }));
+    process.exit(0);
+  }, 1500);
+} else {
+  const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    stdio: 'ignore',
+  });
+  writeFileSync(${JSON.stringify(childPidFile)}, String(grandchild.pid));
+  console.log(JSON.stringify({ type: 'agent_start' }));
+  setInterval(() => {}, 1000);
+}
+`,
+    );
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${binDir}:${prevPath}`;
+    t.after(() => {
+      process.env.PATH = prevPath;
+    });
+
+    const store = new BotStore({ dataDir });
+    await store.createBot({
+      id: 'pi-daemon-worker',
+      name: 'Pi Daemon Worker',
+      agent: 'pi',
+      permissionMode: 'full',
+      routingPrompt: 'Run daemon task',
+    });
+
+    const router = new BotRouter({
+      store,
+      registry: createDefaultAdapterRegistry(),
+      zerogrokdBin: daemonBin,
+    });
+    t.after(async () => {
+      await router.shutdownAsync();
+    });
+
+    const convA = 'conv-daemon-stop-a';
+    const convB = 'conv-daemon-keep-b';
+    const runA = await router.dispatchBot({
+      botId: 'pi-daemon-worker',
+      task: 'LONG_CONVA_TASK',
+      cwd: workspaceDir,
+      conversationId: convA,
+      waitMs: 100,
+    });
+    assert.equal(runA.result.status, 'running');
+
+    const runB = await router.dispatchBot({
+      botId: 'pi-daemon-worker',
+      task: 'KEEP_RUNNING_CONVB',
+      cwd: workspaceDir,
+      conversationId: convB,
+      waitMs: 100,
+    });
+    assert.equal(runB.result.status, 'running');
+
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && (!existsSync(childPidFile) || !existsSync(convBPidFile))) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.equal(existsSync(childPidFile), true, 'Grandchild PID file must exist before cancel');
+    const grandchildPid = Number((await readFile(childPidFile, 'utf8')).trim());
+    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 1);
+
+    const t0 = Date.now();
+    const cancelRes = await router.cancelConversationRuns(convA);
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(cancelRes.cancelled, true);
+    assert.ok(cancelRes.cancelledRunIds.includes(runA.result.runId));
+    assert.equal(cancelRes.cancelledRunIds.includes(runB.result.runId), false);
+    assert.ok(elapsedMs < 3_000, `Expected immediate cancel <3000ms, got ${elapsedMs}ms`);
+
+    const finalA = await store.getRun(runA.result.runId);
+    assert.equal(finalA?.status, 'cancelled');
+
+    const pollDeadDeadline = Date.now() + 2_000;
+    let grandchildAlive = true;
+    while (Date.now() < pollDeadDeadline) {
+      try {
+        process.kill(grandchildPid, 0);
+        await new Promise((r) => setTimeout(r, 40));
+      } catch {
+        grandchildAlive = false;
+        break;
+      }
+    }
+    assert.equal(grandchildAlive, false, 'Descendant process tree of convA must be dead');
+
+    const finalB = await router.waitForRun(runB.result.runId, 6_000);
+    assert.equal(finalB?.status, 'completed');
+
+    // Late hotSwapSlot against an already-cancelled conversation must be rejected without reviving epoch+1.
+    await assert.rejects(
+      () =>
+        router.hotSwapSlot({
+          slotId: runA.result.slotId,
+          runId: runA.result.runId,
+          reason: 'late_retry_after_cancel',
+          waitMs: 0,
+        }),
+      /failed_terminal|aborted|cancelled|cancel/i,
+    );
+    const convARunsAfterSwap = (await store.listRuns()).filter(
+      (r) => (r.rootRunId ?? r.runId) === runA.result.runId,
+    );
+    assert.equal(convARunsAfterSwap.length, 1);
+    assert.equal(convARunsAfterSwap[0].status, 'cancelled');
+  });
+
+  it('carries over failed CoW sandbox, injects progressSummary, and re-links direct child runs across router.hotSwapSlot', { timeout: 25000 }, async (t) => {
+    const { dataDir, workspaceDir, binDir } = await makeTempFixture(t);
+    const mockCodex = path.join(binDir, 'codex');
+    await writeFile(
+      mockCodex,
+      `#!/usr/bin/env node
+const { writeFileSync, readFileSync, existsSync } = require('node:fs');
+const prompt = readFileSync(0, 'utf8') + ' ' + process.argv.join(' ');
+if (prompt.includes('EPOCH2_CONTINUE')) {
+  if (!prompt.includes('Continue with unit tests after partial_work.txt')) {
+    console.error('missing progressSummary in prompt');
+    process.exit(2);
+  }
+  if (!prompt.includes('child-test-run')) {
+    console.error('missing linked child in prompt');
+    process.exit(3);
+  }
+  const prev = existsSync('partial_work.txt') ? readFileSync('partial_work.txt', 'utf8') : '';
+  writeFileSync('partial_work.txt', prev + 'step2_done\\n');
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'th-carry' }));
+  console.log(JSON.stringify({
+    type: 'item.completed',
+    item: { type: 'agent_message', text: '\`\`\`zerogrok-handoff\\n{"status":"done","summary":"resumed and merged","artifacts":[],"evidence":["partial_work.txt"]}\\n\`\`\`' }
+  }));
+  console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 50 } }));
+  process.exit(0);
+}
+if (prompt.includes('EPOCH1_FAIL_PARTIAL')) {
+  if (!existsSync('partial_work.txt')) {
+    writeFileSync('partial_work.txt', 'step1_done\\n');
+  }
+  console.error('simulated epoch 1 crash');
+  process.exit(1);
+}
+process.exit(0);
+`,
+    );
+    await chmod(mockCodex, 0o755);
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+    t.after(() => {
+      process.env.PATH = prevPath;
+    });
+
+    const store = new BotStore({ dataDir });
+    await store.createBot({
+      id: 'codex-be',
+      name: 'Backend Codex',
+      agent: 'codex',
+      permissionMode: 'full',
+      routingPrompt: 'Backend',
+    });
+    const router = new BotRouter({ store, registry: createDefaultAdapterRegistry() });
+    t.after(async () => {
+      await router.shutdownAsync();
+    });
+
+    const ep1 = await router.dispatchBot({
+      botId: 'codex-be',
+      task: 'EPOCH1_FAIL_PARTIAL',
+      cwd: workspaceDir,
+      waitMs: 15_000,
+    });
+    // Wait for optional 1x silent auto-retry to settle as failed.
+    const latestFailed = await router.resolveLatestEpochRun(ep1.result.runId);
+    const failedRun =
+      latestFailed && latestFailed.status === 'running'
+        ? await router.waitForRun(latestFailed.runId, 15_000)
+        : latestFailed;
+    assert.ok(failedRun);
+    assert.equal(failedRun.status, 'failed');
+    assert.equal(existsSync(path.join(workspaceDir, 'partial_work.txt')), false);
+
+    // Seed a direct child run (`测试`) pointing to latest failed epoch so hotSwapSlot re-links it.
+    await store.appendRun({
+      runId: 'child-test-run',
+      botId: 'bot-d02da751',
+      botName: '测试',
+      agent: 'pi',
+      permissionMode: 'plan',
+      cwd: workspaceDir,
+      task: 'Verify backend',
+      status: 'completed',
+      ownerPid: process.pid,
+      exitCode: 0,
+      output: 'ok',
+      commandPreview: 'pi',
+      startedAt: new Date().toISOString(),
+      parentRunId: failedRun.runId,
+      rootRunId: ep1.result.runId,
+      slotId: 'slot-child-test',
+      slotEpoch: 1,
+    });
+
+    const swap = await router.hotSwapSlot({
+      slotId: ep1.result.slotId,
+      runId: failedRun.runId,
+      revisedTask: 'EPOCH2_CONTINUE',
+      progressSummary: 'Continue with unit tests after partial_work.txt',
+      reason: 'resume_failed_backend',
+      waitMs: 15_000,
+    });
+    assert.equal(swap.status, 'completed');
+    assert.equal(swap.inheritedPriorSandbox, true);
+    assert.deepEqual(swap.relinkedChildRunIds, ['child-test-run']);
+    assert.equal(
+      await readFile(path.join(workspaceDir, 'partial_work.txt'), 'utf8'),
+      'step1_done\nstep2_done\n',
+    );
+
+    const newRec = await store.getRun(swap.newRunId);
+    assert.deepEqual(newRec?.fromRunIds, [failedRun.runId]);
+    const relinkedChild = await store.getRun('child-test-run');
+    assert.equal(relinkedChild?.parentRunId, swap.newRunId);
+  });
+
+  it('runs writable multi-model fan-out via zerogrokd CoW with skipMerge=true, produces .patch files, and leaves real_cwd untouched', { timeout: 25000 }, async (t) => {
+    const { dataDir, workspaceDir, binDir } = await makeTempFixture(t);
+    await writeFile(path.join(workspaceDir, 'target.ts'), 'export const value = 1;\n');
+
+    const mockCodex = path.join(binDir, 'codex');
+    await writeFile(
+      mockCodex,
+      `#!/usr/bin/env node
+const { writeFileSync } = require('node:fs');
+writeFileSync('target.ts', 'export const value = "from-codex";\\n');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'th-mm-codex' }));
+console.log(JSON.stringify({
+  type: 'item.completed',
+  item: { type: 'agent_message', text: '\`\`\`zerogrok-handoff\\n{"status":"done","summary":"codex edit ready","artifacts":[],"evidence":["target.ts"]}\\n\`\`\`' }
+}));
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 20 } }));
+`,
+    );
+    const mockPi = path.join(binDir, 'pi');
+    await writeFile(
+      mockPi,
+      `#!/usr/bin/env node
+const { writeFileSync } = require('node:fs');
+writeFileSync('target.ts', 'export const value = "from-pi";\\n');
+console.log(JSON.stringify({ type: 'session', version: 3, id: 'pi-mm-1', cwd: process.cwd() }));
+console.log(JSON.stringify({
+  type: 'message_end',
+  message: {
+    role: 'assistant',
+    model: 'openai/gpt-6.2-sol',
+    content: [{ type: 'text', text: '\`\`\`zerogrok-handoff\\n{"status":"done","summary":"pi edit ready","artifacts":[],"evidence":["target.ts"]}\\n\`\`\`' }],
+    usage: { input: 40, output: 15, totalTokens: 55 }
+  }
+}));
+`,
+    );
+    await chmod(mockCodex, 0o755);
+    await chmod(mockPi, 0o755);
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+    t.after(() => {
+      process.env.PATH = prevPath;
+    });
+
+    const store = new BotStore({ dataDir });
+    await store.createBot({
+      id: 'dual-coder',
+      name: 'Dual Coder',
+      agent: 'pi',
+      model: 'openai/gpt-6.2-sol',
+      extraModels: [{ agent: 'codex', model: 'gpt-6.1-terra' }],
+      routingPrompt: 'Implement critical fixes',
+      permissionMode: 'full',
+    });
+
+    const router = new BotRouter({ store, registry: createDefaultAdapterRegistry() });
+    t.after(async () => {
+      await router.shutdownAsync();
+    });
+
+    const res = await router.dispatchBotMultiModel({
+      botId: 'dual-coder',
+      task: 'update target.ts safely',
+      cwd: workspaceDir,
+      multiModel: true,
+      waitMs: 15_000,
+    });
+
+    assert.equal(res.isError, false, JSON.stringify(res.result, null, 2));
+    assert.equal(res.result.skipMerge, true);
+    assert.equal(res.result.runs.length, 2);
+    for (const item of res.result.runs) {
+      assert.equal(item.status, 'completed');
+      assert.equal(item.mergeStatus, 'skipped');
+      assert.ok(item.changedFiles?.includes('target.ts'));
+      assert.ok(item.diffPatchPath && existsSync(item.diffPatchPath), `missing diff patch for ${item.agent}`);
+      const patchContent = await readFile(item.diffPatchPath!, 'utf8');
+      assert.ok(
+        patchContent.includes(item.agent === 'codex' ? 'from-codex' : 'from-pi'),
+        `patch must contain ${item.agent} change`,
+      );
+    }
+    // Workspace original file MUST remain untouched because skipMerge=true
+    assert.equal(await readFile(path.join(workspaceDir, 'target.ts'), 'utf8'), 'export const value = 1;\n');
+
+    // hotSwapSlot must validate BotStore admission BEFORE spawning daemon when another task on a different model is active
+    const piSlotRun = res.result.runs.find((r) => r.agent === 'pi')!;
+    const otherTaskPromise = router.dispatchBot({
+      botId: 'dual-coder',
+      task: 'other unrelated task',
+      cwd: workspaceDir,
+      waitMs: 15_000,
+    });
+    // Actually wait for pi-only run if fast, or inject an active running record on dual-coder with codex:gpt-6.1-terra for another task
+    await otherTaskPromise;
+    await store.appendRun({
+      runId: 'active-other-task',
+      botId: 'dual-coder',
+      botName: 'Dual Coder',
+      agent: 'codex',
+      permissionMode: 'full',
+      cwd: workspaceDir,
+      task: 'other concurrent task',
+      status: 'running',
+      ownerPid: process.pid,
+      exitCode: null,
+      output: '',
+      commandPreview: 'codex',
+      startedAt: new Date().toISOString(),
+      isolationMode: 'cow',
+      modelProfileKey: 'codex:gpt-6.1-terra',
+    });
+    await assert.rejects(
+      router.hotSwapSlot({
+        runId: piSlotRun.runId,
+        reason: 'retry_after_other_task',
+        waitMs: 0,
+      }),
+      (err: unknown) => (err as { code?: string })?.code === 'multi_model_task_mismatch',
+    );
+    const runsAfterRejectedSwap = await store.listRuns();
+    assert.equal(
+      runsAfterRejectedSwap.filter((r) => r.fromRunIds?.includes(piSlotRun.runId)).length,
+      0,
+      'rejected hotSwapSlot must not persist an orphan run record',
+    );
   });
 });

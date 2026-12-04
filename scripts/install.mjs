@@ -14,6 +14,7 @@ const REQUIRED_DIST_FILES = [
   'dist/mcp/runtime.mjs',
   'dist/build-manifest.json',
   'dist/hooks/pre-invocation.mjs',
+  'dist/hooks/stop.mjs',
   'dist/adapters/pi-ask-guard.mjs',
   'dist/adapters/pi-bridge.mjs',
   'dist/cli/peer.mjs',

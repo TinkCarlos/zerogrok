@@ -3,15 +3,21 @@ import { z } from 'zod';
 import {
   AGENT_TYPES,
   BOT_RUN_STATUSES,
+  FAILURE_CATEGORIES,
+  FAILURE_RECOMMENDED_ACTIONS,
   HANDOFF_ARTIFACT_KINDS,
   HANDOFF_STATUSES,
   ISOLATION_MODES,
+  MAX_EXTRA_MODELS_PER_BOT,
   MERGE_STATUSES,
   PERMISSION_MODES,
+  modelProfileKey,
   type BotConfig,
   type BotCreateInput,
+  type BotModelProfile,
   type BotRunRecord,
   type BotUpdateInput,
+  type FailureReport,
   type HandoffArtifact,
   type HandoffEnvelope,
   type RunOutputRef,
@@ -123,6 +129,21 @@ export const RunOutputRefSchema: z.ZodType<RunOutputRef> = z.object({
   bytes: z.number().int().nonnegative(),
   truncated: z.boolean(),
 });
+
+export const FailureReportSchema: z.ZodType<FailureReport> = z.object({
+  category: z.enum(FAILURE_CATEGORIES),
+  reason: z.string().trim().min(1).max(400),
+  recoverable: z.boolean(),
+  attemptEpoch: z.number().int().positive().optional(),
+  maxEpochs: z.number().int().positive().optional(),
+  stepsCompleted: z.number().int().nonnegative(),
+  toolCallsTotal: z.number().int().nonnegative(),
+  toolSummary: z.string().trim().min(1).max(240).optional(),
+  touchedFiles: z.array(z.string().trim().min(1).max(512)).max(12),
+  recentActions: z.array(z.string().trim().min(1).max(240)).max(5),
+  tailExcerpt: z.string().trim().min(1).max(400).optional(),
+  recommendedAction: z.enum(FAILURE_RECOMMENDED_ACTIONS),
+});
 const OptionValueRegex = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$/;
 const OptionValueSchema = z
   .string()
@@ -148,6 +169,56 @@ const OptionalOptionValueUpdateSchema = z
   ])
   .optional();
 
+export const BotModelProfileSchema: z.ZodType<BotModelProfile> = z.object({
+  agent: AgentTypeSchema,
+  model: z.string().trim().optional().transform((v) => (v ? v : undefined)),
+  contextWindow: OptionalOptionValueCreateSchema,
+  reasoningEffort: OptionalOptionValueCreateSchema,
+  speedMode: OptionalOptionValueCreateSchema,
+});
+
+export const ExtraModelsSchema = z
+  .array(BotModelProfileSchema)
+  .max(MAX_EXTRA_MODELS_PER_BOT, `A bot supports at most ${MAX_EXTRA_MODELS_PER_BOT} extra models (5 total including primary)`)
+  .superRefine((items, ctx) => {
+    const seen = new Set<string>();
+    items.forEach((item, index) => {
+      const key = modelProfileKey(item);
+      if (seen.has(key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [index],
+          message: `Duplicate extra model profile "${key}"`,
+        });
+      }
+      seen.add(key);
+    });
+  });
+
+function validateUniqueExtraModelsAgainstPrimary(
+  data: {
+    agent: (typeof AGENT_TYPES)[number];
+    model?: string;
+    contextWindow?: string;
+    reasoningEffort?: string;
+    speedMode?: string;
+    extraModels?: BotModelProfile[];
+  },
+  ctx: z.RefinementCtx,
+): void {
+  if (!data.extraModels?.length) return;
+  const primaryKey = modelProfileKey(data);
+  data.extraModels.forEach((item, index) => {
+    if (modelProfileKey(item) === primaryKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['extraModels', index],
+        message: `Extra model profile "${primaryKey}" duplicates the bot primary model`,
+      });
+    }
+  });
+}
+
 export const BotCreateSchema: z.ZodType<BotCreateInput> = z.object({
   id: BotIdSchema.optional(),
   name: z.string().trim().min(1, 'Bot name is required').max(100),
@@ -156,6 +227,7 @@ export const BotCreateSchema: z.ZodType<BotCreateInput> = z.object({
   contextWindow: OptionalOptionValueCreateSchema,
   reasoningEffort: OptionalOptionValueCreateSchema,
   speedMode: OptionalOptionValueCreateSchema,
+  extraModels: ExtraModelsSchema.optional().transform((v) => (v && v.length > 0 ? v : undefined)),
   routingPrompt: z.string().trim().min(1, 'Routing prompt is required').max(10_000),
   systemPrompt: z.string().trim().optional().transform((v) => (v ? v : undefined)),
   permissionMode: PermissionModeSchema,
@@ -165,7 +237,7 @@ export const BotCreateSchema: z.ZodType<BotCreateInput> = z.object({
   timeoutMs: TimeoutSchema.optional(),
   idleTimeoutMs: TimeoutSchema.optional(),
   extraArgs: ExtraArgsSchema.optional().transform((v) => (v && v.length > 0 ? v : undefined)),
-});
+}).superRefine(validateUniqueExtraModelsAgainstPrimary);
 
 export const BotUpdateSchema: z.ZodType<BotUpdateInput> = z.object({
   id: BotIdSchema,
@@ -175,6 +247,7 @@ export const BotUpdateSchema: z.ZodType<BotUpdateInput> = z.object({
   contextWindow: OptionalOptionValueUpdateSchema,
   reasoningEffort: OptionalOptionValueUpdateSchema,
   speedMode: OptionalOptionValueUpdateSchema,
+  extraModels: z.union([ExtraModelsSchema, z.null()]).optional(),
   routingPrompt: z.string().trim().min(1).max(10_000).optional(),
   systemPrompt: z.union([z.string().trim(), z.null()]).optional(),
   permissionMode: PermissionModeSchema.optional(),
@@ -194,6 +267,7 @@ export const BotConfigSchema: z.ZodType<BotConfig> = z.object({
   contextWindow: OptionValueSchema.optional(),
   reasoningEffort: OptionValueSchema.optional(),
   speedMode: OptionValueSchema.optional(),
+  extraModels: ExtraModelsSchema.optional(),
   routingPrompt: z.string().trim().min(1).max(10_000),
   systemPrompt: z.string().trim().min(1).optional(),
   permissionMode: PermissionModeSchema,
@@ -205,7 +279,7 @@ export const BotConfigSchema: z.ZodType<BotConfig> = z.object({
   extraArgs: ExtraArgsSchema.optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
-});
+}).superRefine(validateUniqueExtraModelsAgainstPrimary);
 
 export const RunTokenUsageSchema = z.object({
   inputTokens: z.number().nonnegative(),
@@ -319,6 +393,7 @@ export const BotRunRecordSchema: z.ZodType<BotRunRecord> = z.object({
   fromRunIds: z.array(z.string().min(1)).max(6).optional(),
   peerReadRunIds: z.array(z.string().min(1)).max(16).optional(),
   handoff: HandoffEnvelopeSchema.optional(),
+  failureReport: FailureReportSchema.optional(),
   outputRef: RunOutputRefSchema.optional(),
   telemetry: RunTelemetrySchema.optional(),
   retriedFromRunId: z.string().min(1).optional(),
@@ -328,6 +403,11 @@ export const BotRunRecordSchema: z.ZodType<BotRunRecord> = z.object({
   isolationMode: z.enum(ISOLATION_MODES).optional(),
   mergeStatus: z.enum(MERGE_STATUSES).optional(),
   supersededByRunId: z.string().min(1).optional(),
+  multiModelGroupId: z.string().min(1).optional(),
+  multiModelTaskHash: z.string().min(1).optional(),
+  modelProfileKey: z.string().min(1).optional(),
+  diffPatchPath: z.string().min(1).optional(),
+  changedFiles: z.array(z.string().min(1)).max(512).optional(),
 });
 
 export function normalizeBotRecord(raw: unknown): BotConfig | null {
@@ -342,6 +422,21 @@ export function normalizeBotRecord(raw: unknown): BotConfig | null {
   }
   if (typeof candidate.speedMode === 'string' && !candidate.speedMode.trim()) {
     delete candidate.speedMode;
+  }
+  if (Array.isArray(candidate.extraModels)) {
+    const cleaned = candidate.extraModels
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => {
+        const copy = { ...item };
+        for (const key of ['model', 'contextWindow', 'reasoningEffort', 'speedMode'] as const) {
+          if (typeof copy[key] === 'string' && !(copy[key] as string).trim()) {
+            delete copy[key];
+          }
+        }
+        return copy;
+      });
+    if (cleaned.length === 0) delete candidate.extraModels;
+    else candidate.extraModels = cleaned;
   }
   if (typeof candidate.systemPrompt === 'string' && !candidate.systemPrompt.trim()) {
     delete candidate.systemPrompt;

@@ -281,4 +281,203 @@ describe('Inline Bot Conversation Card', () => {
     bridge.onhostcontextchanged?.({ theme: 'dark' });
     assert.equal(doc.documentElement.getAttribute('data-theme'), 'light');
   });
+
+  it('renders multi-model dispatch results cleanly in zh and en without breaking single-run cards', async () => {
+    const doc = new FakeDoc();
+    const root = doc.createElement('div');
+    const bridge: InlineCardBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      callServerTool: async ({ name }) => {
+        if (name === 'bots_list') {
+          return { content: [], structuredContent: { bots: [], locale: 'zh' } };
+        }
+        return { content: [], structuredContent: { runs: [] } };
+      },
+    };
+
+    await mountInlineCardApp(root as unknown as HTMLElement, bridge, { initialLocale: 'zh' });
+    bridge.ontoolresult?.({
+      isError: false,
+      content: [],
+      structuredContent: {
+        multiModel: true,
+        multiModelGroupId: 'grp-ic-1',
+        multiModelTaskHash: 'hash-ic',
+        botId: 'code-reviewer',
+        botName: '代码评审',
+        permissionMode: 'full',
+        status: 'completed',
+        skipMerge: true,
+        runIds: ['r1', 'r2'],
+        summary: { total: 2, running: 0, completed: 2, failed: 0, denied: 0 },
+        output: 'cross-check ready',
+        runs: [
+          {
+            runId: 'r1',
+            botId: 'code-reviewer',
+            agent: 'antigravity',
+            model: 'gemini-4-carbon-high',
+            modelProfileKey: 'antigravity:gemini-4-carbon-high',
+            permissionMode: 'full',
+            status: 'completed',
+            exitCode: 0,
+            output: 'ok1',
+            durationMs: 120,
+            mergeStatus: 'skipped',
+            diffPatchPath: '/tmp/r1.patch',
+          },
+          {
+            runId: 'r2',
+            botId: 'code-reviewer',
+            agent: 'codex',
+            model: 'gpt-6.1-terra',
+            modelProfileKey: 'codex:gpt-6.1-terra',
+            permissionMode: 'full',
+            status: 'completed',
+            exitCode: 0,
+            output: 'ok2',
+            durationMs: 150,
+            mergeStatus: 'skipped',
+            diffPatchPath: '/tmp/r2.patch',
+          },
+        ],
+      },
+    });
+    assert.match(root.textContent, /2 模型同任务/);
+    assert.match(root.textContent, /多模型（不自动合并）/);
+    assert.match(root.textContent, /antigravity\/gemini-4-carbon-high/);
+    assert.match(root.textContent, /codex\/gpt-6\.1-terra/);
+  });
+
+  it('updates multi-model pills on refresh and keeps aggregate status running until all models settle', async () => {
+    const doc = new FakeDoc();
+    const root = doc.createElement('div');
+    let phase = 1;
+    const bridge: InlineCardBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      callServerTool: async ({ name }) => {
+        if (name === 'bots_list') {
+          return { content: [], structuredContent: { bots: [], locale: 'zh' } };
+        }
+        if (name === 'bots_run_history') {
+          const runs: Partial<BotRunRecord>[] =
+            phase === 1
+              ? [
+                  { runId: 'r1', rootRunId: 'grp-poll-1', botId: 'code-reviewer', agent: 'antigravity', permissionMode: 'full', status: 'completed', durationMs: 100, handoff: { status: 'done', summary: 'model 1 ok', artifacts: [], evidence: [], source: 'mcp_tool' } },
+                  { runId: 'r2', rootRunId: 'grp-poll-1', botId: 'code-reviewer', agent: 'codex', permissionMode: 'full', status: 'running', durationMs: 110 },
+                ]
+              : [
+                  { runId: 'r1', rootRunId: 'grp-poll-1', botId: 'code-reviewer', agent: 'antigravity', permissionMode: 'full', status: 'completed', durationMs: 100 },
+                  { runId: 'r2', rootRunId: 'grp-poll-1', botId: 'code-reviewer', agent: 'codex', permissionMode: 'full', status: 'completed', durationMs: 220, diffPatchPath: '/tmp/r2.patch', mergeStatus: 'skipped' },
+                ];
+          return { content: [], structuredContent: { runs, projects: [] } };
+        }
+        return { content: [], structuredContent: {} };
+      },
+    };
+
+    const { refresh } = await mountInlineCardApp(root as unknown as HTMLElement, bridge, { initialLocale: 'zh' });
+    bridge.ontoolresult?.({
+      isError: false,
+      content: [],
+      structuredContent: {
+        multiModel: true,
+        multiModelGroupId: 'grp-poll-1',
+        multiModelTaskHash: 'hash-poll',
+        botId: 'code-reviewer',
+        botName: '代码评审',
+        permissionMode: 'full',
+        status: 'running',
+        skipMerge: true,
+        runIds: ['r1', 'r2'],
+        summary: { total: 2, running: 2, completed: 0, failed: 0, denied: 0 },
+        output: 'cross-check running',
+        runs: [
+          { runId: 'r1', botId: 'code-reviewer', agent: 'antigravity', model: 'm1', modelProfileKey: 'antigravity:m1', permissionMode: 'full', status: 'running', exitCode: null, output: '', durationMs: 0 },
+          { runId: 'r2', botId: 'code-reviewer', agent: 'codex', model: 'm2', modelProfileKey: 'codex:m2', permissionMode: 'full', status: 'running', exitCode: null, output: '', durationMs: 0 },
+        ],
+      },
+    });
+    await refresh();
+    // Model 1 finished, Model 2 still running -> overall badge MUST still show 运行中 (running), NOT 已完成
+    assert.match(root.textContent, /运行中/);
+    assert.match(root.textContent, /antigravity\/m1 · 已完成/);
+    assert.match(root.textContent, /codex\/m2 · 运行中/);
+
+    phase = 2;
+    await refresh();
+    assert.match(root.textContent, /已完成/);
+    assert.match(root.textContent, /codex\/m2 · 已完成/);
+    assert.match(root.textContent, /共 2 模型 · 完成 2 · 不自动合并/);
+    bridge.onteardown?.({} as never, {} as never);
+  });
+
+  it('never dumps raw JSON on multi-model partial failure (isError=true) and clears stale epoch error on supersededByRunId recovery', async () => {
+    const doc = new FakeDoc();
+    const root = doc.createElement('div');
+    let phase = 1;
+    const bridge: InlineCardBridge = {
+      connect: async () => {},
+      getHostContext: () => ({ theme: 'light', locale: 'zh' }),
+      callServerTool: async ({ name }) => {
+        if (name === 'bots_list') {
+          return { content: [], structuredContent: { bots: [], locale: 'zh' } };
+        }
+        if (name === 'bots_run_history') {
+          const runs: Partial<BotRunRecord>[] =
+            phase === 1
+              ? [
+                  { runId: 'mm-e1-a', rootRunId: 'grp-fail', botId: 'reviewer', agent: 'pi', permissionMode: 'full', status: 'completed', durationMs: 90 },
+                  { runId: 'mm-e1-b', rootRunId: 'grp-fail', botId: 'reviewer', agent: 'codex', permissionMode: 'full', status: 'failed', durationMs: 80, error: 'rate limit', supersededByRunId: 'mm-e2-b' },
+                  { runId: 'mm-e2-b', rootRunId: 'grp-fail', botId: 'reviewer', agent: 'codex', permissionMode: 'full', status: 'running', durationMs: 30 },
+                ]
+              : [
+                  { runId: 'mm-e1-a', rootRunId: 'grp-fail', botId: 'reviewer', agent: 'pi', permissionMode: 'full', status: 'completed', durationMs: 90 },
+                  { runId: 'mm-e1-b', rootRunId: 'grp-fail', botId: 'reviewer', agent: 'codex', permissionMode: 'full', status: 'failed', durationMs: 80, error: 'rate limit', supersededByRunId: 'mm-e2-b' },
+                  { runId: 'mm-e2-b', rootRunId: 'grp-fail', botId: 'reviewer', agent: 'codex', permissionMode: 'full', status: 'completed', durationMs: 140, diffPatchPath: '/tmp/e2.patch', mergeStatus: 'skipped' },
+                ];
+          return { content: [], structuredContent: { runs, projects: [] } };
+        }
+        return { content: [], structuredContent: {} };
+      },
+    };
+
+    const { refresh } = await mountInlineCardApp(root as unknown as HTMLElement, bridge, { initialLocale: 'zh' });
+    const rawJsonPayload = {
+      multiModel: true,
+      multiModelGroupId: 'grp-fail',
+      multiModelTaskHash: 'hash-fail',
+      botId: 'reviewer',
+      botName: '代码评审',
+      permissionMode: 'full',
+      status: 'failed',
+      skipMerge: true,
+      runIds: ['mm-e1-a', 'mm-e1-b'],
+      summary: { total: 2, running: 0, completed: 1, failed: 1, denied: 0 },
+      runs: [
+        { runId: 'mm-e1-a', botId: 'reviewer', agent: 'pi', model: 'm1', modelProfileKey: 'pi:m1', permissionMode: 'full', status: 'completed', exitCode: 0, output: 'ok', durationMs: 90 },
+        { runId: 'mm-e1-b', botId: 'reviewer', agent: 'codex', model: 'm2', modelProfileKey: 'codex:m2', permissionMode: 'full', status: 'failed', exitCode: 1, output: '', error: 'rate limit', durationMs: 80 },
+      ],
+    };
+    bridge.ontoolresult?.({
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify(rawJsonPayload) }],
+      structuredContent: rawJsonPayload,
+    });
+    assert.doesNotMatch(root.textContent, /"multiModelGroupId"/);
+    assert.match(root.textContent, /共 2 模型 · 完成 1 · 失败 1 · 不自动合并/);
+
+    await refresh();
+    assert.match(root.textContent, /运行中/);
+    assert.match(root.textContent, /共 2 模型 · 完成 1 · 运行中 1 · 不自动合并/);
+
+    phase = 2;
+    await refresh();
+    assert.match(root.textContent, /已完成/);
+    assert.match(root.textContent, /共 2 模型 · 完成 2 · 不自动合并/);
+    assert.doesNotMatch(root.textContent, /rate limit/);
+    bridge.onteardown?.({} as never, {} as never);
+  });
 });
