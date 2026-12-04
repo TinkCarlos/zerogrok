@@ -32,6 +32,7 @@ export const UPDATER_RUNTIME_ENTRIES = [
   'hooks.json',
   'assets',
   'rules',
+  'skills',
   'dist',
 ] as const;
 
@@ -44,6 +45,7 @@ export const UPDATER_REQUIRED_DIST_FILES = [
   'dist/adapters/pi-ask-guard.mjs',
   'dist/adapters/pi-bridge.mjs',
   'dist/cli/peer.mjs',
+  'dist/cli/acp-runner.mjs',
   'dist/ui/manager.html',
   'dist/ui/inline-card.html',
 ] as const;

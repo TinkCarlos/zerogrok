@@ -12,6 +12,7 @@ import { PluginUpdater, UPDATER_REQUIRED_DIST_FILES, compareSemver } from '../..
 async function createSamplePluginDir(root: string, version: string, serverContent = 'console.log("server v1");\n', runtimeContent = 'export const v = 1;\n'): Promise<void> {
   await mkdir(path.join(root, 'assets'), { recursive: true });
   await mkdir(path.join(root, 'rules'), { recursive: true });
+  await mkdir(path.join(root, 'skills/zerogrok-playbook'), { recursive: true });
   await mkdir(path.join(root, 'dist/mcp'), { recursive: true });
   await mkdir(path.join(root, 'dist/hooks'), { recursive: true });
   await mkdir(path.join(root, 'dist/adapters'), { recursive: true });
@@ -23,6 +24,7 @@ async function createSamplePluginDir(root: string, version: string, serverConten
   await writeFile(path.join(root, 'hooks.json'), JSON.stringify({}));
   await writeFile(path.join(root, 'assets/logo.svg'), '<svg></svg>');
   await writeFile(path.join(root, 'rules/AGENTS.md'), '# rules');
+  await writeFile(path.join(root, 'skills/zerogrok-playbook/SKILL.md'), '---\nname: zerogrok-playbook\ndescription: Playbook\n---\n');
 
   const managerRaw = `<!doctype html><html><head></head><body>v${version}</body></html>`;
   const inlineRaw = `<!doctype html><html><head></head><body>inline v${version}</body></html>`;

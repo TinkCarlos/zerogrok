@@ -25,6 +25,7 @@
     "hooks.json",
     "assets/**",
     "rules/**",
+    "skills/**",
     "dist/**",
     "!dist/bin/**",
     "README.md",

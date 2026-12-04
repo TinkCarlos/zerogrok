@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const RUNTIME_ENTRIES = ['plugin.json', 'mcp_config.json', 'hooks.json', 'assets', 'rules', 'dist'];
+const RUNTIME_ENTRIES = ['plugin.json', 'mcp_config.json', 'hooks.json', 'assets', 'rules', 'skills', 'dist'];
 const USAGE = `Usage: npx zerogrok [--dry-run]
 
 Validates the bundled ZeroGrok plugin and installs it into Antigravity via \`agy plugin install\`.

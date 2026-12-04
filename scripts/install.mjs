@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { assertBuildManifest, buildManifest } from '../src/mcp/artifacts.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const RUNTIME_ENTRIES = ['plugin.json', 'mcp_config.json', 'hooks.json', 'assets', 'rules', 'dist'];
+const RUNTIME_ENTRIES = ['plugin.json', 'mcp_config.json', 'hooks.json', 'assets', 'rules', 'skills', 'dist'];
 const REQUIRED_DIST_FILES = [
   'dist/mcp/server.mjs',
   'dist/mcp/runtime.mjs',
@@ -18,6 +18,7 @@ const REQUIRED_DIST_FILES = [
   'dist/adapters/pi-ask-guard.mjs',
   'dist/adapters/pi-bridge.mjs',
   'dist/cli/peer.mjs',
+  'dist/cli/acp-runner.mjs',
   'dist/ui/manager.html',
   'dist/ui/inline-card.html',
 ];

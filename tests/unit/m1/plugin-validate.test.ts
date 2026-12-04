@@ -22,9 +22,10 @@ describe('Antigravity Plugin Manifest Validation', () => {
     assert.equal(report.components.hooks, 1);
     assert.equal(report.components.mcpServers, 1);
     assert.equal(report.components.rules, 1);
+    assert.equal(report.components.skills, 1);
   });
 
-  it('uses strict JSON manifests and frontmatter-free AGENTS.md under 24KB', async () => {
+  it('uses strict JSON manifests and frontmatter-free AGENTS.md under 3KB', async () => {
     const pluginJson = JSON.parse(await readFile(path.join(REPO_ROOT, 'plugin.json'), 'utf8'));
     assert.equal(pluginJson.name, 'zerogrok');
     assert.equal(pluginJson.displayName, 'ZeroGrok');
@@ -46,6 +47,6 @@ describe('Antigravity Plugin Manifest Validation', () => {
 
     const rulesMd = await readFile(path.join(REPO_ROOT, 'rules/AGENTS.md'), 'utf8');
     assert.ok(!rulesMd.startsWith('---'));
-    assert.ok(Buffer.byteLength(rulesMd, 'utf8') < 24_000);
+    assert.ok(Buffer.byteLength(rulesMd, 'utf8') <= 3_072);
   });
 });
