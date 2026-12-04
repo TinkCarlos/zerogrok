@@ -7,7 +7,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { buildManifest, withUiBuildId } from '../../../src/mcp/artifacts.ts';
-import { PluginUpdater, UPDATER_REQUIRED_DIST_FILES, compareSemver } from '../../../src/mcp/updater.ts';
+import {
+  PluginUpdater,
+  UPDATER_REQUIRED_DIST_FILES,
+  compareSemver,
+  createProxyAwareFetch,
+  formatUpdaterError,
+  resolveProxyUrlForTarget,
+} from '../../../src/mcp/updater.ts';
 
 async function createSamplePluginDir(root: string, version: string, serverContent = 'console.log("server v1");\n', runtimeContent = 'export const v = 1;\n'): Promise<void> {
   await mkdir(path.join(root, 'assets'), { recursive: true });
@@ -260,5 +267,195 @@ describe('PluginUpdater (npm auto-update)', () => {
     assert.equal(upToDate?.phase, 'up_to_date');
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(appliedEvents.length, 1);
+  });
+
+  it('resolves HTTPS_PROXY/HTTP_PROXY/NO_PROXY and formats nested error causes cleanly', () => {
+    const npmUrl = new URL('https://registry.npmjs.org/zerogrok/latest');
+    const httpUrl = new URL('http://registry.npmjs.org/zerogrok/latest');
+
+    assert.equal(
+      resolveProxyUrlForTarget(npmUrl, { HTTPS_PROXY: '127.0.0.1:7897' })?.toString(),
+      'http://127.0.0.1:7897/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget(npmUrl, { https_proxy: 'http://lower:1', HTTPS_PROXY: 'http://upper:2' })?.toString(),
+      'http://upper:2/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget(httpUrl, { HTTPS_PROXY: 'http://only-https:7897', HTTP_PROXY: 'http://only-http:7897' })?.toString(),
+      'http://only-http:7897/',
+    );
+    assert.equal(resolveProxyUrlForTarget(npmUrl, { HTTPS_PROXY: 'socks5://127.0.0.1:7897' }), undefined);
+
+    // NO_PROXY rules: exact, subdomain, port, IPv6, wildcard
+    assert.equal(resolveProxyUrlForTarget(npmUrl, { HTTPS_PROXY: 'http://127.0.0.1:7897', NO_PROXY: 'registry.npmjs.org' }), undefined);
+    assert.equal(resolveProxyUrlForTarget(npmUrl, { HTTPS_PROXY: 'http://127.0.0.1:7897', NO_PROXY: '.npmjs.org' }), undefined);
+    assert.equal(resolveProxyUrlForTarget(npmUrl, { HTTPS_PROXY: 'http://127.0.0.1:7897', NO_PROXY: 'npmjs.org:443' }), undefined);
+    assert.equal(
+      resolveProxyUrlForTarget(npmUrl, { HTTPS_PROXY: 'http://127.0.0.1:7897', NO_PROXY: 'npmjs.org:8443' })?.toString(),
+      'http://127.0.0.1:7897/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget(new URL('http://[::1]:8080/x'), { HTTP_PROXY: 'http://127.0.0.1:7897', NO_PROXY: '[::1]:8080' }),
+      undefined,
+    );
+    assert.equal(resolveProxyUrlForTarget(npmUrl, { HTTPS_PROXY: 'http://127.0.0.1:7897', NO_PROXY: '*' }), undefined);
+
+    const cause = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    const top = new Error('fetch failed', { cause });
+    assert.equal(formatUpdaterError(top), 'fetch failed (ECONNRESET: socket hang up)');
+    const credErr = new Error('connect https://user:secret@proxy.local:7897 failed');
+    assert.equal(formatUpdaterError(credErr), 'connect https://***@proxy.local:7897 failed');
+  });
+
+  it('downloads and applies updates via HTTP_PROXY and bypasses when NO_PROXY matches', async () => {
+    const pluginRoot = path.join(tmpDir, 'installed');
+    await createSamplePluginDir(pluginRoot, '0.1.0');
+
+    const pkgSrcRoot = path.join(tmpDir, 'pkg-proxy/package');
+    await createSamplePluginDir(pkgSrcRoot, '0.2.0', 'console.log("server v1");\n', 'export const v = 2;\n');
+    const tgzPath = path.join(tmpDir, 'v020.tgz');
+    execFileSync('tar', ['-czf', tgzPath, '-C', path.join(tmpDir, 'pkg-proxy'), 'package']);
+    const tgzBytes = await readFile(tgzPath);
+    const sha512 = `sha512-${crypto.createHash('sha512').update(tgzBytes).digest('base64')}`;
+
+    const proxiedUrls: string[] = [];
+    let registryPort = 0;
+    const registryServer = http.createServer((req, res) => {
+      if (req.url === '/zerogrok/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          version: '0.2.0',
+          dist: { tarball: `http://127.0.0.1:${registryPort}/zerogrok-0.2.0.tgz`, integrity: sha512 },
+        }));
+        return;
+      }
+      if (req.url === '/zerogrok-0.2.0.tgz') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(tgzBytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const proxyServer = http.createServer((req, res) => {
+      proxiedUrls.push(req.url ?? '');
+      const target = new URL(req.url!);
+      const upstream = http.request(
+        {
+          host: target.hostname,
+          port: Number(target.port || '80'),
+          method: req.method,
+          path: `${target.pathname}${target.search}`,
+          headers: { ...req.headers, host: target.host },
+        },
+        (upRes) => {
+          res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+          upRes.pipe(res);
+        },
+      );
+      upstream.on('error', (err) => {
+        res.writeHead(502);
+        res.end(err.message);
+      });
+      req.pipe(upstream);
+    });
+
+    await new Promise<void>((resolve) => registryServer.listen(0, '127.0.0.1', resolve));
+    registryPort = (registryServer.address() as { port: number }).port;
+    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+    const proxyPort = (proxyServer.address() as { port: number }).port;
+
+    try {
+      const updaterViaProxy = new PluginUpdater({
+        pluginRoot,
+        registryUrl: `http://127.0.0.1:${registryPort}`,
+        fetchImpl: createProxyAwareFetch({ HTTP_PROXY: `http://127.0.0.1:${proxyPort}`, NO_PROXY: '' }),
+        getActiveRunCount: () => 0,
+        getAutoUpdateEnabled: () => true,
+      });
+
+      const applied = await updaterViaProxy.downloadAndInstallUpdate();
+      assert.equal(applied.phase, 'applied');
+      assert.equal(applied.currentVersion, '0.2.0');
+      assert.ok(proxiedUrls.some((u) => u.endsWith('/zerogrok/latest')));
+      assert.ok(proxiedUrls.some((u) => u.endsWith('/zerogrok-0.2.0.tgz')));
+
+      const beforeNoProxyCount = proxiedUrls.length;
+      const updaterBypassed = new PluginUpdater({
+        pluginRoot,
+        registryUrl: `http://127.0.0.1:${registryPort}`,
+        fetchImpl: createProxyAwareFetch({ HTTP_PROXY: `http://127.0.0.1:${proxyPort}`, NO_PROXY: '127.0.0.1' }),
+        getActiveRunCount: () => 0,
+        getAutoUpdateEnabled: () => true,
+      });
+      const upToDate = await updaterBypassed.checkForUpdate();
+      assert.equal(upToDate.phase, 'up_to_date');
+      assert.equal(proxiedUrls.length, beforeNoProxyCount, 'NO_PROXY=127.0.0.1 bypasses proxy');
+    } finally {
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+      await new Promise<void>((resolve) => registryServer.close(() => resolve()));
+    }
+  });
+
+  it('sends HTTP CONNECT with Proxy-Authorization, surfaces CONNECT errors, and aborts cleanly', async () => {
+    const pluginRoot = path.join(tmpDir, 'installed');
+    await createSamplePluginDir(pluginRoot, '0.1.0');
+
+    const connectRequests: Array<{ url?: string; proxyAuth?: string }> = [];
+    let holdConnect = false;
+    const heldSockets = new Set<import('node:stream').Duplex>();
+
+    const connectProxy = http.createServer();
+    connectProxy.on('connect', (req, socket) => {
+      connectRequests.push({
+        url: req.url,
+        proxyAuth: typeof req.headers['proxy-authorization'] === 'string' ? req.headers['proxy-authorization'] : undefined,
+      });
+      if (holdConnect) {
+        heldSockets.add(socket);
+        socket.once('close', () => heldSockets.delete(socket));
+        return;
+      }
+      socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      socket.destroy();
+    });
+
+    await new Promise<void>((resolve) => connectProxy.listen(0, '127.0.0.1', resolve));
+    const proxyPort = (connectProxy.address() as { port: number }).port;
+
+    try {
+      const proxyFetch = createProxyAwareFetch({
+        HTTPS_PROXY: `http://alice:s3cr3t@127.0.0.1:${proxyPort}`,
+        NO_PROXY: '',
+      });
+      const updater = new PluginUpdater({
+        pluginRoot,
+        registryUrl: 'https://registry.npmjs.org',
+        fetchImpl: proxyFetch,
+        getActiveRunCount: () => 0,
+        getAutoUpdateEnabled: () => true,
+      });
+      const failed = await updater.checkForUpdate();
+      assert.equal(failed.phase, 'error');
+      assert.match(failed.error ?? '', /Proxy CONNECT failed with HTTP 502/);
+      assert.equal(connectRequests.length, 1);
+      assert.equal(connectRequests[0].url, 'registry.npmjs.org:443');
+      assert.equal(
+        connectRequests[0].proxyAuth,
+        `Basic ${Buffer.from('alice:s3cr3t').toString('base64')}`,
+      );
+
+      // AbortSignal cancels an in-flight CONNECT cleanly without hanging
+      holdConnect = true;
+      await assert.rejects(
+        () => proxyFetch('https://registry.npmjs.org/zerogrok/latest', { signal: AbortSignal.timeout(80) }),
+        (err: Error) => err.name === 'TimeoutError' || /abort/i.test(err.message),
+      );
+      for (const s of heldSockets) s.destroy();
+    } finally {
+      await new Promise<void>((resolve) => connectProxy.close(() => resolve()));
+    }
   });
 });

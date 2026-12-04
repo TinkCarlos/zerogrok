@@ -657,7 +657,7 @@ function autoBoot(): void {
   const root = document.getElementById('inline-app');
   if (!root) return;
   const isStandalone = typeof window.parent !== 'undefined' && window.parent === window;
-  const app = new App({ name: 'ZeroGrok Inline', version: '0.1.5' }, {});
+  const app = new App({ name: 'ZeroGrok Inline', version: '0.1.6' }, {});
   void mountInlineCardApp(root, app, { standalone: isStandalone });
 }
 
