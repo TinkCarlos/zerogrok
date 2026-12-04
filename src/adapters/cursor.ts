@@ -1132,6 +1132,7 @@ export const cursorAdapter: AgentAdapter = {
       cmd,
       args,
       cwd: req.cwd,
+      env: { ZEROGROK_CHILD_RUN: '1' },
       ...(cleanup ? { cleanup } : {}),
       enforcementNote,
     };

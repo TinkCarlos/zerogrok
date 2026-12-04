@@ -813,6 +813,18 @@ export function classifyFailureCategory(input: {
     };
   }
   if (
+    lower.includes('tokenbudgetexceeded') ||
+    lower.includes('token_budget_exceeded') ||
+    lower.includes('token budget exceeded')
+  ) {
+    return {
+      category: 'quota_or_rate_limit',
+      reason: rawReason,
+      recoverable: false,
+      recommendedAction: 'escalate_to_user',
+    };
+  }
+  if (
     lower.includes('contractgatefailed') ||
     lower.includes('contract_gate_failed') ||
     lower.includes('objective_gate_failed') ||

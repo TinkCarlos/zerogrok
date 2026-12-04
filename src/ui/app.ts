@@ -439,6 +439,8 @@ interface FormDraft {
   allowedPeerIds: string;
   allowedPeersTouched?: boolean;
   extraArgs: string;
+  cliCommand: string;
+  maxTotalTokens: string;
   enabled: boolean;
   enabledTouched?: boolean;
   error?: LocalizableText;
@@ -702,6 +704,8 @@ function createEmptyForm(mode: 'create' | 'edit', bot?: BotConfig): FormDraft {
       idleTimeoutMs: bot.idleTimeoutMs !== undefined ? String(bot.idleTimeoutMs) : '',
       allowedPeerIds: bot.allowedPeerIds?.join(', ') ?? '',
       extraArgs: formatExtraArgsInput(bot.extraArgs),
+      cliCommand: bot.cliCommand ?? '',
+      maxTotalTokens: bot.maxTotalTokens !== undefined ? String(bot.maxTotalTokens) : '',
       enabled: bot.enabled,
       submitting: false,
     };
@@ -727,6 +731,8 @@ function createEmptyForm(mode: 'create' | 'edit', bot?: BotConfig): FormDraft {
     idleTimeoutMs: '',
     allowedPeerIds: '',
     extraArgs: '',
+    cliCommand: '',
+    maxTotalTokens: '',
     enabled: true,
     submitting: false,
   };
@@ -3081,6 +3087,8 @@ export async function mountManagerApp(
     const timeoutRaw = form.timeoutMs.trim();
     const idleTimeoutRaw = form.idleTimeoutMs.trim();
     const allowedPeersRaw = form.allowedPeerIds.trim();
+    const cliCommand = form.cliCommand.trim();
+    const maxTokensRaw = form.maxTotalTokens.trim();
     const parsedArgs = parseExtraArgsInput(form.extraArgs);
 
     if (!name) {
@@ -3117,6 +3125,16 @@ export async function mountManagerApp(
         return;
       }
       timeoutMs = n;
+    }
+    let maxTotalTokens: number | undefined;
+    if (maxTokensRaw) {
+      const n = Number(maxTokensRaw);
+      if (!Number.isInteger(n) || n <= 0 || n > 1_000_000_000) {
+        form.error = (t) => t.errMaxTotalTokensInvalid;
+        render();
+        return;
+      }
+      maxTotalTokens = n;
     }
     let idleTimeoutMs: number | undefined;
     if (idleTimeoutRaw) {
@@ -3215,6 +3233,8 @@ export async function mountManagerApp(
         if (idleTimeoutMs !== undefined) payload.idleTimeoutMs = idleTimeoutMs;
         if (parsedAllowedPeers.length > 0) payload.allowedPeerIds = parsedAllowedPeers;
         if (parsedArgs.args.length > 0) payload.extraArgs = parsedArgs.args;
+        if (cliCommand) payload.cliCommand = cliCommand;
+        if (maxTotalTokens !== undefined) payload.maxTotalTokens = maxTotalTokens;
 
         const res = await callTool<{ bot: BotConfig }>('bots_create', payload);
         ++rosterRequest;
@@ -3248,6 +3268,8 @@ export async function mountManagerApp(
           ...(includeIdle ? { idleTimeoutMs: idleTimeoutMs !== undefined ? idleTimeoutMs : null } : {}),
           ...(includePeers ? { allowedPeerIds: parsedAllowedPeers.length > 0 ? parsedAllowedPeers : null } : {}),
           extraArgs: parsedArgs.args.length > 0 ? parsedArgs.args : null,
+          cliCommand: cliCommand ? cliCommand : null,
+          maxTotalTokens: maxTotalTokens !== undefined ? maxTotalTokens : null,
         };
         const res = await callTool<{ bot: BotConfig }>('bots_update', payload);
         ++rosterRequest;
@@ -4095,6 +4117,20 @@ export async function mountManagerApp(
       form.model = modelInput.value;
       syncFormVariantFromModel(catalog, form);
       syncFormPreflight();
+      const warnText = t.thinkingQuotaWarning(form.reasoningEffort, form.model);
+      const warnEl = grid.querySelector('[data-role="thinking-quota-warning"]');
+      const reasoningField = grid.querySelector('#bot-form-reasoning')?.closest('.field');
+      if (warnText) {
+        if (warnEl) {
+          warnEl.textContent = warnText;
+        } else if (reasoningField) {
+          reasoningField.appendChild(
+            el('div', { className: 'hint-box hint-box-warn', 'data-role': 'thinking-quota-warning' }, [warnText]),
+          );
+        }
+      } else if (warnEl) {
+        warnEl.remove();
+      }
     });
     modelInput.addEventListener('change', () => {
       form.model = modelInput.value;
@@ -4219,11 +4255,15 @@ export async function mountManagerApp(
       },
     });
     const reasoningHint = t.agentOptionHint(form.agent, 'reasoning', caps.supportsEffort);
+    const thinkingWarn = t.thinkingQuotaWarning(form.reasoningEffort, form.model);
     grid.appendChild(
       el('div', { className: 'field' }, [
         el('label', { className: 'field-label', for: 'bot-form-reasoning' }, [t.formReasoningLabel]),
         reasoningSelect,
         el('div', { className: 'hint-box' }, [reasoningHint]),
+        ...(thinkingWarn
+          ? [el('div', { className: 'hint-box hint-box-warn', 'data-role': 'thinking-quota-warning' }, [thinkingWarn])]
+          : []),
       ]),
     );
 
@@ -4632,6 +4672,36 @@ export async function mountManagerApp(
     });
     grid.appendChild(
       el('label', { className: 'field field-full' }, [el('span', { className: 'field-label' }, [t.formExtraArgsLabel]), extraArgsInput]),
+    );
+
+    if (form.agent === 'acp' || form.cliCommand) {
+      const cliCommandInput = el('input', {
+        type: 'text',
+        name: 'cliCommand',
+        placeholder: t.formCliCommandPlaceholder,
+      });
+      cliCommandInput.value = form.cliCommand;
+      cliCommandInput.addEventListener('input', () => {
+        form.cliCommand = cliCommandInput.value;
+      });
+      grid.appendChild(
+        el('label', { className: 'field field-full' }, [el('span', { className: 'field-label' }, [t.formCliCommandLabel]), cliCommandInput]),
+      );
+    }
+
+    const maxTokensInput = el('input', {
+      type: 'number',
+      name: 'maxTotalTokens',
+      min: '1',
+      max: '1000000000',
+      placeholder: t.formMaxTotalTokensPlaceholder,
+    });
+    maxTokensInput.value = form.maxTotalTokens;
+    maxTokensInput.addEventListener('input', () => {
+      form.maxTotalTokens = maxTokensInput.value;
+    });
+    grid.appendChild(
+      el('label', { className: 'field' }, [el('span', { className: 'field-label' }, [t.formMaxTotalTokensLabel]), maxTokensInput]),
     );
 
     // Idle Timeout + Allowed Peer Bot IDs

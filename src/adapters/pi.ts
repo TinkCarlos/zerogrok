@@ -377,6 +377,179 @@ export function resolvePiBridgePath(): string {
   return candidates.find((candidate) => existsSync(candidate)) ?? candidates[2];
 }
 
+function buildPiInvocationInternal(
+  bot: BotConfig,
+  req: { task: string; cwd: string; context?: string; mcpBridge?: AdapterMcpBridgeSpec },
+  resumeSessionId?: string,
+): InvocationSpec {
+  const cmd = resolveBinaryPath(['pi'], PI_FALLBACK_PATHS) ?? 'pi';
+  const sessionDir = path.join(os.tmpdir(), 'zg-pi-sessions', bot.id);
+  const sessionArgs = resumeSessionId
+    ? ['--session-dir', sessionDir, '--session', resumeSessionId]
+    : bot.sessionPersistence === true
+      ? ['--session-dir', sessionDir]
+      : ['--no-session'];
+  const args: string[] = ['-p', '--mode', 'json', ...sessionArgs];
+
+  if (bot.model?.trim()) {
+    args.push('--model', bot.model.trim());
+  }
+  if (bot.reasoningEffort?.trim()) {
+    args.push('--thinking', bot.reasoningEffort.trim());
+  }
+
+  let extra = sanitizePiExtraArgs(bot.extraArgs, bot.permissionMode);
+  if (bot.reasoningEffort?.trim()) {
+    extra = sanitizeExtraArgs(extra, new Set(['--thinking']), PI_VALUE_FLAGS);
+  }
+
+  const requiresGuard =
+    bot.permissionMode === 'chat' || bot.permissionMode === 'plan' || bot.permissionMode === 'ask';
+  const guardPath = requiresGuard ? resolvePiGuardPath() : '';
+  const bridge = bot.permissionMode !== 'chat' ? req.mcpBridge : undefined;
+  const bridgePath = bridge ? resolvePiBridgePath() : undefined;
+  let env: Record<string, string> = { ZEROGROK_CHILD_RUN: '1' };
+  let modePreamble: string | undefined;
+  let enforcementNote: string;
+
+  switch (bot.permissionMode) {
+    case 'chat':
+      args.push('--no-tools', '--no-mcp', '--no-approve', '--no-extensions', '-e', guardPath);
+      env = { ...env, PI_BOT_PERMISSION_MODE: 'chat' };
+      modePreamble = 'Chat mode: pure conversation / Q&A only. Do not modify files or invoke any tools.';
+      enforcementNote = 'pi:chat (--no-tools --no-mcp --no-approve --no-extensions + pi-ask-guard)';
+      break;
+    case 'plan':
+      if (bridge && bridgePath) {
+        args.push(
+          '--tools',
+          'read,grep,find,ls,mcp__zerogrok__*',
+          '--no-approve',
+          '--no-extensions',
+          '-e',
+          guardPath,
+          '-e',
+          bridgePath,
+        );
+        env = {
+          ...env,
+          PI_BOT_PERMISSION_MODE: 'plan',
+          PI_BOT_ALLOWED_BRIDGE_TOOLS: bridge.allowedToolNames
+            .map((t) => `mcp__zerogrok__${t}`)
+            .join(','),
+          ZEROGROK_BRIDGE_URL: bridge.url,
+          ZEROGROK_BRIDGE_TOKEN: bridge.token,
+          ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
+        };
+        enforcementNote = 'pi:plan (--tools read,grep,find,ls,mcp__zerogrok__* --no-approve --no-extensions + pi-ask-guard + zerogrok-mcp)';
+      } else {
+        args.push('--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve', '--no-extensions', '-e', guardPath);
+        env = { ...env, PI_BOT_PERMISSION_MODE: 'plan' };
+        enforcementNote = 'pi:plan (--tools read,grep,find,ls --no-mcp --no-approve --no-extensions + pi-ask-guard)';
+      }
+      modePreamble =
+        'Plan mode: read-only exploration and planning only. Do not edit files or execute mutating commands.';
+      break;
+    case 'ask':
+      if (bridge && bridgePath) {
+        args.push(
+          '--tools',
+          'read,bash,edit,write,grep,find,ls,mcp__zerogrok__*',
+          '--no-approve',
+          '--no-extensions',
+          '-e',
+          guardPath,
+          '-e',
+          bridgePath,
+        );
+        env = {
+          ...env,
+          PI_BOT_PERMISSION_MODE: 'ask',
+          PI_BOT_ALLOWED_BRIDGE_TOOLS: bridge.allowedToolNames
+            .map((t) => `mcp__zerogrok__${t}`)
+            .join(','),
+          ZEROGROK_BRIDGE_URL: bridge.url,
+          ZEROGROK_BRIDGE_TOKEN: bridge.token,
+          ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
+        };
+        enforcementNote = 'pi:ask (--no-approve --no-extensions + pi-ask-guard fail-closed + zerogrok-mcp)';
+      } else {
+        args.push(
+          '--tools',
+          'read,bash,edit,write,grep,find,ls',
+          '--no-mcp',
+          '--no-approve',
+          '--no-extensions',
+          '-e',
+          guardPath,
+        );
+        env = { ...env, PI_BOT_PERMISSION_MODE: 'ask' };
+        enforcementNote = 'pi:ask (--no-mcp --no-approve --no-extensions + pi-ask-guard fail-closed)';
+      }
+      modePreamble =
+        'Ask mode: read-only tools are permitted, but any file edit, write, or shell command requires explicit user approval.';
+      break;
+    case 'agent':
+      if (bridge && bridgePath) {
+        args.push(
+          '--tools',
+          'read,bash,edit,write,grep,find,ls,mcp__zerogrok__*',
+          '--no-approve',
+          '--no-extensions',
+          '-e',
+          bridgePath,
+        );
+        env = {
+          ...env,
+          ZEROGROK_BRIDGE_URL: bridge.url,
+          ZEROGROK_BRIDGE_TOKEN: bridge.token,
+          ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
+        };
+        enforcementNote = 'pi:agent (--tools read,bash,edit,write,grep,find,ls,mcp__zerogrok__* --no-approve --no-extensions + zerogrok-mcp)';
+      } else {
+        args.push('--tools', 'read,bash,edit,write,grep,find,ls', '--no-approve', '--no-extensions');
+        enforcementNote = 'pi:agent (--tools read,bash,edit,write,grep,find,ls --no-approve --no-extensions)';
+      }
+      break;
+    case 'full':
+      if (bridge && bridgePath) {
+        args.push('--tools', 'read,bash,edit,write,grep,find,ls,mcp__zerogrok__*', '--approve', '-e', bridgePath);
+        env = {
+          ...env,
+          ZEROGROK_BRIDGE_URL: bridge.url,
+          ZEROGROK_BRIDGE_TOKEN: bridge.token,
+          ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
+        };
+        enforcementNote = 'pi:full (--tools read,bash,edit,write,grep,find,ls,mcp__zerogrok__* --approve + zerogrok-mcp)';
+      } else {
+        args.push('--tools', 'read,bash,edit,write,grep,find,ls', '--approve');
+        enforcementNote = 'pi:full (--tools read,bash,edit,write,grep,find,ls --approve)';
+      }
+      break;
+  }
+
+  if (extra.length > 0) {
+    args.push(...extra);
+  }
+
+  const ctxWindow = bot.contextWindow?.trim();
+  const modelTrimmed = bot.model?.trim() ?? '';
+  if (ctxWindow && (!modelTrimmed || modelTrimmed.startsWith('cursor/') || !modelTrimmed.includes('/'))) {
+    env = { ...env, PI_CURSOR_CONTEXT: ctxWindow };
+  }
+
+  const prompt = buildPrompt(req.task, bot.systemPrompt, req.context, modePreamble);
+  args.push('--', prompt);
+
+  return {
+    cmd,
+    args,
+    cwd: req.cwd,
+    env,
+    enforcementNote,
+  };
+}
+
 export const piAdapter: AgentAdapter = {
   agent: 'pi',
   mcpBridgeModes: ['plan', 'ask', 'agent', 'full'],
@@ -522,156 +695,14 @@ export const piAdapter: AgentAdapter = {
     bot: BotConfig,
     req: { task: string; cwd: string; context?: string; mcpBridge?: AdapterMcpBridgeSpec },
   ): InvocationSpec {
-    const cmd = resolveBinaryPath(['pi'], PI_FALLBACK_PATHS) ?? 'pi';
-    const args: string[] = ['-p', '--mode', 'json', '--no-session'];
+    return buildPiInvocationInternal(bot, req);
+  },
 
-    if (bot.model?.trim()) {
-      args.push('--model', bot.model.trim());
-    }
-    if (bot.reasoningEffort?.trim()) {
-      args.push('--thinking', bot.reasoningEffort.trim());
-    }
-
-    let extra = sanitizePiExtraArgs(bot.extraArgs, bot.permissionMode);
-    if (bot.reasoningEffort?.trim()) {
-      extra = sanitizeExtraArgs(extra, new Set(['--thinking']), PI_VALUE_FLAGS);
-    }
-
-    const requiresGuard =
-      bot.permissionMode === 'chat' || bot.permissionMode === 'plan' || bot.permissionMode === 'ask';
-    const guardPath = requiresGuard ? resolvePiGuardPath() : '';
-    const bridge = bot.permissionMode !== 'chat' ? req.mcpBridge : undefined;
-    const bridgePath = bridge ? resolvePiBridgePath() : undefined;
-    let env: Record<string, string> = { ZEROGROK_CHILD_RUN: '1' };
-    let modePreamble: string | undefined;
-    let enforcementNote: string;
-
-    switch (bot.permissionMode) {
-      case 'chat':
-        args.push('--no-tools', '--no-mcp', '--no-approve', '-e', guardPath);
-        env = { ...env, PI_BOT_PERMISSION_MODE: 'chat' };
-        modePreamble = 'Chat mode: pure conversation / Q&A only. Do not modify files or invoke any tools.';
-        enforcementNote = 'pi:chat (--no-tools --no-mcp --no-approve + pi-ask-guard)';
-        break;
-      case 'plan':
-        if (bridge && bridgePath) {
-          args.push(
-            '--tools',
-            'read,grep,find,ls,mcp__zerogrok__*',
-            '--no-approve',
-            '-e',
-            guardPath,
-            '-e',
-            bridgePath,
-          );
-          env = {
-            ...env,
-            PI_BOT_PERMISSION_MODE: 'plan',
-            PI_BOT_ALLOWED_BRIDGE_TOOLS: bridge.allowedToolNames
-              .map((t) => `mcp__zerogrok__${t}`)
-              .join(','),
-            ZEROGROK_BRIDGE_URL: bridge.url,
-            ZEROGROK_BRIDGE_TOKEN: bridge.token,
-            ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
-          };
-          enforcementNote = 'pi:plan (--tools read,grep,find,ls,mcp__zerogrok__* --no-approve + pi-ask-guard + zerogrok-mcp)';
-        } else {
-          args.push('--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve', '-e', guardPath);
-          env = { ...env, PI_BOT_PERMISSION_MODE: 'plan' };
-          enforcementNote = 'pi:plan (--tools read,grep,find,ls --no-mcp --no-approve + pi-ask-guard)';
-        }
-        modePreamble =
-          'Plan mode: read-only exploration and planning only. Do not edit files or execute mutating commands.';
-        break;
-      case 'ask':
-        if (bridge && bridgePath) {
-          args.push(
-            '--tools',
-            'read,bash,edit,write,grep,find,ls,mcp__zerogrok__*',
-            '--no-approve',
-            '-e',
-            guardPath,
-            '-e',
-            bridgePath,
-          );
-          env = {
-            ...env,
-            PI_BOT_PERMISSION_MODE: 'ask',
-            PI_BOT_ALLOWED_BRIDGE_TOOLS: bridge.allowedToolNames
-              .map((t) => `mcp__zerogrok__${t}`)
-              .join(','),
-            ZEROGROK_BRIDGE_URL: bridge.url,
-            ZEROGROK_BRIDGE_TOKEN: bridge.token,
-            ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
-          };
-          enforcementNote = 'pi:ask (--no-approve + pi-ask-guard fail-closed + zerogrok-mcp)';
-        } else {
-          args.push(
-            '--tools',
-            'read,bash,edit,write,grep,find,ls',
-            '--no-mcp',
-            '--no-approve',
-            '-e',
-            guardPath,
-          );
-          env = { ...env, PI_BOT_PERMISSION_MODE: 'ask' };
-          enforcementNote = 'pi:ask (--no-mcp --no-approve + pi-ask-guard fail-closed)';
-        }
-        modePreamble =
-          'Ask mode: read-only tools are permitted, but any file edit, write, or shell command requires explicit user approval.';
-        break;
-      case 'agent':
-        if (bridge && bridgePath) {
-          args.push('--tools', 'read,bash,edit,write,grep,find,ls,mcp__zerogrok__*', '--no-approve', '-e', bridgePath);
-          env = {
-            ...env,
-            ZEROGROK_BRIDGE_URL: bridge.url,
-            ZEROGROK_BRIDGE_TOKEN: bridge.token,
-            ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
-          };
-          enforcementNote = 'pi:agent (--tools read,bash,edit,write,grep,find,ls,mcp__zerogrok__* --no-approve + zerogrok-mcp)';
-        } else {
-          args.push('--tools', 'read,bash,edit,write,grep,find,ls', '--no-approve');
-          enforcementNote = 'pi:agent (--tools read,bash,edit,write,grep,find,ls --no-approve)';
-        }
-        break;
-      case 'full':
-        if (bridge && bridgePath) {
-          args.push('--tools', 'read,bash,edit,write,grep,find,ls,mcp__zerogrok__*', '--approve', '-e', bridgePath);
-          env = {
-            ...env,
-            ZEROGROK_BRIDGE_URL: bridge.url,
-            ZEROGROK_BRIDGE_TOKEN: bridge.token,
-            ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
-          };
-          enforcementNote = 'pi:full (--tools read,bash,edit,write,grep,find,ls,mcp__zerogrok__* --approve + zerogrok-mcp)';
-        } else {
-          args.push('--tools', 'read,bash,edit,write,grep,find,ls', '--approve');
-          enforcementNote = 'pi:full (--tools read,bash,edit,write,grep,find,ls --approve)';
-        }
-        break;
-    }
-
-    if (extra.length > 0) {
-      args.push(...extra);
-    }
-
-    const ctxWindow = bot.contextWindow?.trim();
-    const modelTrimmed = bot.model?.trim() ?? '';
-    if (ctxWindow && (!modelTrimmed || modelTrimmed.startsWith('cursor/') || !modelTrimmed.includes('/'))) {
-      env = { ...env, PI_CURSOR_CONTEXT: ctxWindow };
-    }
-
-    const prompt = buildPrompt(req.task, bot.systemPrompt, req.context, modePreamble);
-    args.push('--', prompt);
-
-    return {
-      cmd,
-      args,
-      cwd: req.cwd,
-      env,
-      enforcementNote,
-    };
+  buildResumeInvocation(
+    bot: BotConfig,
+    req: { task: string; cwd: string; context?: string; sessionId: string; mcpBridge?: AdapterMcpBridgeSpec },
+  ): InvocationSpec {
+    return buildPiInvocationInternal(bot, req, req.sessionId);
   },
 
   async execute(
@@ -679,7 +710,10 @@ export const piAdapter: AgentAdapter = {
     req: ExecuteRequest,
     runner = defaultCommandRunner,
   ): Promise<ExecuteResult> {
-    const inv = this.buildInvocation(bot, req);
+    const inv =
+      req.resumeSessionId?.trim() && this.buildResumeInvocation
+        ? this.buildResumeInvocation(bot, { ...req, sessionId: req.resumeSessionId.trim() })
+        : this.buildInvocation(bot, req);
     const commandPreview = formatCommandPreview(inv.cmd, inv.args);
 
     let res;

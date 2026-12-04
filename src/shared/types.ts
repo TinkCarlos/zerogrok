@@ -1,5 +1,8 @@
-export const AGENT_TYPES = ['pi', 'codex', 'cursor', 'opencode', 'antigravity'] as const;
+export const AGENT_TYPES = ['pi', 'codex', 'cursor', 'opencode', 'antigravity', 'acp'] as const;
 export type AgentType = (typeof AGENT_TYPES)[number];
+
+export const SEATBELT_PROFILES = ['off', 'read_only', 'workspace_write'] as const;
+export type SeatbeltProfile = (typeof SEATBELT_PROFILES)[number];
 
 export const UI_LOCALES = ['en', 'zh'] as const;
 export type UiLocale = (typeof UI_LOCALES)[number];
@@ -115,6 +118,7 @@ export interface RunOutputRef {
 export interface RunTokenUsage {
   inputTokens: number;
   outputTokens: number;
+  thinkingTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   totalTokens: number;
@@ -268,6 +272,13 @@ export interface BotConfig {
   timeoutMs?: number;
   idleTimeoutMs?: number;
   extraArgs?: string[];
+  cliCommand?: string;
+  useAcp?: boolean;
+  maxTotalTokens?: number;
+  tokenWarningThreshold?: number;
+  sessionPersistence?: boolean;
+  warmPool?: boolean;
+  seatbeltProfile?: SeatbeltProfile;
   createdAt: string;
   updatedAt: string;
 }
@@ -290,6 +301,13 @@ export interface BotCreateInput {
   timeoutMs?: number;
   idleTimeoutMs?: number;
   extraArgs?: string[];
+  cliCommand?: string;
+  useAcp?: boolean;
+  maxTotalTokens?: number;
+  tokenWarningThreshold?: number;
+  sessionPersistence?: boolean;
+  warmPool?: boolean;
+  seatbeltProfile?: SeatbeltProfile;
 }
 
 export interface BotUpdateInput {
@@ -310,6 +328,13 @@ export interface BotUpdateInput {
   timeoutMs?: number | null;
   idleTimeoutMs?: number | null;
   extraArgs?: string[] | null;
+  cliCommand?: string | null;
+  useAcp?: boolean | null;
+  maxTotalTokens?: number | null;
+  tokenWarningThreshold?: number | null;
+  sessionPersistence?: boolean | null;
+  warmPool?: boolean | null;
+  seatbeltProfile?: SeatbeltProfile | null;
 }
 
 export interface AgentOptionChoice {
@@ -673,6 +698,15 @@ export const ADAPTER_CAPABILITY_MATRIX: Record<AgentType, AdapterFeatureMatrix> 
     supportsSpeedMode: false,
     strictChatZeroTools: false,
   },
+  acp: {
+    agent: 'acp',
+    mcpBridgeModes: ['plan', 'ask', 'agent', 'full'],
+    peerCliFallbackModes: ['agent', 'full'],
+    supportsContextWindow: false,
+    supportsReasoningEffort: true,
+    supportsSpeedMode: false,
+    strictChatZeroTools: true,
+  },
 };
 
 /**
@@ -682,11 +716,15 @@ export const ADAPTER_CAPABILITY_MATRIX: Record<AgentType, AdapterFeatureMatrix> 
 export function collectPreflightWarnings(
   bot: Pick<
     BotConfig,
-    'agent' | 'model' | 'permissionMode' | 'contextWindow' | 'reasoningEffort' | 'speedMode' | 'allowedPeerIds'
+    'agent' | 'model' | 'permissionMode' | 'contextWindow' | 'reasoningEffort' | 'speedMode' | 'allowedPeerIds' | 'useAcp'
   >,
 ): string[] {
-  const matrix = ADAPTER_CAPABILITY_MATRIX[bot.agent];
-  if (!matrix) return [];
+  const baseMatrix = ADAPTER_CAPABILITY_MATRIX[bot.agent];
+  if (!baseMatrix) return [];
+  const matrix =
+    bot.agent === 'antigravity' && bot.useAcp === true
+      ? { ...baseMatrix, mcpBridgeModes: ['plan', 'ask', 'agent', 'full'] as const }
+      : baseMatrix;
   const warnings: string[] = [];
   const modelTrimmed = bot.model?.trim() ?? '';
   const piCursorSupportsContext =

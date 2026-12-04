@@ -32,7 +32,7 @@ function makeBot(mode: PermissionMode, overrides: Partial<BotConfig> = {}): BotC
 }
 
 describe('pi Adapter & pi-ask-guard', () => {
-  it('builds deterministic invocations for all 5 modes without --no-extensions', () => {
+  it('builds deterministic invocations with --no-extensions in guarded/agent modes and allows project .pi in full', () => {
     const guardPath = resolvePiGuardPath();
     assert.ok(guardPath.endsWith('pi-ask-guard.mjs') || guardPath.endsWith('pi-ask-guard.ts'));
 
@@ -45,7 +45,7 @@ describe('pi Adapter & pi-ask-guard', () => {
       { task: 'Explain closures', cwd: '/tmp/work', context: 'JS context' },
     );
     assert.ok(!chatInv.args.includes('-ne'));
-    assert.ok(!chatInv.args.includes('--no-extensions'));
+    assert.ok(chatInv.args.includes('--no-extensions'));
     assert.ok(!chatInv.args.includes('/evil.js'));
     assert.ok(!chatInv.args.includes('--approve'));
     assert.ok(chatInv.args.includes('--no-tools'));
@@ -64,6 +64,7 @@ describe('pi Adapter & pi-ask-guard', () => {
     assert.equal(planInv.args[planInv.args.indexOf('--tools') + 1], 'read,grep,find,ls');
     assert.ok(planInv.args.includes('--no-mcp'));
     assert.ok(planInv.args.includes('--no-approve'));
+    assert.ok(planInv.args.includes('--no-extensions'));
     assert.equal(planInv.env?.PI_BOT_PERMISSION_MODE, 'plan');
     assert.equal(planInv.env?.ZEROGROK_CHILD_RUN, '1');
 
@@ -74,17 +75,24 @@ describe('pi Adapter & pi-ask-guard', () => {
     );
     assert.ok(askInv.args.includes('--no-mcp'));
     assert.ok(askInv.args.includes('--no-approve'));
+    assert.ok(askInv.args.includes('--no-extensions'));
     assert.equal(askInv.env?.PI_BOT_PERMISSION_MODE, 'ask');
     assert.equal(askInv.env?.ZEROGROK_CHILD_RUN, '1');
 
     const agentInv = piAdapter.buildInvocation(makeBot('agent'), { task: 'Fix', cwd: '/tmp/work' });
     assert.ok(agentInv.args.includes('--no-approve'));
+    assert.ok(agentInv.args.includes('--no-extensions'));
     assert.ok(!agentInv.args.includes('--approve'));
     assert.deepEqual(agentInv.env, { ZEROGROK_CHILD_RUN: '1' });
 
-    const fullInv = piAdapter.buildInvocation(makeBot('full'), { task: 'Ship', cwd: '/tmp/work' });
+    const fullInv = piAdapter.buildInvocation(
+      makeBot('full', { extraArgs: ['--no-extensions', '-ne'] }),
+      { task: 'Ship', cwd: '/tmp/work' },
+    );
     assert.ok(fullInv.args.includes('--approve'));
     assert.ok(!fullInv.args.includes('--no-approve'));
+    assert.ok(!fullInv.args.includes('--no-extensions'));
+    assert.ok(!fullInv.args.includes('-ne'));
     assert.deepEqual(fullInv.env, { ZEROGROK_CHILD_RUN: '1' });
   });
 

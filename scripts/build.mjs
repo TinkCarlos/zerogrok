@@ -85,6 +85,7 @@ const nodeEntries = [
   ['src/adapters/pi-ask-guard.ts', 'adapters/pi-ask-guard.mjs'],
   ['src/adapters/pi-bridge.ts', 'adapters/pi-bridge.mjs'],
   ['src/cli/peer.ts', 'cli/peer.mjs', true],
+  ['src/cli/acp-runner.ts', 'cli/acp-runner.mjs'],
 ];
 const overviewWidgetJs = await compileOverviewWidget();
 const [runtime, manager, inlineCard, entries] = await Promise.all([

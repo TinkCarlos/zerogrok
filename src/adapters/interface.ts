@@ -74,6 +74,7 @@ export interface ExecuteRequest {
   cwd: string;
   context?: string;
   mcpBridge?: AdapterMcpBridgeSpec;
+  resumeSessionId?: string;
   signal?: AbortSignal;
 }
 
@@ -100,6 +101,10 @@ export interface AgentAdapter {
   buildInvocation(
     bot: BotConfig,
     req: { task: string; cwd: string; context?: string; mcpBridge?: AdapterMcpBridgeSpec },
+  ): InvocationSpec;
+  buildResumeInvocation?(
+    bot: BotConfig,
+    req: { task: string; cwd: string; context?: string; sessionId: string; mcpBridge?: AdapterMcpBridgeSpec },
   ): InvocationSpec;
   execute(
     bot: BotConfig,

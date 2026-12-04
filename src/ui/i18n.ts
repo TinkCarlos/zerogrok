@@ -135,6 +135,11 @@ export interface UiMessages {
   errAllowedPeersSelf: string;
   formExtraArgsLabel: string;
   formExtraArgsPlaceholder: string;
+  formCliCommandLabel: string;
+  formCliCommandPlaceholder: string;
+  formMaxTotalTokensLabel: string;
+  formMaxTotalTokensPlaceholder: string;
+  thinkingQuotaWarning: (effort: string, model?: string) => string | undefined;
   formExtraModelsLabel: string;
   formExtraModelsHint: (maxExtra: number) => string;
   formAddExtraModelButton: string;
@@ -165,6 +170,7 @@ export interface UiMessages {
   errRoutingRequired: string;
   errRoutingTooLong: string;
   errTimeoutRange: (minMs: number, maxMs: number) => string;
+  errMaxTotalTokensInvalid: string;
   errNotConnected: string;
   extraArgsErrors: Record<ExtraArgsErrorCode, (maxArgs: number) => string>;
   testTitle: string;
@@ -451,6 +457,18 @@ const AGENT_SUMMARIES_BY_LOCALE: Record<UiLocale, Record<AgentType, AgentSummary
         full: '`--dangerously-skip-permissions` (unattended full execution)',
       },
     },
+    acp: {
+      label: 'ACP (Generic)',
+      cli: 'acp',
+      summary: 'Standard ACP stdio JSON-RPC 2.0 adapter (`agy acp --stdio`, `claude-agent-acp`, etc.) with dynamic MCP bridge and permission gating.',
+      modes: {
+        chat: 'Rejects all `session/request_permission` tool calls',
+        plan: 'Allows read-only & ZeroGrok read tools; denies mutations/exec',
+        ask: 'Fail-closed on unapproved writes and command execution',
+        agent: 'Workspace tools enabled + dynamic ZeroGrok MCP servers',
+        full: 'Auto-approves all ACP permissions + dynamic ZeroGrok MCP servers',
+      },
+    },
   },
   zh: {
     pi: {
@@ -511,6 +529,18 @@ const AGENT_SUMMARIES_BY_LOCALE: Record<UiLocale, Record<AgentType, AgentSummary
         ask: '`--sandbox` 搭配 `toolPermission=strict`（无值守变更自动拒绝并返回 denied）',
         agent: '`--mode accept-edits --sandbox` 搭配 `toolPermission=proceed-in-sandbox`',
         full: '`--dangerously-skip-permissions`（无值守全权限执行）',
+      },
+    },
+    acp: {
+      label: 'ACP (Generic)',
+      cli: 'acp',
+      summary: '通用标准 ACP stdio JSON-RPC 2.0 适配器（支持 `agy acp --stdio`、`claude-agent-acp` 等），原生注入动态 MCP 网桥并按模式审批工具。',
+      modes: {
+        chat: '通过 `session/request_permission` 拒绝全部工具调用',
+        plan: '仅放行只读工具与 ZeroGrok 只读网桥，拦截所有写入与命令执行',
+        ask: '写操作与命令在无值守模式下默认拒绝（fail-closed）',
+        agent: '允许工作区读写并动态注入 ZeroGrok MCP 网桥',
+        full: '自动放行所有 ACP 工具权限并注入 ZeroGrok MCP 网桥',
       },
     },
   },
@@ -701,6 +731,7 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
         if (agent === 'codex') return 'Passed via -c model_reasoning_effort="<level>".';
         if (agent === 'opencode') return 'Appended as #variant to OpenCode --model (-m provider/model#variant).';
         if (agent === 'antigravity') return 'Mapped to verified agy models effort variants or --effort <level>.';
+        if (agent === 'acp') return 'Stored as preferred effort metadata (or pass CLI flags via Extra Args).';
         return 'Mapped to verified Cursor model variant or bracket parameter.';
       }
       if (agent === 'codex') return 'Passed via -c service_tier="<tier>" (e.g. default, priority, ultrafast).';
@@ -721,6 +752,20 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
     errAllowedPeersSelf: 'Allowed peer IDs cannot include the bot itself.',
     formExtraArgsLabel: 'Extra CLI Args (optional)',
     formExtraArgsPlaceholder: 'e.g. --verbose --thinking low',
+    formCliCommandLabel: 'Custom CLI Binary (ACP / override, optional)',
+    formCliCommandPlaceholder: 'e.g. agy or claude-agent-acp',
+    formMaxTotalTokensLabel: 'Max Total Tokens Budget (optional)',
+    formMaxTotalTokensPlaceholder: 'Empty = unlimited (e.g. 200000)',
+    thinkingQuotaWarning: (effort, model) => {
+      const eff = effort.trim().toLowerCase();
+      const isOpusHigh = Boolean(model && /opus/i.test(model) && (eff === 'high' || eff === 'xhigh' || eff === 'max'));
+      if (eff === 'xhigh' || eff === 'max' || eff === 'ultra' || isOpusHigh) {
+        return isOpusHigh
+          ? 'High thinking on Opus can burn ~5x–8.6x tokens and exhaust 5-hour quota quickly; consider a Max Total Tokens budget.'
+          : `Thinking effort "${eff}" can multiply token usage ~5x–8.6x vs "low"; consider setting Max Total Tokens.`;
+      }
+      return undefined;
+    },
     formExtraModelsLabel: 'Additional Models (Important-Task Same-Task Fan-Out)',
     formExtraModelsHint: (maxExtra) =>
       `Normal tasks always run the primary model only. Up to ${maxExtra} extra cross-engine models can be configured for high-stakes same-task fan-out (different models on different tasks are strictly blocked).`,
@@ -752,6 +797,7 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
     errRoutingRequired: 'Routing / trigger prompt is required.',
     errRoutingTooLong: 'Routing / trigger prompt must be at most 10000 characters.',
     errTimeoutRange: (minMs, maxMs) => `Timeout must be 0 (unlimited) or an integer between ${minMs} and ${maxMs} ms.`,
+    errMaxTotalTokensInvalid: 'Max Total Tokens must be a positive integer (<= 1000000000).',
     errNotConnected: 'Not connected to MCP host.',
     extraArgsErrors: {
       empty: () => 'Empty or whitespace-only extra CLI argument is not allowed.',
@@ -1139,6 +1185,7 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
         if (agent === 'codex') return '通过 -c model_reasoning_effort="<level>" 传入思考强度。';
         if (agent === 'opencode') return '自动拼接为 OpenCode 的 -m <model>#<variant> 思考变体参数。';
         if (agent === 'antigravity') return '自动映射到 agy models 真实思考变体或 --effort <level> 参数。';
+        if (agent === 'acp') return '作为思考强度偏好记录（需要透传参数时可在附加 CLI 参数中指定）。';
         return '自动映射到 Cursor 真实变体 ID 或括号参数中的思考强度。';
       }
       if (agent === 'codex') return '通过 -c service_tier="<tier>" 传入速度档位（如标准 default、快速 priority、极速 ultrafast）。';
@@ -1182,6 +1229,20 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
     errAllowedPeersSelf: '允许协作的 Peer ID 列表不能包含 Bot 自身。',
     formExtraArgsLabel: '附加 CLI 参数（可选）',
     formExtraArgsPlaceholder: '例如：--verbose --thinking low',
+    formCliCommandLabel: '自定义 CLI 命令（ACP / 覆盖默认命令，可选）',
+    formCliCommandPlaceholder: '例如：agy 或 claude-agent-acp',
+    formMaxTotalTokensLabel: '单次最大 Token 预算（可选）',
+    formMaxTotalTokensPlaceholder: '留空不限（例如 200000）',
+    thinkingQuotaWarning: (effort, model) => {
+      const eff = effort.trim().toLowerCase();
+      const isOpusHigh = Boolean(model && /opus/i.test(model) && (eff === 'high' || eff === 'xhigh' || eff === 'max'));
+      if (eff === 'xhigh' || eff === 'max' || eff === 'ultra' || isOpusHigh) {
+        return isOpusHigh
+          ? 'Opus 高思考档 Token 消耗可达低档的 5×–8.6×，极易耗尽 5 小时配额；建议配置单次 Token 预算上限。'
+          : `思考强度 "${eff}" 的 Token 消耗约为 low 档的 5×–8.6×；建议配合设置单次最大 Token 预算。`;
+      }
+      return undefined;
+    },
     formExtraModelsLabel: '附加模型（仅重要任务同任务多模型并发）',
     formExtraModelsHint: (maxExtra) =>
       `常规任务默认仅使用主模型单实例；最多可追加 ${maxExtra} 个跨引擎模型用于重要任务的同任务并发对比（严格禁止用不同模型并发执行不同任务）。`,
@@ -1213,6 +1274,7 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
     errRoutingRequired: '请填写路由 / 触发提示词。',
     errRoutingTooLong: '路由 / 触发提示词最多 10000 个字符。',
     errTimeoutRange: (minMs, maxMs) => `超时时间必须为 0（不限时）或 ${minMs} 到 ${maxMs} 毫秒之间的整数。`,
+    errMaxTotalTokensInvalid: '单次最大 Token 预算必须为正整数（不超过 1000000000）。',
     errNotConnected: '未连接到 MCP 宿主。',
     extraArgsErrors: {
       empty: () => '附加 CLI 参数中不允许出现空参数或纯空白参数。',

@@ -24,6 +24,7 @@ import type {
   MergeStatus,
   RunTelemetry,
   RunToolUsage,
+  SeatbeltProfile,
 } from '../shared/types.ts';
 import { collapseDuplicateToolUsage, normalizeToolName } from '../shared/run-projects.ts';
 
@@ -60,6 +61,7 @@ const STRIPPED_DAEMON_ENV_KEYS = [
 export interface ZerogrokdTokenUsage {
   inputTokens: number;
   outputTokens: number;
+  thinkingTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   totalTokens: number;
@@ -88,6 +90,7 @@ export interface ZerogrokdWorkerExecSpec {
   cmd: string;
   args: string[];
   env?: Record<string, string>;
+  unsetEnv?: string[];
   stdinPrompt?: string;
   resumeCmd?: string;
   resumeArgs?: string[];
@@ -103,6 +106,8 @@ export interface ZerogrokdTaskContract {
   objectiveGates?: unknown[];
   requiredOutputFields?: string[];
   requireMcpHandoff?: boolean;
+  maxTotalTokens?: number;
+  tokenWarningThreshold?: number;
 }
 
 export interface ZerogrokdCreateSlotRequest {
@@ -124,6 +129,7 @@ export interface ZerogrokdCreateSlotRequest {
   transportTimeoutMs?: number;
   semanticTimeoutMs?: number;
   skipMerge?: boolean;
+  seatbeltProfile?: SeatbeltProfile;
   worker: ZerogrokdWorkerExecSpec;
 }
 
@@ -133,6 +139,7 @@ export interface ZerogrokdHotSwapRequest {
   newBotName?: string;
   revisedTask?: string;
   inheritPriorSandbox?: boolean;
+  seatbeltProfile?: SeatbeltProfile;
   worker: ZerogrokdWorkerExecSpec;
   reason?: string;
 }
@@ -145,7 +152,7 @@ export interface ZerogrokdFencingToken {
 
 export interface ZerogrokdSlotResolution {
   slotId: string;
-  state: 'pending' | 'running' | 'hot_swapping' | 'completed' | 'failed_terminal';
+  state: 'pending' | 'running' | 'hot_swapping' | 'completed' | 'failed_recoverable' | 'failed_terminal';
   epoch: number;
   runId: string;
   handoff?: ZerogrokdHandoffEnvelope;
@@ -487,6 +494,9 @@ export function mapDaemonTelemetryToRunTelemetry(
     ? {
         inputTokens: daemonTel.usage.inputTokens,
         outputTokens: daemonTel.usage.outputTokens,
+        ...(daemonTel.usage.thinkingTokens !== undefined
+          ? { thinkingTokens: daemonTel.usage.thinkingTokens }
+          : {}),
         ...(daemonTel.usage.cacheReadTokens !== undefined
           ? { cacheReadTokens: daemonTel.usage.cacheReadTokens }
           : {}),

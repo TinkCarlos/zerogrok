@@ -14,7 +14,7 @@ import {
   resolveDataDir,
 } from '../shared/plugin-data.ts';
 
-const VALID_AGENTS = new Set(['pi', 'codex', 'cursor', 'opencode', 'antigravity']);
+const VALID_AGENTS = new Set(['pi', 'codex', 'cursor', 'opencode', 'antigravity', 'acp']);
 const VALID_MODES = new Set(['chat', 'plan', 'ask', 'agent', 'full']);
 const BOT_ID_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 

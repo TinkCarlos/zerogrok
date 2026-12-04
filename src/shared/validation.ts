@@ -11,6 +11,7 @@ import {
   MAX_EXTRA_MODELS_PER_BOT,
   MERGE_STATUSES,
   PERMISSION_MODES,
+  SEATBELT_PROFILES,
   modelProfileKey,
   type BotConfig,
   type BotCreateInput,
@@ -88,6 +89,9 @@ export function truncateUtf8(
 
 const AgentTypeSchema = z.enum(AGENT_TYPES);
 const PermissionModeSchema = z.enum(PERMISSION_MODES);
+const SeatbeltProfileSchema = z.enum(SEATBELT_PROFILES);
+const TokenBudgetSchema = z.number().int().positive().max(1_000_000_000);
+const CliCommandSchema = z.string().trim().min(1).max(512);
 const BotIdSchema = z
   .string()
   .trim()
@@ -237,6 +241,13 @@ export const BotCreateSchema: z.ZodType<BotCreateInput> = z.object({
   timeoutMs: TimeoutSchema.optional(),
   idleTimeoutMs: TimeoutSchema.optional(),
   extraArgs: ExtraArgsSchema.optional().transform((v) => (v && v.length > 0 ? v : undefined)),
+  cliCommand: z.string().trim().optional().transform((v) => (v ? v : undefined)),
+  useAcp: z.boolean().optional(),
+  maxTotalTokens: TokenBudgetSchema.optional(),
+  tokenWarningThreshold: TokenBudgetSchema.optional(),
+  sessionPersistence: z.boolean().optional(),
+  warmPool: z.boolean().optional(),
+  seatbeltProfile: SeatbeltProfileSchema.optional(),
 }).superRefine(validateUniqueExtraModelsAgainstPrimary);
 
 export const BotUpdateSchema: z.ZodType<BotUpdateInput> = z.object({
@@ -257,6 +268,13 @@ export const BotUpdateSchema: z.ZodType<BotUpdateInput> = z.object({
   timeoutMs: z.union([TimeoutSchema, z.null()]).optional(),
   idleTimeoutMs: z.union([TimeoutSchema, z.null()]).optional(),
   extraArgs: z.union([ExtraArgsSchema, z.null()]).optional(),
+  cliCommand: z.union([z.string().trim(), z.null()]).optional(),
+  useAcp: z.union([z.boolean(), z.null()]).optional(),
+  maxTotalTokens: z.union([TokenBudgetSchema, z.null()]).optional(),
+  tokenWarningThreshold: z.union([TokenBudgetSchema, z.null()]).optional(),
+  sessionPersistence: z.union([z.boolean(), z.null()]).optional(),
+  warmPool: z.union([z.boolean(), z.null()]).optional(),
+  seatbeltProfile: z.union([SeatbeltProfileSchema, z.null()]).optional(),
 });
 
 export const BotConfigSchema: z.ZodType<BotConfig> = z.object({
@@ -277,6 +295,13 @@ export const BotConfigSchema: z.ZodType<BotConfig> = z.object({
   timeoutMs: TimeoutSchema.optional(),
   idleTimeoutMs: TimeoutSchema.optional(),
   extraArgs: ExtraArgsSchema.optional(),
+  cliCommand: CliCommandSchema.optional(),
+  useAcp: z.boolean().optional(),
+  maxTotalTokens: TokenBudgetSchema.optional(),
+  tokenWarningThreshold: TokenBudgetSchema.optional(),
+  sessionPersistence: z.boolean().optional(),
+  warmPool: z.boolean().optional(),
+  seatbeltProfile: SeatbeltProfileSchema.optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
 }).superRefine(validateUniqueExtraModelsAgainstPrimary);
@@ -284,6 +309,7 @@ export const BotConfigSchema: z.ZodType<BotConfig> = z.object({
 export const RunTokenUsageSchema = z.object({
   inputTokens: z.number().nonnegative(),
   outputTokens: z.number().nonnegative(),
+  thinkingTokens: z.number().nonnegative().optional(),
   cacheReadTokens: z.number().nonnegative().optional(),
   cacheWriteTokens: z.number().nonnegative().optional(),
   totalTokens: z.number().nonnegative(),

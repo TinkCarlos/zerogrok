@@ -274,6 +274,7 @@ describe('antigravity Adapter', () => {
     assert.deepEqual(snap.usage, {
       inputTokens: 100,
       outputTokens: 16,
+      thinkingTokens: 4,
       cacheReadTokens: 20,
       totalTokens: 112,
     });

@@ -1,4 +1,5 @@
 import { AGENT_TYPES, type AgentType } from '../shared/types.ts';
+import { acpAdapter } from './acp.ts';
 import { antigravityAdapter } from './antigravity.ts';
 import { codexAdapter } from './codex.ts';
 import { cursorAdapter } from './cursor.ts';
@@ -41,6 +42,7 @@ export function createDefaultAdapterRegistry(): AdapterRegistry {
   registry.register(cursorAdapter);
   registry.register(opencodeAdapter);
   registry.register(antigravityAdapter);
+  registry.register(acpAdapter);
   return registry;
 }
 
@@ -50,6 +52,7 @@ export const BUILTIN_AGENT_ADAPTERS: ReadonlySet<AgentAdapter> = new Set([
   cursorAdapter,
   opencodeAdapter,
   antigravityAdapter,
+  acpAdapter,
 ]);
 
-export { piAdapter, codexAdapter, cursorAdapter, opencodeAdapter, antigravityAdapter };
+export { piAdapter, codexAdapter, cursorAdapter, opencodeAdapter, antigravityAdapter, acpAdapter };

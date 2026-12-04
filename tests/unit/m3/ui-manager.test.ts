@@ -711,7 +711,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       { status: 'failed' },
     );
 
-    assert.equal(Object.keys(AGENT_SUMMARIES).length, 5);
+    assert.equal(Object.keys(AGENT_SUMMARIES).length, 6);
     assert.equal(Object.keys(PERMISSION_DESCRIPTIONS).length, 5);
   });
 

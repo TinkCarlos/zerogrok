@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  AdapterMcpBridgeSpec,
   AgentModelOption,
   AgentOptionsCatalog,
   BotConfig,
@@ -23,6 +24,7 @@ import {
   type ExecuteResult,
   type InvocationSpec,
 } from './interface.ts';
+import { acpAdapter, buildAcpInvocation } from './acp.ts';
 
 const AGY_FALLBACK_PATHS = [
   path.join(os.homedir(), '.local/bin/agy'),
@@ -146,7 +148,7 @@ const AGY_PLAN_READONLY_ALLOW_RULES = [
   'mcp(lmemory/lmemory_status)',
 ] as const;
 
-// shortcut: agy evaluates command() rules by prefix and allows workspace writes via shell redirects; upgrade if agy adds a read-only terminal sandbox flag.
+// shortcut: agy -p evaluates command() rules by prefix and allows workspace writes via shell redirects; use useAcp: true or seatbeltProfile: "read_only" for strict write isolation.
 const AGY_PLAN_DENY_RULES = [
   'write_file(*)',
   'command(git diff --output)',
@@ -454,7 +456,13 @@ export const antigravityAdapter: AgentAdapter = {
     };
   },
 
-  buildInvocation(bot: BotConfig, req: { task: string; cwd: string; context?: string }): InvocationSpec {
+  buildInvocation(bot: BotConfig, req: { task: string; cwd: string; context?: string; mcpBridge?: AdapterMcpBridgeSpec }): InvocationSpec {
+    if (bot.useAcp === true) {
+      return buildAcpInvocation(
+        { ...bot, cliCommand: bot.cliCommand || resolveBinaryPath(['agy'], AGY_FALLBACK_PATHS) || 'agy' },
+        req,
+      );
+    }
     const cmd = resolveBinaryPath(['agy'], AGY_FALLBACK_PATHS) ?? 'agy';
     const args: string[] = ['--output-format', 'stream-json'];
 
@@ -539,11 +547,31 @@ export const antigravityAdapter: AgentAdapter = {
     };
   },
 
+  buildResumeInvocation(
+    bot: BotConfig,
+    req: { task: string; cwd: string; context?: string; sessionId: string; mcpBridge?: AdapterMcpBridgeSpec },
+  ): InvocationSpec {
+    if (bot.useAcp === true) {
+      return buildAcpInvocation(
+        { ...bot, cliCommand: bot.cliCommand || resolveBinaryPath(['agy'], AGY_FALLBACK_PATHS) || 'agy' },
+        req,
+      );
+    }
+    return this.buildInvocation(bot, req);
+  },
+
   async execute(
     bot: BotConfig,
     req: ExecuteRequest,
     runner = defaultCommandRunner,
   ): Promise<ExecuteResult> {
+    if (bot.useAcp === true) {
+      return acpAdapter.execute(
+        { ...bot, cliCommand: bot.cliCommand || resolveBinaryPath(['agy'], AGY_FALLBACK_PATHS) || 'agy' },
+        req,
+        runner,
+      );
+    }
     const inv = this.buildInvocation(bot, req);
     const commandPreview = formatCommandPreview(inv.cmd, inv.args);
 

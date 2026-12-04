@@ -1,0 +1,8 @@
+{"type":"acp_session","sessionId":"acp-rep-01"}
+{"type":"acp_tool_start","callId":"hist-1","name":"write_file","kind":"edit","isReplay":true}
+{"type":"acp_text","text":"HISTORICAL_NOISE_SHOULD_NOT_APPEAR","replay":true}
+{"type":"acp_usage","usage":{"inputTokens":9999,"outputTokens":9999,"totalTokens":19998},"isReplay":true}
+{"type":"acp_tool_start","callId":"live-1","name":"read_file","kind":"read"}
+{"type":"acp_tool_end","callId":"live-1","name":"read_file","isError":false}
+{"type":"acp_text","text":"Live response only."}
+{"type":"acp_result","sessionId":"acp-rep-01","text":"Live response only.","stopReason":"end_turn","denied":false,"usage":{"inputTokens":40,"outputTokens":20,"totalTokens":60}}

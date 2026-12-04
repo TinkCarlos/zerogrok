@@ -1,0 +1,5 @@
+{"type":"acp_session","sessionId":"acp-lazy-01","model":"gemini-4-neon-high"}
+{"type":"acp_tool_start","callId":"tc-1","name":"read_file","kind":"read"}
+{"type":"acp_tool_end","callId":"tc-1","name":"read_file","isError":false}
+{"type":"acp_text","text":"Inspected manifest cleanly."}
+{"type":"acp_result","sessionId":"acp-lazy-01","text":"Inspected manifest cleanly.","stopReason":"end_turn","denied":false,"usage":{"inputTokens":120,"outputTokens":45,"thinkingTokens":15,"cacheReadTokens":80,"totalTokens":165}}

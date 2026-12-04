@@ -768,6 +768,13 @@ export class BotStore {
         ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
         ...(parsed.idleTimeoutMs !== undefined ? { idleTimeoutMs: parsed.idleTimeoutMs } : {}),
         ...(parsed.extraArgs ? { extraArgs: parsed.extraArgs } : {}),
+        ...(parsed.cliCommand ? { cliCommand: parsed.cliCommand } : {}),
+        ...(parsed.useAcp !== undefined ? { useAcp: parsed.useAcp } : {}),
+        ...(parsed.maxTotalTokens !== undefined ? { maxTotalTokens: parsed.maxTotalTokens } : {}),
+        ...(parsed.tokenWarningThreshold !== undefined ? { tokenWarningThreshold: parsed.tokenWarningThreshold } : {}),
+        ...(parsed.sessionPersistence !== undefined ? { sessionPersistence: parsed.sessionPersistence } : {}),
+        ...(parsed.warmPool !== undefined ? { warmPool: parsed.warmPool } : {}),
+        ...(parsed.seatbeltProfile !== undefined ? { seatbeltProfile: parsed.seatbeltProfile } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -848,6 +855,34 @@ export class BotStore {
       if (parsed.fallbackBotIds !== undefined) {
         if (parsed.fallbackBotIds === null || parsed.fallbackBotIds.length === 0) delete next.fallbackBotIds;
         else next.fallbackBotIds = parsed.fallbackBotIds;
+      }
+      if (parsed.cliCommand !== undefined) {
+        if (parsed.cliCommand === null || parsed.cliCommand === '') delete next.cliCommand;
+        else next.cliCommand = parsed.cliCommand;
+      }
+      if (parsed.useAcp !== undefined) {
+        if (parsed.useAcp === null) delete next.useAcp;
+        else next.useAcp = parsed.useAcp;
+      }
+      if (parsed.maxTotalTokens !== undefined) {
+        if (parsed.maxTotalTokens === null) delete next.maxTotalTokens;
+        else next.maxTotalTokens = parsed.maxTotalTokens;
+      }
+      if (parsed.tokenWarningThreshold !== undefined) {
+        if (parsed.tokenWarningThreshold === null) delete next.tokenWarningThreshold;
+        else next.tokenWarningThreshold = parsed.tokenWarningThreshold;
+      }
+      if (parsed.sessionPersistence !== undefined) {
+        if (parsed.sessionPersistence === null) delete next.sessionPersistence;
+        else next.sessionPersistence = parsed.sessionPersistence;
+      }
+      if (parsed.warmPool !== undefined) {
+        if (parsed.warmPool === null) delete next.warmPool;
+        else next.warmPool = parsed.warmPool;
+      }
+      if (parsed.seatbeltProfile !== undefined) {
+        if (parsed.seatbeltProfile === null) delete next.seatbeltProfile;
+        else next.seatbeltProfile = parsed.seatbeltProfile;
       }
 
       const validated = BotConfigSchema.parse(next);

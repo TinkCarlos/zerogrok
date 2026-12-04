@@ -411,6 +411,138 @@ function sanitizeCodexExtraArgs(
   return out;
 }
 
+function buildCodexInvocationInternal(
+  bot: BotConfig,
+  req: { task: string; cwd: string; context?: string; mcpBridge?: AdapterMcpBridgeSpec },
+  resumeSessionId?: string,
+): InvocationSpec {
+  const cmd = resolveBinaryPath(['codex'], CODEX_FALLBACK_PATHS) ?? 'codex';
+  const args: string[] = resumeSessionId
+    ? ['exec', 'resume', resumeSessionId, '--json', '--skip-git-repo-check']
+    : [
+        'exec',
+        '--json',
+        '--skip-git-repo-check',
+        ...(bot.sessionPersistence === true ? [] : ['--ephemeral']),
+        '-C',
+        req.cwd,
+      ];
+
+  if (bot.model?.trim()) {
+    args.push('-m', bot.model.trim());
+  }
+  const ctxTokens = bot.contextWindow?.trim() ? parseContextTokenInt(bot.contextWindow) : null;
+  if (ctxTokens) {
+    args.push('-c', `model_context_window=${ctxTokens}`);
+  }
+  if (bot.reasoningEffort?.trim()) {
+    args.push('-c', `model_reasoning_effort="${bot.reasoningEffort.trim()}"`);
+  }
+  if (bot.speedMode?.trim()) {
+    args.push('-c', `service_tier="${bot.speedMode.trim()}"`);
+  }
+
+  let extra = sanitizeCodexExtraArgs(bot.extraArgs, bot.permissionMode);
+  extra = stripCodexConfigKey(extra, 'features.hooks');
+  if (ctxTokens) {
+    extra = stripCodexConfigKey(extra, 'model_context_window');
+  }
+  if (bot.reasoningEffort?.trim()) {
+    extra = stripCodexConfigKey(extra, 'model_reasoning_effort');
+  }
+  if (bot.speedMode?.trim()) {
+    extra = stripCodexConfigKey(extra, 'service_tier');
+  }
+  if (extra.length > 0) {
+    args.push(...extra);
+  }
+
+  let modePreamble: string | undefined;
+  let enforcementNote: string;
+
+  switch (bot.permissionMode) {
+    case 'chat':
+      args.push(...(resumeSessionId ? ['-c', 'sandbox_mode="read-only"'] : ['-s', 'read-only']));
+      modePreamble =
+        'Chat mode: pure conversation / Q&A only. Do not run shell commands, do not modify files, and do not perform workspace mutations.';
+      enforcementNote = 'codex:chat (-s read-only + Q&A prompt framing)';
+      break;
+    case 'plan':
+      args.push(...(resumeSessionId ? ['-c', 'sandbox_mode="read-only"'] : ['-s', 'read-only']));
+      modePreamble =
+        'Plan mode: read-only exploration and planning only. Do not modify files or execute mutating commands.';
+      enforcementNote = 'codex:plan (-s read-only + planning prompt framing)';
+      break;
+    case 'ask':
+      args.push(
+        ...(resumeSessionId ? ['-c', 'sandbox_mode="read-only"'] : ['-s', 'read-only']),
+        '-c',
+        'approval_policy="on-request"',
+      );
+      modePreamble =
+        'Ask mode: read-only inspection is allowed, but any file write, edit, or mutating command requires explicit user approval — fail closed if approval is unavailable.';
+      enforcementNote = 'codex:ask (-s read-only -c approval_policy="on-request", fail-closed)';
+      break;
+    case 'agent':
+      if (resumeSessionId) {
+        args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="on-request"');
+      } else {
+        args.push('--approve-for-me');
+      }
+      enforcementNote = 'codex:agent (--approve-for-me; implies workspace-write sandbox)';
+      break;
+    case 'full':
+      args.push('--dangerously-bypass-approvals-and-sandbox');
+      enforcementNote = 'codex:full (--dangerously-bypass-approvals-and-sandbox)';
+      break;
+  }
+
+  const env: Record<string, string> = { ZEROGROK_CHILD_RUN: '1' };
+  args.push('-c', 'features.hooks=false');
+  const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+  const configuredMcpServers = readCodexConfiguredMcpServers(codexHome);
+  const bridge = bot.permissionMode !== 'chat' ? req.mcpBridge : undefined;
+  const disableAllExternalMcp =
+    bot.permissionMode === 'chat' ||
+    bot.permissionMode === 'plan' ||
+    bot.permissionMode === 'ask';
+  if (disableAllExternalMcp) {
+    for (const externalName of configuredMcpServers) {
+      if (bridge && externalName === bridge.serverName) continue;
+      args.push('-c', `mcp_servers.${formatCodexTomlKey(externalName)}.enabled=false`);
+    }
+  } else if (configuredMcpServers.includes('lmemory')) {
+    args.push('-c', 'mcp_servers.lmemory.enabled=false');
+  }
+  if (bridge) {
+    args.push(
+      '-c',
+      `mcp_servers.${bridge.serverName}.url=${JSON.stringify(bridge.url)}`,
+      '-c',
+      `mcp_servers.${bridge.serverName}.bearer_token_env_var=${JSON.stringify(bridge.tokenEnvVar)}`,
+      '-c',
+      `mcp_servers.${bridge.serverName}.tool_timeout_sec=${bridge.timeoutSec}`,
+      '-c',
+      `mcp_servers.${bridge.serverName}.enabled=true`,
+    );
+    env[bridge.tokenEnvVar] = bridge.token;
+    enforcementNote = `${enforcementNote} + ${bridge.serverName}-mcp`;
+  }
+
+  // Pass prompt on stdin via '-' to avoid argv length limits and leading-dash parsing issues.
+  args.push('-');
+  const stdin = buildPrompt(req.task, bot.systemPrompt, req.context, modePreamble);
+
+  return {
+    cmd,
+    args,
+    cwd: req.cwd,
+    env,
+    stdin,
+    enforcementNote,
+  };
+}
+
 export const codexAdapter: AgentAdapter = {
   agent: 'codex',
   mcpBridgeModes: ['plan', 'ask', 'agent', 'full'],
@@ -557,114 +689,14 @@ export const codexAdapter: AgentAdapter = {
     bot: BotConfig,
     req: { task: string; cwd: string; context?: string; mcpBridge?: AdapterMcpBridgeSpec },
   ): InvocationSpec {
-    const cmd = resolveBinaryPath(['codex'], CODEX_FALLBACK_PATHS) ?? 'codex';
-    const args: string[] = ['exec', '--json', '--skip-git-repo-check', '--ephemeral', '-C', req.cwd];
+    return buildCodexInvocationInternal(bot, req);
+  },
 
-    if (bot.model?.trim()) {
-      args.push('-m', bot.model.trim());
-    }
-    const ctxTokens = bot.contextWindow?.trim() ? parseContextTokenInt(bot.contextWindow) : null;
-    if (ctxTokens) {
-      args.push('-c', `model_context_window=${ctxTokens}`);
-    }
-    if (bot.reasoningEffort?.trim()) {
-      args.push('-c', `model_reasoning_effort="${bot.reasoningEffort.trim()}"`);
-    }
-    if (bot.speedMode?.trim()) {
-      args.push('-c', `service_tier="${bot.speedMode.trim()}"`);
-    }
-
-    let extra = sanitizeCodexExtraArgs(bot.extraArgs, bot.permissionMode);
-    extra = stripCodexConfigKey(extra, 'features.hooks');
-    if (ctxTokens) {
-      extra = stripCodexConfigKey(extra, 'model_context_window');
-    }
-    if (bot.reasoningEffort?.trim()) {
-      extra = stripCodexConfigKey(extra, 'model_reasoning_effort');
-    }
-    if (bot.speedMode?.trim()) {
-      extra = stripCodexConfigKey(extra, 'service_tier');
-    }
-    if (extra.length > 0) {
-      args.push(...extra);
-    }
-
-    let modePreamble: string | undefined;
-    let enforcementNote: string;
-
-    switch (bot.permissionMode) {
-      case 'chat':
-        args.push('-s', 'read-only');
-        modePreamble =
-          'Chat mode: pure conversation / Q&A only. Do not run shell commands, do not modify files, and do not perform workspace mutations.';
-        enforcementNote = 'codex:chat (-s read-only + Q&A prompt framing)';
-        break;
-      case 'plan':
-        args.push('-s', 'read-only');
-        modePreamble =
-          'Plan mode: read-only exploration and planning only. Do not modify files or execute mutating commands.';
-        enforcementNote = 'codex:plan (-s read-only + planning prompt framing)';
-        break;
-      case 'ask':
-        args.push('-s', 'read-only', '-c', 'approval_policy="on-request"');
-        modePreamble =
-          'Ask mode: read-only inspection is allowed, but any file write, edit, or mutating command requires explicit user approval — fail closed if approval is unavailable.';
-        enforcementNote = 'codex:ask (-s read-only -c approval_policy="on-request", fail-closed)';
-        break;
-      case 'agent':
-        args.push('--approve-for-me');
-        enforcementNote = 'codex:agent (--approve-for-me; implies workspace-write sandbox)';
-        break;
-      case 'full':
-        args.push('--dangerously-bypass-approvals-and-sandbox');
-        enforcementNote = 'codex:full (--dangerously-bypass-approvals-and-sandbox)';
-        break;
-    }
-
-    const env: Record<string, string> = { ZEROGROK_CHILD_RUN: '1' };
-    args.push('-c', 'features.hooks=false');
-    const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
-    const configuredMcpServers = readCodexConfiguredMcpServers(codexHome);
-    const bridge = bot.permissionMode !== 'chat' ? req.mcpBridge : undefined;
-    const disableAllExternalMcp =
-      bot.permissionMode === 'chat' ||
-      bot.permissionMode === 'plan' ||
-      bot.permissionMode === 'ask';
-    if (disableAllExternalMcp) {
-      for (const externalName of configuredMcpServers) {
-        if (bridge && externalName === bridge.serverName) continue;
-        args.push('-c', `mcp_servers.${formatCodexTomlKey(externalName)}.enabled=false`);
-      }
-    } else if (configuredMcpServers.includes('lmemory')) {
-      args.push('-c', 'mcp_servers.lmemory.enabled=false');
-    }
-    if (bridge) {
-      args.push(
-        '-c',
-        `mcp_servers.${bridge.serverName}.url=${JSON.stringify(bridge.url)}`,
-        '-c',
-        `mcp_servers.${bridge.serverName}.bearer_token_env_var=${JSON.stringify(bridge.tokenEnvVar)}`,
-        '-c',
-        `mcp_servers.${bridge.serverName}.tool_timeout_sec=${bridge.timeoutSec}`,
-        '-c',
-        `mcp_servers.${bridge.serverName}.enabled=true`,
-      );
-      env[bridge.tokenEnvVar] = bridge.token;
-      enforcementNote = `${enforcementNote} + ${bridge.serverName}-mcp`;
-    }
-
-    // Pass prompt on stdin via '-' to avoid argv length limits and leading-dash parsing issues.
-    args.push('-');
-    const stdin = buildPrompt(req.task, bot.systemPrompt, req.context, modePreamble);
-
-    return {
-      cmd,
-      args,
-      cwd: req.cwd,
-      env,
-      stdin,
-      enforcementNote,
-    };
+  buildResumeInvocation(
+    bot: BotConfig,
+    req: { task: string; cwd: string; context?: string; sessionId: string; mcpBridge?: AdapterMcpBridgeSpec },
+  ): InvocationSpec {
+    return buildCodexInvocationInternal(bot, req, req.sessionId);
   },
 
   async execute(
@@ -672,7 +704,10 @@ export const codexAdapter: AgentAdapter = {
     req: ExecuteRequest,
     runner = defaultCommandRunner,
   ): Promise<ExecuteResult> {
-    const inv = this.buildInvocation(bot, req);
+    const inv =
+      req.resumeSessionId?.trim() && this.buildResumeInvocation
+        ? this.buildResumeInvocation(bot, { ...req, sessionId: req.resumeSessionId.trim() })
+        : this.buildInvocation(bot, req);
     const commandPreview = formatCommandPreview(inv.cmd, inv.args);
 
     let res;

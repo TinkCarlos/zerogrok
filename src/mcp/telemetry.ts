@@ -348,11 +348,13 @@ function extractCodexToolDetail(toolName: string, item: Record<string, unknown>)
 
 function addUsage(target: RunTokenUsage | undefined, delta: RunTokenUsage): RunTokenUsage {
   const prev = target ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  const thinking = (prev.thinkingTokens ?? 0) + (delta.thinkingTokens ?? 0);
   const cacheRead = (prev.cacheReadTokens ?? 0) + (delta.cacheReadTokens ?? 0);
   const cacheWrite = (prev.cacheWriteTokens ?? 0) + (delta.cacheWriteTokens ?? 0);
   return {
     inputTokens: prev.inputTokens + delta.inputTokens,
     outputTokens: prev.outputTokens + delta.outputTokens,
+    ...(thinking > 0 ? { thinkingTokens: thinking } : {}),
     ...(cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
     ...(cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {}),
     totalTokens: prev.totalTokens + delta.totalTokens,
@@ -363,6 +365,7 @@ function hasMeasuredUsage(u: RunTokenUsage): boolean {
   return (
     u.inputTokens > 0 ||
     u.outputTokens > 0 ||
+    (u.thinkingTokens ?? 0) > 0 ||
     (u.cacheReadTokens ?? 0) > 0 ||
     (u.cacheWriteTokens ?? 0) > 0 ||
     u.totalTokens > 0
@@ -671,6 +674,7 @@ export class RunTelemetryAccumulator {
       return [];
     }
     if (!isRecord(parsed)) return [];
+    if (parsed.isReplay === true || parsed.replay === true) return [];
 
     this.updateModelFromObject(parsed);
     const type = typeof parsed.type === 'string' ? parsed.type : '';
@@ -1044,6 +1048,7 @@ export class RunTelemetryAccumulator {
           this.usage = addUsage(this.usage, {
             inputTokens: input,
             outputTokens: output + reasoning,
+            ...(reasoning > 0 ? { thinkingTokens: reasoning } : {}),
             ...(cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {}),
             ...(cacheWrite !== undefined ? { cacheWriteTokens: cacheWrite } : {}),
             totalTokens: total,
@@ -1083,6 +1088,7 @@ export class RunTelemetryAccumulator {
             this.usage = addUsage(this.usage, {
               inputTokens: input,
               outputTokens: output + thinking,
+              ...(thinking > 0 ? { thinkingTokens: thinking } : {}),
               ...(cacheRead !== undefined && cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
               totalTokens: total,
             });
@@ -1122,6 +1128,7 @@ export class RunTelemetryAccumulator {
         const nextUsage: RunTokenUsage = {
           inputTokens: input,
           outputTokens: output + thinking,
+          ...(thinking > 0 ? { thinkingTokens: thinking } : {}),
           ...(cacheRead !== undefined && cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
           totalTokens: total,
         };
@@ -1132,6 +1139,88 @@ export class RunTelemetryAccumulator {
       }
       if (typeof res.response === 'string' && res.response.trim() && !this.hasDialogueOrHandoff) {
         emitted.push(this.pushEvent('message', res.response, nowIso));
+      }
+      return emitted;
+    }
+
+    // 7. Normalized ZeroGrok ACP runner events
+    if (type === 'acp_session') {
+      if (typeof parsed.model === 'string' && parsed.model.trim()) {
+        this.reportedModel = parsed.model.trim();
+      }
+      return emitted;
+    }
+
+    if (type === 'acp_thought' && typeof parsed.text === 'string') {
+      this.appendStreamDelta('acp:thought', 'thinking', parsed.text, nowIso, emitted);
+      return emitted;
+    }
+
+    if (type === 'acp_text' && typeof parsed.text === 'string') {
+      this.appendStreamDelta('acp:msg', 'message', parsed.text, nowIso, emitted);
+      return emitted;
+    }
+
+    if (type === 'acp_tool_start') {
+      const callId = typeof parsed.callId === 'string' ? parsed.callId : `acp-tool-${++this.anonCounter}`;
+      const name = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : 'tool';
+      this.recordToolStart(callId, name, nowIso, emitted, typeof parsed.kind === 'string' ? parsed.kind : undefined);
+      return emitted;
+    }
+
+    if (type === 'acp_tool_end') {
+      const callId = typeof parsed.callId === 'string' ? parsed.callId : `acp-tool-${++this.anonCounter}`;
+      const name = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : 'tool';
+      const isErr = parsed.isError === true;
+      this.recordToolEnd(callId, name, isErr, nowIso, emitted);
+      return emitted;
+    }
+
+    if (type === 'acp_usage' && isRecord(parsed.usage)) {
+      const u = parsed.usage;
+      const input = asNonNegNumber(u.inputTokens) ?? 0;
+      const output = asNonNegNumber(u.outputTokens) ?? 0;
+      const thinking = asNonNegNumber(u.thinkingTokens) ?? 0;
+      const cacheRead = asNonNegNumber(u.cacheReadTokens);
+      const total = asNonNegNumber(u.totalTokens) ?? (input + output);
+      const nextUsage: RunTokenUsage = {
+        inputTokens: input,
+        outputTokens: output,
+        ...(thinking > 0 ? { thinkingTokens: thinking } : {}),
+        ...(cacheRead !== undefined && cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
+        totalTokens: total,
+      };
+      if (hasMeasuredUsage(nextUsage) && !this.usageAuthoritative) {
+        this.usage = nextUsage;
+      }
+      return emitted;
+    }
+
+    if (type === 'acp_result') {
+      this.bumpStep('turn', typeof parsed.sessionId === 'string' ? `acp-turn:${parsed.sessionId}` : undefined);
+      if (isRecord(parsed.usage)) {
+        const u = parsed.usage;
+        const input = asNonNegNumber(u.inputTokens) ?? 0;
+        const output = asNonNegNumber(u.outputTokens) ?? 0;
+        const thinking = asNonNegNumber(u.thinkingTokens) ?? 0;
+        const cacheRead = asNonNegNumber(u.cacheReadTokens);
+        const total = asNonNegNumber(u.totalTokens) ?? (input + output);
+        const nextUsage: RunTokenUsage = {
+          inputTokens: input,
+          outputTokens: output,
+          ...(thinking > 0 ? { thinkingTokens: thinking } : {}),
+          ...(cacheRead !== undefined && cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
+          totalTokens: total,
+        };
+        if (hasMeasuredUsage(nextUsage) || !this.usage) {
+          this.usageAuthoritative = true;
+          this.usage = nextUsage;
+        }
+      }
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        emitted.push(this.pushEvent('error', parsed.error, nowIso, { isError: true }));
+      } else if (typeof parsed.text === 'string' && parsed.text.trim() && !this.hasDialogueOrHandoff) {
+        emitted.push(this.pushEvent('message', parsed.text, nowIso));
       }
       return emitted;
     }

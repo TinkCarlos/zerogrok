@@ -582,6 +582,7 @@ export const opencodeAdapter: AgentAdapter = {
       enforcementNote = `${enforcementNote} + ${bridge.serverName}-mcp`;
     }
 
+    env.ZEROGROK_CHILD_RUN = '1';
     env.OPENCODE_LOG_LEVEL = 'ERROR';
     args.push('--print-logs', '--log-level', 'error');
 

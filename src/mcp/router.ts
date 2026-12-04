@@ -47,6 +47,7 @@ import {
   type RunStreamEvent,
   type RunTelemetry,
   type RunTreeSummary,
+  type SeatbeltProfile,
 } from '../shared/types.ts';
 import { RunTelemetryAccumulator, appendRunEvents, readRunEvents, summarizeToolAction } from './telemetry.ts';
 import {
@@ -108,6 +109,8 @@ import {
   type PeerWaitBridgeResult,
   type PeerWaitItemResult,
 } from './peer-bridge.ts';
+import { collectCrossProviderScrubEnvKeys } from './env-scrub.ts';
+import { WarmRpcPool } from './warm-pool.ts';
 import {
   FileStreamTailer,
   ZerogrokdClient,
@@ -145,6 +148,67 @@ const INHERITED_PEER_ENV_KEYS = [
   'ZEROGROK_BRIDGE_TOKEN',
   'ZEROGROK_BRIDGE_TIMEOUT_SEC',
 ] as const;
+
+function resolveEffectiveSeatbeltProfile(bot: BotConfig): SeatbeltProfile {
+  if (bot.seatbeltProfile) return bot.seatbeltProfile;
+  const raw = process.env.ZEROGROK_SEATBELT_MODE?.trim().toLowerCase();
+  if (raw === 'read_only' || raw === 'readonly') return 'read_only';
+  if (raw === 'workspace_write' || raw === 'workspace') return 'workspace_write';
+  if (raw === 'auto') {
+    return bot.permissionMode === 'chat' || bot.permissionMode === 'plan' || bot.permissionMode === 'ask'
+      ? 'read_only'
+      : bot.permissionMode === 'agent'
+        ? 'workspace_write'
+        : 'off';
+  }
+  return 'off';
+}
+
+function supportsMcpBridge(adapter: { mcpBridgeModes?: readonly PermissionMode[] } | undefined, bot: BotConfig): boolean {
+  if (!adapter) return false;
+  if (adapter.mcpBridgeModes?.includes(bot.permissionMode)) return true;
+  return bot.agent === 'antigravity' && bot.useAcp === true && bot.permissionMode !== 'chat';
+}
+
+function assembleExecutionContext(
+  staticSections: ReadonlyArray<string | undefined>,
+  dynamicSections: ReadonlyArray<string | undefined>,
+): string {
+  // Place static ZeroGrok protocol sections before per-run dynamic context to maximize prompt prefix caching.
+  return [...staticSections, ...dynamicSections]
+    .map((s) => s?.trim())
+    .filter((s): s is string => Boolean(s))
+    .join('\n\n');
+}
+
+function buildWorkerEnvWithScrubbing(opts: {
+  bot: BotConfig;
+  peerEnv?: Record<string, string>;
+  specEnv?: Record<string, string>;
+  specUnsetEnv?: readonly string[];
+}): { env: Record<string, string>; unsetEnv: string[] } {
+  const env: Record<string, string> = {
+    ZEROGROK_CHILD_RUN: '1',
+    ...(opts.peerEnv ?? {}),
+    ...(opts.specEnv ?? {}),
+  };
+  const unsetSet = new Set<string>(opts.specUnsetEnv ?? []);
+  for (const key of INHERITED_PEER_ENV_KEYS) {
+    if (!(key in env)) {
+      unsetSet.add(key);
+    }
+  }
+  for (const key of collectCrossProviderScrubEnvKeys({
+    agent: opts.bot.agent,
+    model: opts.bot.model,
+    cliCommand: opts.bot.cliCommand,
+    sourceEnv: process.env,
+    explicitEnvKeys: Object.keys(env),
+  })) {
+    unsetSet.add(key);
+  }
+  return { env, unsetEnv: Array.from(unsetSet) };
+}
 
 export type BotRouterErrorCode =
   | 'busy'
@@ -774,6 +838,9 @@ const NON_RECOVERABLE_FAILURE_KEYWORDS = [
   'scope_violation',
   'forbiddenpattern',
   'forbidden_pattern',
+  'tokenbudgetexceeded',
+  'token_budget_exceeded',
+  'token budget exceeded',
 ] as const;
 
 async function killProcessGroupWithEscalation(pid: number, graceMs = 400): Promise<void> {
@@ -835,6 +902,7 @@ export class BotRouter {
   >();
   private readonly conversationIndex?: ConversationRunIndex;
   private readonly conversationCancelEpochs = new Map<string, number>();
+  private readonly warmPool = new WarmRpcPool();
   private acceptingRuns = true;
   private shutdownPromise?: Promise<void>;
 
@@ -1982,7 +2050,7 @@ export class BotRouter {
         }
         if (slotRequireMcpHandoff) {
           const candAdapter = this.registry.get(cand.agent);
-          if (!candAdapter?.mcpBridgeModes?.includes(cand.permissionMode)) {
+          if (!supportsMcpBridge(candAdapter, cand)) {
             continue;
           }
         }
@@ -2273,8 +2341,7 @@ export class BotRouter {
           'TaskContract guardrails/gates require zerogrokd daemon, which is unavailable or disabled.',
         );
       }
-      const bridgeSupported =
-        Boolean(adapter.mcpBridgeModes?.includes(bot.permissionMode)) && req.enableMcpBridge !== false;
+      const bridgeSupported = supportsMcpBridge(adapter, effectiveConfig) && req.enableMcpBridge !== false;
       if (req.requireMcpHandoff === true && !bridgeSupported) {
         throw new BotRouterError(
           'invalid_request',
@@ -2687,9 +2754,7 @@ export class BotRouter {
       (bot.permissionMode === 'agent' || bot.permissionMode === 'full'
         ? bot.allowedPeerIds === undefined || allowedPeers.length > 0
         : allowedPeers.length > 0);
-    const bridgeSupported =
-      Boolean(adapter.mcpBridgeModes?.includes(bot.permissionMode)) &&
-      req.enableMcpBridge !== false;
+    const bridgeSupported = supportsMcpBridge(adapter, effectiveBot) && req.enableMcpBridge !== false;
     const peerCliEnabled =
       !bridgeSupported &&
       canCallPeers &&
@@ -2760,16 +2825,13 @@ export class BotRouter {
       objectiveGates: req.objectiveGates,
       requireMcpHandoff: req.requireMcpHandoff,
     });
-    const baseContextParts: string[] = [];
-    if (effectiveContext?.trim()) baseContextParts.push(effectiveContext.trim());
-    if (contractPrompt) baseContextParts.push(contractPrompt);
-    if (req.skipMerge) {
-      baseContextParts.push(
-        '[Multi-Model Isolation]\nThis run is part of a same-task multi-model comparison. Changes stay inside your isolated sandbox (not auto-merged into the workspace); summarize your changes and findings clearly in your handoff.',
-      );
-    }
+    const multiModelIsolationNote = req.skipMerge
+      ? '[Multi-Model Isolation]\nThis run is part of a same-task multi-model comparison. Changes stay inside your isolated sandbox (not auto-merged into the workspace); summarize your changes and findings clearly in your handoff.'
+      : undefined;
     const baseContextForSwap =
-      baseContextParts.length > 0 ? baseContextParts.join('\n\n') : undefined;
+      [effectiveContext?.trim(), contractPrompt, multiModelIsolationNote]
+        .filter((s): s is string => Boolean(s))
+        .join('\n\n') || undefined;
 
     const childScopePrompt = buildChildExecutionScopePrompt();
     if (bridgeSupported) {
@@ -2793,12 +2855,14 @@ export class BotRouter {
         },
       };
       mcpBridgeSpec = await this.bridge.registerRun(binding, timeoutSec);
-      const contextSections: string[] = [];
-      if (baseContextForSwap) contextSections.push(baseContextForSwap);
-      contextSections.push(childScopePrompt);
-      contextSections.push(buildMcpBridgeContext(allowedPeers, bot.id, mcpBridgeSpec.allowedToolNames));
-      contextSections.push(buildHandoffContractPrompt('mcp', canCallPeers));
-      effectiveContext = contextSections.join('\n\n');
+      effectiveContext = assembleExecutionContext(
+        [
+          childScopePrompt,
+          buildHandoffContractPrompt('mcp', canCallPeers),
+          buildMcpBridgeContext(allowedPeers, bot.id, mcpBridgeSpec.allowedToolNames),
+        ],
+        [contractPrompt, multiModelIsolationNote, effectiveContext],
+      );
     } else if (peerCliEnabled) {
       const timeoutSec =
         effectiveTimeoutMs > 0
@@ -2836,22 +2900,24 @@ export class BotRouter {
         ZEROGROK_BRIDGE_TOKEN: cliBridgeSpec.token,
         ZEROGROK_BRIDGE_TIMEOUT_SEC: String(timeoutSec),
       };
-      const contextSections: string[] = [];
-      if (baseContextForSwap) contextSections.push(baseContextForSwap);
-      contextSections.push(childScopePrompt);
-      if (allowedPeers.length > 0) {
-        contextSections.push(buildPeerRosterContext(allowedPeers, bot.id, cwd));
-      }
-      contextSections.push(buildHandoffContractPrompt('text', allowedPeers.length > 0));
-      effectiveContext = contextSections.join('\n\n');
+      effectiveContext = assembleExecutionContext(
+        [
+          childScopePrompt,
+          buildHandoffContractPrompt('text', allowedPeers.length > 0),
+          allowedPeers.length > 0 ? buildPeerRosterContext(allowedPeers, bot.id, cwd) : undefined,
+        ],
+        [contractPrompt, multiModelIsolationNote, effectiveContext],
+      );
     } else {
-      const contextSections: string[] = [];
-      if (baseContextForSwap) contextSections.push(baseContextForSwap);
-      contextSections.push(childScopePrompt);
-      if (isPeerCall || bot.permissionMode !== 'chat') {
-        contextSections.push(buildHandoffContractPrompt('text', false));
-      }
-      effectiveContext = contextSections.join('\n\n');
+      effectiveContext = assembleExecutionContext(
+        [
+          childScopePrompt,
+          isPeerCall || bot.permissionMode !== 'chat'
+            ? buildHandoffContractPrompt('text', false)
+            : undefined,
+        ],
+        [contractPrompt, multiModelIsolationNote, effectiveContext],
+      );
     }
 
     let commandPreview: string = bot.agent;
@@ -2961,10 +3027,12 @@ export class BotRouter {
       | 'timeout'
       | 'idle_timeout'
       | 'post_handoff_grace'
+      | 'token_budget_exceeded'
       | 'caller'
       | 'shutdown'
       | 'reload'
       | null = null;
+    let warnedTokenBudget = false;
     let cancelCascade = false;
     let detached = false;
     let finished = false;
@@ -3381,6 +3449,40 @@ export class BotRouter {
             const evs = entry.telemetry.ingestLine(line, lineIso);
             if (evs.length > 0) emittedEvents.push(...evs);
           }
+          const curTotalTokens = entry.telemetry.snapshot().usage?.totalTokens ?? 0;
+          if (
+            !warnedTokenBudget &&
+            bot.tokenWarningThreshold !== undefined &&
+            bot.tokenWarningThreshold > 0 &&
+            curTotalTokens >= bot.tokenWarningThreshold
+          ) {
+            warnedTokenBudget = true;
+            emittedEvents.push(
+              entry.telemetry.recordExternalEvent(
+                'message',
+                `Token usage (${curTotalTokens}) reached warning threshold (${bot.tokenWarningThreshold}).`,
+                lineIso,
+              ),
+            );
+          }
+          if (
+            !useZerogrokd &&
+            bot.maxTotalTokens !== undefined &&
+            bot.maxTotalTokens > 0 &&
+            curTotalTokens > bot.maxTotalTokens &&
+            !cancelReason
+          ) {
+            cancelReason = 'token_budget_exceeded';
+            emittedEvents.push(
+              entry.telemetry.recordExternalEvent(
+                'error',
+                `Token budget exceeded (${curTotalTokens} > ${bot.maxTotalTokens}); aborting run.`,
+                lineIso,
+                true,
+              ),
+            );
+            runController.abort();
+          }
           queueEventsPersist(emittedEvents);
           if (tail.length > MAX_STDOUT_LINE_BUF) {
             stdoutBuf = '';
@@ -3425,17 +3527,12 @@ export class BotRouter {
       const origOnSpawn = spec.onSpawn;
       const origOnStdout = spec.onStdout;
       const origOnStderr = spec.onStderr;
-      const mergedEnv: Record<string, string> = {
-        ZEROGROK_CHILD_RUN: '1',
-        ...(peerEnv ?? {}),
-        ...(spec.env ?? {}),
-      };
-      const unsetSet = new Set<string>(spec.unsetEnv ?? []);
-      for (const key of INHERITED_PEER_ENV_KEYS) {
-        if (!(key in mergedEnv)) {
-          unsetSet.add(key);
-        }
-      }
+      const { env: mergedEnv, unsetEnv } = buildWorkerEnvWithScrubbing({
+        bot: effectiveBot,
+        peerEnv,
+        specEnv: spec.env,
+        specUnsetEnv: spec.unsetEnv,
+      });
 
       if (useZerogrokd && this.zerogrokd && slotId && isolationMode) {
         return this.executeSpecViaZerogrokd({
@@ -3449,7 +3546,7 @@ export class BotRouter {
           isolationMode,
           effectiveIdleTimeoutMs,
           req,
-          spec: { ...spec, env: mergedEnv },
+          spec: { ...spec, env: mergedEnv, ...(unsetEnv.length > 0 ? { unsetEnv } : {}) },
           onStdoutChunk: (chunk) => consumeStdoutChunk(chunk, origOnStdout),
           onStderrChunk: (chunk) => consumeStderrChunk(chunk, origOnStderr),
           onPidResolved: (pid) => {
@@ -3464,11 +3561,40 @@ export class BotRouter {
         });
       }
 
+      if (
+        !useZerogrokd &&
+        !mcpBridgeSpec &&
+        this.runner === defaultCommandRunner &&
+        WarmRpcPool.isEligible(effectiveBot, {
+          hasMcpBridge: Boolean(mcpBridgeSpec),
+          useZerogrokd,
+        })
+      ) {
+        const pooledRes = await this.warmPool
+          .executeTurn(effectiveBot, {
+            task: req.task,
+            cwd: executionCwd,
+            context: effectiveContext,
+            signal: spec.signal,
+            onSpawn: (pid) => {
+              entry.pid = pid;
+              entry.lastActivityMs = Date.now();
+              resetIdleTimer();
+              scheduleLivePersist(true);
+              origOnSpawn?.(pid);
+            },
+            onStdout: (chunk) => consumeStdoutChunk(chunk, origOnStdout),
+            onStderr: (chunk) => consumeStderrChunk(chunk, origOnStderr),
+          })
+          .catch(() => null);
+        if (pooledRes) return pooledRes;
+      }
+
       return this.runner({
         ...spec,
         cwd: executionCwd,
         env: mergedEnv,
-        ...(unsetSet.size > 0 ? { unsetEnv: Array.from(unsetSet) } : {}),
+        ...(unsetEnv.length > 0 ? { unsetEnv } : {}),
         onSpawn: (pid) => {
           entry.pid = pid;
           entry.lastActivityMs = Date.now();
@@ -3558,6 +3684,7 @@ export class BotRouter {
       if (
         canLockMcpCompletion &&
         !isExplicitCancel &&
+        cancelReason !== 'token_budget_exceeded' &&
         status !== 'denied' &&
         (cancelReason === 'timeout' ||
           cancelReason === 'idle_timeout' ||
@@ -3599,6 +3726,10 @@ export class BotRouter {
       ) {
         status = 'completed';
         errorText = undefined;
+      } else if (cancelReason === 'token_budget_exceeded') {
+        status = 'failed';
+        const used = entry.telemetry.snapshot().usage?.totalTokens ?? 0;
+        errorText = `Token budget exceeded (${used} > ${bot.maxTotalTokens})`;
       } else if (cancelReason === 'idle_timeout') {
         status = 'timeout';
         const tailNote = entry.recentStderr?.trim()
@@ -4315,6 +4446,7 @@ export class BotRouter {
       this.autoRecoveringSlots.clear();
       this.autoRetriedSameBotSlots.clear();
       this.slotSwapMeta.clear();
+      this.warmPool.disposeAll();
       await this.bridge.close();
       await this.zerogrokd?.shutdown().catch(() => {});
     }
@@ -4349,6 +4481,7 @@ export class BotRouter {
     this.rootCoordinatorEvents.clear();
     this.autoRecoveringSlots.clear();
     this.slotSwapMeta.clear();
+    this.warmPool.disposeAll();
     void this.bridge.close();
     void this.zerogrokd?.shutdown().catch(() => {});
   }
@@ -5044,6 +5177,7 @@ export class BotRouter {
       args: string[];
       cwd: string;
       env?: Record<string, string>;
+      unsetEnv?: readonly string[];
       stdin?: string;
       signal?: AbortSignal;
     };
@@ -5138,6 +5272,27 @@ export class BotRouter {
     }
 
     try {
+      const adapter = this.registry.get(bot.agent);
+      const rawResumeSpec =
+        bot.sessionPersistence === true && adapter?.buildResumeInvocation
+          ? adapter.buildResumeInvocation(bot, {
+              task: req.task,
+              cwd: executionCwd,
+              context: '{mailbox_json}',
+              sessionId: '{session_id}',
+            })
+          : undefined;
+      const wrappedResume = rawResumeSpec
+        ? wrapWorkerWithFifoTee(
+            rawResumeSpec.cmd,
+            isolationMode === 'cow'
+              ? rewriteArgsForCowSandbox(bot.agent, rawResumeSpec.args, executionCwd)
+              : rawResumeSpec.args,
+            outFile,
+            errFile,
+          )
+        : undefined;
+
       const created = await daemon.createAndRunSlot({
         slotId,
         rootRunId: effectiveRootId,
@@ -5159,6 +5314,10 @@ export class BotRouter {
           objectiveGates: req.objectiveGates ?? [],
           requiredOutputFields: [],
           requireMcpHandoff: req.requireMcpHandoff ?? false,
+          ...(bot.maxTotalTokens !== undefined ? { maxTotalTokens: bot.maxTotalTokens } : {}),
+          ...(bot.tokenWarningThreshold !== undefined
+            ? { tokenWarningThreshold: bot.tokenWarningThreshold }
+            : {}),
         },
         dependsOnSlots: req.dependsOnSlots ?? [],
         supervision: req.supervision ?? 'one_for_one',
@@ -5166,11 +5325,20 @@ export class BotRouter {
         transportTimeoutMs: effectiveIdleTimeoutMs > 0 ? effectiveIdleTimeoutMs : 0,
         semanticTimeoutMs: effectiveIdleTimeoutMs > 0 ? Math.max(effectiveIdleTimeoutMs, 180_000) : 0,
         ...(req.skipMerge ? { skipMerge: true } : {}),
+        seatbeltProfile: resolveEffectiveSeatbeltProfile(bot),
         worker: {
           cmd: wrapped.cmd,
           args: wrapped.args,
           env: spec.env ?? {},
+          ...(spec.unsetEnv && spec.unsetEnv.length > 0 ? { unsetEnv: [...spec.unsetEnv] } : {}),
           ...(spec.stdin !== undefined ? { stdinPrompt: spec.stdin } : {}),
+          ...(rawResumeSpec && wrappedResume
+            ? {
+                resumeCmd: wrappedResume.cmd,
+                resumeArgs: wrappedResume.args,
+                ...(rawResumeSpec.stdin !== undefined ? { resumeStdinPrompt: rawResumeSpec.stdin } : {}),
+              }
+            : {}),
         },
       });
 
@@ -5353,7 +5521,7 @@ export class BotRouter {
         ? targetBot.allowedPeerIds === undefined || allowedPeers.length > 0
         : allowedPeers.length > 0);
     const slotMeta = this.slotSwapMeta.get(slotId);
-    const bridgeSupported = Boolean(targetAdapter.mcpBridgeModes?.includes(targetBot.permissionMode));
+    const bridgeSupported = supportsMcpBridge(targetAdapter, targetBot);
     if (slotMeta?.requireMcpHandoff && !bridgeSupported) {
       throw new BotRouterError(
         'invalid_request',
@@ -5492,13 +5660,14 @@ export class BotRouter {
         },
       };
       mcpBridgeSpec = await this.bridge.registerRun(binding, MAX_BRIDGE_TIMEOUT_SEC);
-      const parts: string[] = [];
-      if (cleanBaseContext?.trim()) parts.push(cleanBaseContext.trim());
-      if (recoveryContext) parts.push(recoveryContext);
-      parts.push(childScopePrompt);
-      parts.push(buildMcpBridgeContext(allowedPeers, targetBot.id, mcpBridgeSpec.allowedToolNames));
-      parts.push(buildHandoffContractPrompt('mcp', canCallPeers));
-      effectiveContext = parts.join('\n\n');
+      effectiveContext = assembleExecutionContext(
+        [
+          childScopePrompt,
+          buildHandoffContractPrompt('mcp', canCallPeers),
+          buildMcpBridgeContext(allowedPeers, targetBot.id, mcpBridgeSpec.allowedToolNames),
+        ],
+        [cleanBaseContext, recoveryContext],
+      );
     } else if (peerCliEnabled) {
       const cliBridgeSpec = await this.bridge.registerRun(
         {
@@ -5532,34 +5701,55 @@ export class BotRouter {
         ZEROGROK_BRIDGE_TOKEN: cliBridgeSpec.token,
         ZEROGROK_BRIDGE_TIMEOUT_SEC: String(MAX_BRIDGE_TIMEOUT_SEC),
       };
-      const parts: string[] = [];
-      if (cleanBaseContext?.trim()) parts.push(cleanBaseContext.trim());
-      if (recoveryContext) parts.push(recoveryContext);
-      parts.push(childScopePrompt);
-      if (allowedPeers.length > 0) {
-        parts.push(buildPeerRosterContext(allowedPeers, targetBot.id, executionCwd));
-      }
-      parts.push(buildHandoffContractPrompt('text', allowedPeers.length > 0));
-      effectiveContext = parts.join('\n\n');
+      effectiveContext = assembleExecutionContext(
+        [
+          childScopePrompt,
+          buildHandoffContractPrompt('text', allowedPeers.length > 0),
+          allowedPeers.length > 0 ? buildPeerRosterContext(allowedPeers, targetBot.id, executionCwd) : undefined,
+        ],
+        [cleanBaseContext, recoveryContext],
+      );
     } else {
-      const parts: string[] = [];
-      if (cleanBaseContext?.trim()) parts.push(cleanBaseContext.trim());
-      if (recoveryContext) parts.push(recoveryContext);
-      parts.push(childScopePrompt);
-      if (isSwapPeerCall || targetBot.permissionMode !== 'chat') {
-        parts.push(buildHandoffContractPrompt('text', false));
-      }
-      effectiveContext = parts.join('\n\n');
+      effectiveContext = assembleExecutionContext(
+        [
+          childScopePrompt,
+          isSwapPeerCall || targetBot.permissionMode !== 'chat'
+            ? buildHandoffContractPrompt('text', false)
+            : undefined,
+        ],
+        [cleanBaseContext, recoveryContext],
+      );
     }
 
     const effectiveBot: BotConfig = { ...targetBot };
     delete effectiveBot.timeoutMs;
-    const inv = targetAdapter.buildInvocation(effectiveBot, {
-      task: revisedTask,
-      cwd: executionCwd,
-      context: effectiveContext,
-      ...(mcpBridgeSpec ? { mcpBridge: mcpBridgeSpec } : {}),
-    });
+    let priorNativeSessionId: string | undefined;
+    if (
+      targetBot.id === sourceRun.botId &&
+      targetBot.sessionPersistence === true &&
+      Boolean(targetAdapter.buildResumeInvocation) &&
+      sourceRun.daemonRunId &&
+      priorFailureReport?.category !== 'scope_violation' &&
+      priorFailureReport?.category !== 'forbidden_pattern' &&
+      priorFailureReport?.category !== 'auth_error'
+    ) {
+      const dag = await this.zerogrokd.inspectDag(rootRunId).catch(() => undefined);
+      priorNativeSessionId = dag?.runs.find((r) => r.runId === sourceRun.daemonRunId)?.nativeSessionId?.trim();
+    }
+    const inv = priorNativeSessionId
+      ? targetAdapter.buildResumeInvocation!(effectiveBot, {
+          task: revisedTask,
+          cwd: executionCwd,
+          context: effectiveContext,
+          sessionId: priorNativeSessionId,
+          ...(mcpBridgeSpec ? { mcpBridge: mcpBridgeSpec } : {}),
+        })
+      : targetAdapter.buildInvocation(effectiveBot, {
+          task: revisedTask,
+          cwd: executionCwd,
+          context: effectiveContext,
+          ...(mcpBridgeSpec ? { mcpBridge: mcpBridgeSpec } : {}),
+        });
 
     const streamDir = path.join(os.tmpdir(), 'zg-streams', newRunId);
     await mkdir(streamDir, { recursive: true });
@@ -5664,22 +5854,53 @@ export class BotRouter {
       ) {
         throw new Error('Hot-swap aborted because the run or conversation was cancelled.');
       }
+      const swapWorkerEnv = buildWorkerEnvWithScrubbing({
+        bot: effectiveBot,
+        peerEnv,
+        specEnv: inv.env,
+        specUnsetEnv: inv.unsetEnv,
+      });
+      const swapRawResumeSpec =
+        targetBot.sessionPersistence === true && targetAdapter.buildResumeInvocation
+          ? targetAdapter.buildResumeInvocation(effectiveBot, {
+              task: revisedTask,
+              cwd: executionCwd,
+              context: '{mailbox_json}',
+              sessionId: '{session_id}',
+              ...(mcpBridgeSpec ? { mcpBridge: mcpBridgeSpec } : {}),
+            })
+          : undefined;
+      const swapWrappedResume = swapRawResumeSpec
+        ? wrapWorkerWithFifoTee(
+            swapRawResumeSpec.cmd,
+            isolationMode === 'cow'
+              ? rewriteArgsForCowSandbox(targetBot.agent, swapRawResumeSpec.args, executionCwd)
+              : swapRawResumeSpec.args,
+            outFile,
+            errFile,
+          )
+        : undefined;
       swapResp = await this.zerogrokd.hotSwapSlot({
         slotId,
         newBotId: targetBot.id,
         newBotName: targetBot.name,
         revisedTask,
         inheritPriorSandbox: effectiveInheritSandbox,
+        seatbeltProfile: resolveEffectiveSeatbeltProfile(targetBot),
         reason: req.reason?.trim() || 'coordinator_hot_swap',
         worker: {
           cmd: wrapped.cmd,
           args: wrapped.args,
-          env: {
-            ZEROGROK_CHILD_RUN: '1',
-            ...(peerEnv ?? {}),
-            ...(inv.env ?? {}),
-          },
+          env: swapWorkerEnv.env,
+          ...(swapWorkerEnv.unsetEnv.length > 0 ? { unsetEnv: swapWorkerEnv.unsetEnv } : {}),
           ...(inv.stdin !== undefined ? { stdinPrompt: inv.stdin } : {}),
+          ...(swapRawResumeSpec && swapWrappedResume
+            ? {
+                resumeCmd: swapWrappedResume.cmd,
+                resumeArgs: swapWrappedResume.args,
+                ...(swapRawResumeSpec.stdin !== undefined ? { resumeStdinPrompt: swapRawResumeSpec.stdin } : {}),
+              }
+            : {}),
         },
       });
     } catch (err) {

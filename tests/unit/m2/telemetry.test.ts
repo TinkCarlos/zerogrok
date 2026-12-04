@@ -434,6 +434,7 @@ describe('RunTelemetryAccumulator & JSONL stream log', () => {
     assert.deepEqual(agyAcc.snapshot().usage, {
       inputTokens: 100,
       outputTokens: 50,
+      thinkingTokens: 30,
       totalTokens: 150,
     });
 
