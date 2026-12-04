@@ -21,7 +21,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **ZeroGrok** is an open-source Antigravity plugin (MCP Server + MCP App UI + PreInvocation Hook + optional native Rust daemon `zerogrokd`) that turns a single IDE session into a multi-agent engineering control plane.
 
-Instead of locking you into one model or forcing you to babysit separate terminal tabs, ZeroGrok lets Antigravity route tasks to external coding agent CLIs—**Codex (`codex`)**, **Pi (`pi`)**, **Cursor (`cursor`)**, **OpenCode (`opencode`)**, and **Antigravity (`agy`)**—using each CLI's own subscription/quota, model settings, and enforced permission mode (`chat`, `plan`, `ask`, `agent`, `full`).
+Instead of locking you into one model or forcing you to babysit separate terminal tabs, ZeroGrok lets Antigravity route tasks to external coding agent CLIs—**Codex (`codex`)**, **Pi (`pi`)**, **Cursor (`cursor`)**, **OpenCode (`opencode`)**, **Antigravity (`agy`)**, and **Generic ACP (`acp`, e.g. `agy acp --stdio` or `claude-agent-acp`)**—using each CLI's own subscription/quota, model settings, and enforced permission mode (`chat`, `plan`, `ask`, `agent`, `full`).
 
 Agents can fan out in parallel (up to 5 concurrent instances per bot), collaborate peer-to-peer over a scoped local MCP bridge, run inside Copy-on-Write (`clonefile`) isolated sandboxes, pass deterministic 0-token contract gates, and recover mid-flight via bypass slot hot-swap—all visualized in an interactive live signal-graph cockpit.
 
@@ -41,7 +41,7 @@ Agents can fan out in parallel (up to 5 concurrent instances per bot), collabora
 4. **Bypass `TaskSlot` Hot-Swap & Automatic `fallbackBotIds` Failover**
    - When a worker stalls, hits a limit, or fails, `hot_swap_slot` (or automatic `fallbackBotIds` recovery) swaps only that slot (`epoch N → epoch N+1`) using `expected_epoch` CAS fencing tokens, `one_for_one` / `rest_for_one` supervision, and Saga compensation—without restarting upstream parent agents.
 5. **Summary-First Peer-to-Peer Bridge (`<= 8 KB` Handoffs) + 16 MiB Line Scanner**
-   - Permitted bots receive an ephemeral, bearer-authenticated local HTTP MCP bridge (`submit_handoff`, `peer_list`, `peer_call`, `peer_batch`, `peer_dispatch`, `peer_wait`, `peer_read`) or `$ZEROGROK_PEER_CLI` fallback.
+   - Permitted bots receive an ephemeral, bearer-authenticated local HTTP MCP bridge (`submit_handoff`, `peer_list`, `peer_call`, `peer_batch`, `peer_dispatch`, `peer_wait`, `peer_read`, `peer_hot_swap`) or `$ZEROGROK_PEER_CLI` fallback.
    - `peer_wait` trims structured responses to `<= 8 KB` so child chatter never blows up the parent's context window (full logs remain on disk via `peer_read`). Meanwhile, `zerogrokd`'s `ByteLineScanner` handles JSONL lines up to 16 MiB without dropping token/tool telemetry.
 6. **Interactive Precision Signal-Graph Cockpit & In-Place Hot Reload**
    - Built-in MCP App UI (`ui://agent-bots/manager.html`) with wheel-zoom, canvas pan, draggable DAG nodes, obstacle-avoiding Bezier edges, per-agent spotlight telemetry cards, conversation-scoped multi-project grouping (`conv:<conversationId>`), host Overview panel injection (`OverviewCdpBridge`), and zero-restart runtime + UI hot reload (`bots_reload` + `bots_read_ui_chunk`).
@@ -55,7 +55,7 @@ flowchart LR
     Host["Antigravity Host<br/>(PreInvocation Hook + Overview Panel + Chat)"] -->|stdio MCP + UI Resource| Mcp["ZeroGrok MCP Server<br/>(src/mcp/server.ts & runtime.ts)"]
     Mcp --> Router["BotRouter & Store<br/>(Admission, Locking, Peer Bridge)"]
     Router -->|Optional UDS RPC| Daemon["Native Rust zerogrokd (engine/)<br/>SQLite WAL · APFS CoW · 0-Token Gates<br/>SerialMergeQueue · kqueue Reaping"]
-    Router -->|Local HTTP MCP / $ZEROGROK_PEER_CLI| CLIs["External Agent CLIs<br/>codex · pi · cursor · opencode · antigravity"]
+    Router -->|Local HTTP MCP / $ZEROGROK_PEER_CLI| CLIs["External Agent CLIs<br/>codex · pi · cursor · opencode · antigravity · acp"]
     Daemon -->|Spawn & Isolate| CLIs
 ```
 
@@ -65,7 +65,7 @@ flowchart LR
 
 | Capability | Single-Vendor Subagents (e.g., Claude Code / Built-in Swarms) | Terminal Multiplexers (e.g., Claude Squad / tmux scripts) | Python Agent Frameworks (e.g., CrewAI / LangGraph) | **ZeroGrok** |
 | :--- | :--- | :--- | :--- | :--- |
-| **Cross-CLI / Cross-Vendor Routing** | Locked to one vendor/CLI | Manual CLI switching in panes | API-centric; not IDE CLI-native | Native adapters for **5 CLIs** (`codex`, `pi`, `cursor`, `opencode`, `antigravity`) |
+| **Cross-CLI / Cross-Vendor Routing** | Locked to one vendor/CLI | Manual CLI switching in panes | API-centric; not IDE CLI-native | Native adapters for **6 targets** (`codex`, `pi`, `cursor`, `opencode`, `antigravity`, `acp`) |
 | **Parallel Same-Repo Isolation** | Shared `cwd` or manual git worktrees | Git worktrees only | No workspace filesystem sandbox | **APFS `clonefile` CoW sandboxes** + `SerialMergeQueue` 3-way merge & rollback |
 | **Verification & Guardrails** | Prompt-based / LLM self-review | None built-in | Custom Python callbacks | **0-Token `TaskContract` gates**, `blake3` thrash breaker, enforced per-bot permission modes |
 | **Mid-Flight Failure Recovery** | Retry whole prompt or manual fix | Manual pane restart | Graph-level retry | **Bypass `TaskSlot` Hot-Swap** (`epoch N -> N+1`) + `fallbackBotIds` + `RestForOne` supervision |
@@ -100,7 +100,7 @@ The numbers below are **directly measured** on macOS arm64 (APFS) by running the
 
 - **Node.js** `>= 24.0.0`
 - **Antigravity (`agy` CLI)** installed and available on `PATH`
-- **At least one external agent CLI** you want to orchestrate: `codex`, `pi`, `cursor-agent` (Cursor CLI), `opencode`, or `agy`
+- **At least one external agent CLI** you want to orchestrate: `codex`, `pi`, `cursor-agent` (Cursor CLI), `opencode`, `agy`, or any ACP-compatible CLI (`acp`)
 - **Optional (Recommended on macOS/Linux):** **Rust toolchain (`cargo`)** to compile the native `zerogrokd` engine (`engine/`). Without Rust, ZeroGrok runs cleanly in pure-Node fallback mode.
 
 ### Option 0: One-Command Install from npm (Pure Node.js Mode)
@@ -151,21 +151,23 @@ You should see `"name": "zerogrok"` with `"enabled": true` and `"findings": []`.
 
 Ask Antigravity:
 - `"Open the ZeroGrok manager"` (calls `open_bot_manager`)
-- Check the **Health** tab to verify which local CLIs (`codex`, `pi`, `cursor`, `opencode`, `antigravity`) are installed and authenticated.
+- Check the **Health** tab to verify which local CLIs (`codex`, `pi`, `cursor`, `opencode`, `antigravity`, `acp`) are installed and authenticated.
 
 ### 2. Create Your Agent Bots
 
 In the **Bots** tab, click **+ New Bot** to configure:
-- **Agent CLI**: `codex`, `pi`, `cursor`, `opencode`, or `antigravity`
+- **Agent CLI**: `codex`, `pi`, `cursor`, `opencode`, `antigravity`, or `acp` (generic ACP stdio JSON-RPC 2.0, e.g. `agy acp --stdio` or `claude-agent-acp` via `cliCommand`)
 - **Permission Mode**:
   | Mode | Behavior |
   | :--- | :--- |
-  | `chat` | Pure conversation; tools disabled where supported (`pi`, `opencode`, `codex`, etc.) |
+  | `chat` | Pure conversation; tools disabled where supported (`pi`, `opencode`, `codex`, `acp`, etc.) |
   | `plan` | Read-only codebase inspection and planning |
-  | `ask` | Read tools allowed; mutations gated/fail-closed (e.g., `pi-ask-guard`) |
+  | `ask` | Read tools allowed; mutations gated/fail-closed (e.g., `pi-ask-guard`, ACP permission gating) |
   | `agent` | Standard workspace read/write execution (uses CoW sandbox when `zerogrokd` is active) |
   | `full` | Full autonomous execution with sandbox isolation and peer bridge |
-- **Routing Prompt**: Natural-language rule telling Antigravity when to auto-delegate tasks to this bot (enforced via `rules/AGENTS.md` and `PreInvocation` hook).
+- **Routing Prompt**: Natural-language rule telling Antigravity when to auto-delegate tasks to this bot (enforced via slim `rules/AGENTS.md`, on-demand `skills/zerogrok-playbook`, and `PreInvocation` hook).
+- **Additional Models (`extraModels`)**: Optional cross-engine model profiles (up to 4 extra, 5 total) for high-stakes **same-task** multi-model fan-out (`multiModel: true` or `models: [...]`). Writable multi-model runs enforce `zerogrokd` CoW `skipMerge: true` and export `.patch` files instead of auto-merging.
+- **Token Budget & Isolation Options**: Optional `maxTotalTokens` / `tokenWarningThreshold`, `sessionPersistence`, `warmPool`, and `seatbeltProfile` (`off` / `read_only` / `workspace_write` on macOS).
 - **Allowed Peer IDs (`allowedPeerIds`)**: Optional list of peer bot IDs this bot can invoke autonomously.
 - **Fallback Bot IDs (`fallbackBotIds`)**: Ordered backup bots used for automatic slot hot-swap recovery on recoverable failures.
 
@@ -174,13 +176,14 @@ In the **Bots** tab, click **+ New Bot** to configure:
 Once bots are enabled, simply chat in Antigravity:
 - **Single Delegation**: *"Ask the Codex backend bot to add rate-limiting middleware and run unit tests."*
 - **Parallel Fan-Out**: *"Dispatch up to 3 instances of the reviewer bot in parallel to audit `src/mcp/`, `src/adapters/`, and `src/ui/`."*
+- **Same-Task Multi-Model Comparison**: *"Run `multiModel: true` on the reviewer bot for this high-stakes security audit."*
 - **Autonomous Peer Pipeline**: *"Have the lead architect bot implement the endpoint and automatically call the QA bot to verify it before reporting back."*
 
 In the **Live** cockpit tab:
 - **Zoom / Pan / Drag**: Scroll wheel zooms around cursor (`0.35x`–`2.5x`), drag empty canvas to pan, double-click to reset, or drag any node to rearrange the signal graph.
-- **Hot-Swap (`Replace & Re-run`)**: Swap a stalled or failed slot (`hot_swap_slot`) to a new bot or revised task mid-flight without killing parent runs.
-- **Stop (`Cancel`)**: Cancel a single run tree (`cancel_bot_run`) or stop all active runs in a project (`{ all: true, projectId }`).
-- **Diagnostics & GC**: Use the **Health / Diagnostics** panel (`bots_diagnose`) to inspect `zerogrokd` daemon status, lock state, manifest drift, and garbage-collect stale auxiliary files.
+- **Hot-Swap (`Replace & Re-run`)**: Swap a stalled or failed slot (`hot_swap_slot`) to a new bot or revised task mid-flight without killing parent runs (including post-daemon-restart recovery via redacted `kv_state` specs).
+- **Stop (`Cancel`)**: Cancel a single run tree (`cancel_bot_run`), stop all active runs in a project (`{ all: true, projectId }`), or interrupt via Antigravity `Stop` hook (`dist/hooks/stop.mjs`) & Overview Stop listener.
+- **Diagnostics & GC**: Use the **Health / Diagnostics** panel (`bots_diagnose`) to inspect `zerogrokd` daemon status (`--build-id`, `serve`, `rpc`, `benchmark`), lock state, manifest drift, and garbage-collect stale auxiliary files.
 
 ### Environment Variables (Optional)
 
@@ -189,8 +192,14 @@ In the **Live** cockpit tab:
 | `ZEROGROKD_BIN` | Explicit path to `zerogrokd` binary | Auto-detected (`dist/bin/zerogrokd`, `engine/target/release/zerogrokd`, `PATH`) |
 | `ZEROGROKD_DISABLE` | Set to `1` to force pure-Node.js fallback mode | Unset |
 | `ZEROGROKD_SANDBOX_ROOT` | Custom directory for APFS CoW sandboxes | `os.tmpdir()/zerogrokd-sandboxes/<hash>` |
-| `ZEROGROK_MAX_CONCURRENT_RUNS` | Global concurrent run cap per data dir | `6` |
-| `ZEROGROK_MAX_CONCURRENT_RUNS_PER_ENGINE` | Per-engine concurrent run cap (up to 5 per bot) | `4` |
+| `ZEROGROK_MAX_CONCURRENT_RUNS` | Global concurrent run cap per data dir | `10` (UI limit configurable up to 50) |
+| `ZEROGROK_MAX_CONCURRENT_RUNS_PER_ENGINE` | Per-engine concurrent run cap | `6` (UI limit configurable up to 30) |
+| `ZEROGROK_MAX_CONCURRENT_RUNS_PER_BOT` | Per-bot concurrent run cap | `5` (hard max 5) |
+| `ZEROGROK_MAX_CALL_DEPTH` | Max peer-call nesting depth | `3` (max 5) |
+| `ZEROGROK_ENABLE_OVERVIEW_BRIDGE` / `ZEROGROK_DISABLE_OVERVIEW_BRIDGE` | Force enable/disable host Overview CDP bridge | Auto-enabled for default plugin data dir |
+| `ZEROGROK_ENABLE_CONVERSATION_TITLES` / `ZEROGROK_DISABLE_CONVERSATION_TITLES` | Enable/disable conversation title resolution | Enabled by default |
+| `ZEROGROK_WARM_POOL` / `ZEROGROK_WARM_POOL_MAX` / `ZEROGROK_WARM_POOL_IDLE_MS` | Opt-in warm RPC pool (`codex app-server` / `pi --mode rpc`) | Disabled (`max=4`, `codex=30m`, `pi=10m`) |
+| `ZEROGROK_SEATBELT_MODE` | Optional macOS `sandbox-exec` profile (`off`, `read_only`, `workspace_write`, `auto`) | `off` |
 
 ---
 
@@ -199,8 +208,8 @@ In the **Live** cockpit tab:
 | Scope | Tools |
 | :--- | :--- |
 | **Model-Visible Tools** | `list_bots`, `dispatch_bot`, `get_bot_runs`, `hot_swap_slot`, `cancel_bot_run`, `open_bot_manager` |
-| **App UI Management & Ops Tools** | `bots_list`, `bots_create`, `bots_update`, `bots_delete`, `bots_check_health`, `bots_run_history`, `bots_run_events`, `bots_test_dispatch`, `bots_set_locale`, `bots_agent_options`, `bots_set_all_enabled`, `bots_set_plugin_enabled`, `bots_read_ui_chunk`, `bots_cancel_run`, `bots_retry_run`, `bots_diagnose`, `bots_reload` |
-| **Local Peer Bridge Tools** *(injected into child bots)* | `submit_handoff`, `peer_list`, `peer_call`, `peer_batch`, `peer_dispatch`, `peer_wait`, `peer_read` |
+| **App UI Management & Ops Tools** | `bots_list`, `bots_create`, `bots_update`, `bots_delete`, `bots_check_health`, `bots_run_history`, `bots_run_events`, `bots_test_dispatch`, `bots_set_locale`, `bots_agent_options`, `bots_set_all_enabled`, `bots_set_plugin_enabled`, `bots_update_settings`, `bots_check_update`, `bots_install_update`, `bots_read_ui_chunk`, `bots_cancel_run`, `bots_retry_run`, `bots_diagnose`, `bots_reload` |
+| **Local Peer Bridge Tools** *(injected into child bots)* | `submit_handoff`, `peer_list`, `peer_call`, `peer_batch`, `peer_dispatch`, `peer_wait`, `peer_read`, `peer_hot_swap` |
 
 ---
 
@@ -213,8 +222,8 @@ npm run typecheck
 # Build Rust engine + TypeScript bundle + UI
 npm run build:all
 
-# Run Rust engine unit tests
-cargo test --manifest-path engine/Cargo.toml --lib
+# Run Rust engine unit & daemon tests
+cargo test --manifest-path engine/Cargo.toml
 
 # Run TypeScript unit tests
 npm test
