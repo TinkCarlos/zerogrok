@@ -282,6 +282,13 @@ function makeFakeHealth(): HealthStatus[] {
       authDetail: 'OK',
       capabilities: caps,
     },
+    {
+      agent: 'claude',
+      installed: false,
+      authenticated: false,
+      authDetail: 'missing',
+      capabilities: caps,
+    },
   ];
 }
 
@@ -711,7 +718,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       { status: 'failed' },
     );
 
-    assert.equal(Object.keys(AGENT_SUMMARIES).length, 6);
+    assert.equal(Object.keys(AGENT_SUMMARIES).length, 7);
     assert.equal(Object.keys(PERMISSION_DESCRIPTIONS).length, 5);
   });
 
@@ -1238,7 +1245,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     // 6. Switch to Health & Runs tabs
     root.findOne((e) => e.getAttribute('data-tab') === 'health')?.click();
-    assert.equal(root.findAll((e) => e.className.includes('health-card')).length, 5);
+    assert.equal(root.findAll((e) => e.className.includes('health-card')).length, 6);
 
     root.findOne((e) => e.getAttribute('data-tab') === 'runs')?.click();
     const runCard = root.findOne((e) => e.className.includes('run-card'))!;
@@ -1246,7 +1253,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     // 7. Host tool notifications switch views & show cancellation
     bridge.ontoolinput?.({ arguments: { view: 'health' } });
-    assert.equal(root.findAll((e) => e.className.includes('health-card')).length, 5);
+    assert.equal(root.findAll((e) => e.className.includes('health-card')).length, 6);
     bridge.ontoolcancelled?.({ reason: 'User cancelled' });
     assert.ok(root.findOne((e) => e.className.includes('banner-warn'))?.textContent.includes('User cancelled'));
   });
@@ -3913,14 +3920,14 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     assert.match(root.querySelector('[data-role="health-checked-at"]')?.textContent ?? '', /^上次检测 \d{2}:\d{2}:\d{2}$/);
     const healthToast = root.querySelector('[data-role="toast-banner"]')!;
     assert.ok(healthToast.className.includes('banner-info'));
-    assert.match(healthToast.textContent, /^环境检测完成：4\/5 个 CLI 已安装（\d{2}:\d{2}:\d{2}）。/);
+    assert.match(healthToast.textContent, /^环境检测完成：4\/6 个 CLI 已安装（\d{2}:\d{2}:\d{2}）。/);
 
     // Locale switch updates both timestamp and completion banner immediately
     await ctrl.setLocale('en');
     assert.match(root.querySelector('[data-role="health-checked-at"]')?.textContent ?? '', /^Last checked \d{2}:\d{2}:\d{2}$/);
     assert.match(
       root.querySelector('[data-role="toast-banner"]')?.textContent ?? '',
-      /^Health check complete: 4\/5 CLIs installed \(\d{2}:\d{2}:\d{2}\)\./,
+      /^Health check complete: 4\/6 CLIs installed \(\d{2}:\d{2}:\d{2}\)\./,
     );
     assert.equal(root.querySelector('[data-action="refresh-health"]')?.textContent, 'Refresh Health');
 
@@ -8846,5 +8853,229 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     assert.doesNotMatch(root.querySelector('[data-role="test-form"]')!.textContent, /epoch-1 err/);
 
     bridge.onteardown?.({} as never, {} as never);
+  });
+
+  it('renders first-run onboarding card, installs checked missing tools non-blockingly across views, and allows health install', async () => {
+    assert.equal(AGENT_SUMMARIES.claude.cli, 'claude');
+
+    const doc = new FakeDocument();
+    const root = doc.createElement('div');
+    let bots: BotConfig[] = [
+      {
+        id: 'claude-code',
+        name: 'Claude Code',
+        agent: 'claude',
+        routingPrompt: 'Claude tasks',
+        permissionMode: 'agent',
+        enabled: true,
+        createdAt: '2026-12-04T00:00:00.000Z',
+        updatedAt: '2026-12-04T00:00:00.000Z',
+      },
+    ];
+    let onboardingState = {
+      firstRunPending: true,
+      dismissed: false,
+      completedAt: '2026-12-04T00:00:00.000Z',
+      scanning: false,
+      activeInstalls: 0,
+      tools: [
+        {
+          tool: 'claude',
+          label: 'Claude Code',
+          cliName: 'claude',
+          installed: true,
+          authenticated: true,
+          version: '2.1.329',
+          loginHint: 'claude',
+          installCommandPreview: 'curl -fsSL https://claude.ai/install.sh | bash',
+          botId: 'claude-code',
+          botCreated: true,
+          botEnabled: true,
+          installPhase: 'idle',
+        },
+        {
+          tool: 'codex',
+          label: 'Codex',
+          cliName: 'codex',
+          installed: false,
+          authenticated: false,
+          loginHint: 'codex login',
+          installCommandPreview: 'npm install -g @openai/codex',
+          installPhase: 'idle',
+        },
+        {
+          tool: 'opencode',
+          label: 'OpenCode',
+          cliName: 'opencode',
+          installed: false,
+          authenticated: false,
+          loginHint: 'opencode auth login',
+          installCommandPreview: 'curl -fsSL https://opencode.ai/install | bash',
+          installPhase: 'idle',
+        },
+        {
+          tool: 'pi',
+          label: 'Pi',
+          cliName: 'pi',
+          installed: true,
+          authenticated: false,
+          version: '1.7.0',
+          loginHint: 'pi',
+          installCommandPreview: 'npm install -g @earendil-works/pi-coding-agent',
+          botId: 'pi',
+          botCreated: true,
+          botEnabled: false,
+          installPhase: 'idle',
+        },
+        {
+          tool: 'cursor',
+          label: 'Cursor',
+          cliName: 'cursor-agent',
+          installed: false,
+          authenticated: false,
+          loginHint: 'cursor-agent login',
+          installCommandPreview: 'curl -fsSL https://cursor.com/install | bash',
+          installPhase: 'idle',
+        },
+      ],
+    };
+    const installedRequests: string[][] = [];
+
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({}),
+      getHostCapabilities: () => undefined,
+      callServerTool: async ({ name, arguments: args }) => {
+        if (name === 'bots_list') return jsonRes({ bots, onboarding: onboardingState });
+        if (name === 'bots_check_health') return jsonRes({ statuses: makeFakeHealth() });
+        if (name === 'bots_run_history') return jsonRes({ runs: [], projects: [], trees: [] });
+        if (name === 'bots_onboarding_install') {
+          const tools = ((args ?? {}).tools as string[]) ?? [];
+          installedRequests.push(tools);
+          onboardingState = {
+            ...onboardingState,
+            activeInstalls: tools.length,
+            tools: onboardingState.tools.map((item) =>
+              tools.includes(item.tool) ? { ...item, installPhase: 'installing', installLogTail: 'downloading...' } : item,
+            ),
+          };
+          return jsonRes({ onboarding: onboardingState, acceptedTools: tools, skippedTools: [] });
+        }
+        if (name === 'bots_onboarding_status') return jsonRes(onboardingState);
+        if (name === 'bots_onboarding_dismiss') {
+          onboardingState = { ...onboardingState, dismissed: Boolean((args ?? {}).dismissed ?? true) };
+          return jsonRes({ onboarding: onboardingState });
+        }
+        return jsonRes({});
+      },
+    };
+
+    const controller = await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
+    try {
+      await flushMicrotasks();
+
+      assert.ok(root.querySelector('[data-role="onboarding-card"]'), 'Onboarding card should render on first run');
+      const codexCheck = root.querySelector('[data-action="onboarding-toggle-tool"][data-tool="codex"]')!;
+      codexCheck.checked = true;
+      codexCheck.dispatch('change');
+
+      const installSelectedBtn = root.querySelector('[data-action="onboarding-install-selected"]')!;
+      assert.equal(installSelectedBtn.disabled, false);
+      installSelectedBtn.click();
+      await waitFor(() => Boolean(root.querySelector('[data-role="onboarding-progress-bar"]')));
+      assert.deepEqual(installedRequests[0], ['codex']);
+
+      // Non-blocking progress bar persists when switching to Health tab
+      controller.setView('health');
+      await flushMicrotasks();
+      assert.ok(root.querySelector('[data-role="onboarding-progress-bar"]'));
+
+      // Health card for missing 'claude' (in makeFakeHealth) offers inline background install
+      const healthClaudeBtn = root.querySelector('[data-action="health-install-tool"][data-tool="claude"]')!;
+      healthClaudeBtn.click();
+      await waitFor(() => installedRequests.length === 2);
+      assert.deepEqual(installedRequests[1], ['claude']);
+
+      controller.setView('bots');
+      await flushMicrotasks();
+      root.querySelector('[data-action="onboarding-dismiss"]')!.click();
+      await waitFor(() => !root.querySelector('[data-role="onboarding-card"]'));
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+    }
+  });
+
+  it('renders normalized plugin version badge in topbar and omits it when version is absent', async () => {
+    const doc = new FakeDocument();
+    const root = doc.createElement('div');
+    let snapshotPayload: Record<string, unknown> = {
+      bots: [],
+      enabledCount: 0,
+      pluginEnabled: true,
+      effectiveEnabledCount: 0,
+      buildId: 'b1',
+      uiBuildId: 'u1',
+      locale: 'zh',
+      pluginVersion: '0.1.2',
+    };
+    const bridge: McpAppBridge = {
+      async connect() {},
+      getHostCapabilities() { return undefined; },
+      getHostContext() { return { locale: 'zh-CN' }; },
+      async callServerTool({ name }) {
+        if (name === 'bots_list') return { content: [], structuredContent: snapshotPayload };
+        if (name === 'bots_check_health') return { content: [], structuredContent: { statuses: [] } };
+        if (name === 'bots_run_history') return { content: [], structuredContent: { runs: [] } };
+        return { content: [], structuredContent: {} };
+      },
+    };
+
+    const controller = await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
+    try {
+      await flushMicrotasks();
+
+      const versionEl = () =>
+        root.querySelector('.topbar')?.querySelector('.brand-title-wrap')?.querySelector('[data-role="app-version"]') ?? null;
+      assert.ok(versionEl(), 'Topbar renders app-version element when pluginVersion is provided');
+      assert.equal(versionEl()?.textContent, 'v0.1.2');
+      assert.ok(versionEl()?.className.split(/\s+/).includes('app-version'));
+
+      snapshotPayload = {
+        ...snapshotPayload,
+        pluginVersion: '0.1.2',
+        updateStatus: {
+          packageName: 'zerogrok',
+          currentVersion: 'v0.2.0',
+          updateAvailable: false,
+          autoUpdate: false,
+          phase: 'idle',
+        },
+      };
+      await controller.refreshAll();
+      assert.equal(versionEl()?.textContent, 'v0.2.0', 'Avoids duplicate vv prefix and prefers updateStatus.currentVersion');
+
+      snapshotPayload = {
+        bots: [],
+        enabledCount: 0,
+        pluginEnabled: true,
+        effectiveEnabledCount: 0,
+        buildId: 'b1',
+        uiBuildId: 'u1',
+        locale: 'zh',
+      };
+      const emptyDoc = new FakeDocument();
+      const emptyRoot = emptyDoc.createElement('div');
+      const emptyController = await mountManagerApp(emptyRoot as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
+      try {
+        await flushMicrotasks();
+        assert.equal(emptyRoot.querySelector('[data-role="app-version"]'), null);
+        assert.equal(emptyRoot.querySelector('.topbar')?.textContent.includes('vundefined'), false);
+      } finally {
+        bridge.onteardown?.({} as never, {} as never);
+        void emptyController;
+      }
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+    }
   });
 });

@@ -1,5 +1,41 @@
-export const AGENT_TYPES = ['pi', 'codex', 'cursor', 'opencode', 'antigravity', 'acp'] as const;
+export const AGENT_TYPES = ['pi', 'codex', 'cursor', 'opencode', 'antigravity', 'claude', 'acp'] as const;
 export type AgentType = (typeof AGENT_TYPES)[number];
+
+export const ONBOARDING_TOOLS = ['claude', 'codex', 'opencode', 'pi', 'cursor'] as const;
+export type OnboardingToolId = (typeof ONBOARDING_TOOLS)[number];
+
+export type OnboardingInstallPhase = 'idle' | 'queued' | 'installing' | 'verifying' | 'installed' | 'failed';
+
+export interface OnboardingToolState {
+  tool: OnboardingToolId;
+  label: string;
+  cliName: string;
+  installed: boolean;
+  authenticated: boolean;
+  binaryPath?: string;
+  version?: string;
+  authDetail?: string;
+  loginHint: string;
+  installCommandPreview: string;
+  botId?: string;
+  botCreated?: boolean;
+  botEnabled?: boolean;
+  installPhase: OnboardingInstallPhase;
+  installLogTail?: string;
+  installError?: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
+export interface OnboardingStatus {
+  firstRunPending: boolean;
+  dismissed: boolean;
+  completedAt?: string;
+  scanning: boolean;
+  lastScannedAt?: string;
+  activeInstalls: number;
+  tools: OnboardingToolState[];
+}
 
 export const SEATBELT_PROFILES = ['off', 'read_only', 'workspace_write'] as const;
 export type SeatbeltProfile = (typeof SEATBELT_PROFILES)[number];
@@ -193,6 +229,8 @@ export interface PluginSettings {
   maxConcurrentGlobal?: number;
   maxConcurrentPerEngine?: number;
   maxRunsRetained?: number;
+  onboardingCompletedAt?: string;
+  onboardingDismissed?: boolean;
   settingsError?: string;
 }
 
@@ -202,6 +240,8 @@ export interface PluginSettingsUpdateInput {
   maxConcurrentGlobal?: number;
   maxConcurrentPerEngine?: number;
   maxRunsRetained?: number;
+  onboardingCompletedAt?: string;
+  onboardingDismissed?: boolean;
 }
 
 export interface ResolvedPluginSettings {
@@ -211,6 +251,8 @@ export interface ResolvedPluginSettings {
   maxConcurrentGlobal: number;
   maxConcurrentPerEngine: number;
   maxRunsRetained: number;
+  onboardingCompletedAt?: string;
+  onboardingDismissed?: boolean;
   envOverrides: {
     maxConcurrentPerBot: boolean;
     maxConcurrentGlobal: boolean;
@@ -697,6 +739,15 @@ export const ADAPTER_CAPABILITY_MATRIX: Record<AgentType, AdapterFeatureMatrix> 
     supportsReasoningEffort: true,
     supportsSpeedMode: false,
     strictChatZeroTools: false,
+  },
+  claude: {
+    agent: 'claude',
+    mcpBridgeModes: ['plan', 'ask', 'agent', 'full'],
+    peerCliFallbackModes: ['agent', 'full'],
+    supportsContextWindow: false,
+    supportsReasoningEffort: true,
+    supportsSpeedMode: false,
+    strictChatZeroTools: true,
   },
   acp: {
     agent: 'acp',

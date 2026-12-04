@@ -63,6 +63,18 @@ describe('Cross-provider credential env scrubbing & P0 isolation', () => {
     assert.ok(!acpClaude.includes('ANTHROPIC_API_KEY'));
     assert.ok(acpClaude.includes('OPENAI_API_KEY'));
     assert.ok(acpClaude.includes('GEMINI_API_KEY'));
+
+    const nativeClaude = collectCrossProviderScrubEnvKeys({
+      agent: 'claude',
+      sourceEnv: {
+        ANTHROPIC_API_KEY: 'sk-ant',
+        OPENAI_API_KEY: 'sk-openai',
+        GEMINI_API_KEY: 'gm-key',
+      },
+    });
+    assert.ok(!nativeClaude.includes('ANTHROPIC_API_KEY'));
+    assert.ok(nativeClaude.includes('OPENAI_API_KEY'));
+    assert.ok(nativeClaude.includes('GEMINI_API_KEY'));
   });
 
   it('never scrubs explicit env keys supplied by the adapter/caller', () => {

@@ -91,6 +91,12 @@ export function readPluginSettings(dataDir: string): PluginSettings {
       if (maxEngine !== undefined) settings.maxConcurrentPerEngine = maxEngine;
       const maxRuns = validIntInRange(data.maxRunsRetained, MIN_RUNS_RETAINED, MAX_RUNS_RETAINED);
       if (maxRuns !== undefined) settings.maxRunsRetained = maxRuns;
+      if (typeof data.onboardingCompletedAt === 'string' && data.onboardingCompletedAt.trim()) {
+        settings.onboardingCompletedAt = data.onboardingCompletedAt.trim();
+      }
+      if (typeof data.onboardingDismissed === 'boolean') {
+        settings.onboardingDismissed = data.onboardingDismissed;
+      }
       return settings;
     }
   } catch {
@@ -118,6 +124,8 @@ export function resolveEffectivePluginSettings(settings: PluginSettings): Resolv
     maxConcurrentGlobal: globalLimit,
     maxConcurrentPerEngine: engineLimit,
     maxRunsRetained: settings.maxRunsRetained ?? DEFAULT_MAX_RUNS_RETAINED,
+    ...(settings.onboardingCompletedAt ? { onboardingCompletedAt: settings.onboardingCompletedAt } : {}),
+    ...(settings.onboardingDismissed !== undefined ? { onboardingDismissed: settings.onboardingDismissed } : {}),
     envOverrides: {
       maxConcurrentPerBot: envPerBot !== undefined,
       maxConcurrentGlobal: envGlobal !== undefined,

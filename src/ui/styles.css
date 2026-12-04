@@ -293,6 +293,19 @@ html, body {
   line-height: 1.2;
 }
 
+.app-version {
+  margin-left: -3px;
+  font-family: var(--font-mono-stack);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .lang-switch {
   display: inline-flex;
   align-items: center;
@@ -5673,4 +5686,181 @@ dialog.settings-drawer::backdrop {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* First-Run Tool Onboarding & Background Install Progress */
+.onboarding-progress-bar {
+  border-left: 3px solid var(--accent-primary);
+}
+
+.onboarding-progress-text {
+  font-weight: 500;
+}
+
+.onboarding-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-color: color-mix(in srgb, var(--accent-primary) 26%, var(--border-default));
+}
+
+.onboarding-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.onboarding-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.onboarding-subtitle {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.onboarding-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.onboarding-tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.onboarding-tool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  flex-wrap: wrap;
+}
+
+.onboarding-tool-row.is-installed {
+  border-color: color-mix(in srgb, var(--success-color) 28%, var(--border-subtle));
+}
+
+.onboarding-tool-row.is-installing {
+  border-color: color-mix(in srgb, var(--accent-primary) 34%, var(--border-subtle));
+}
+
+.onboarding-tool-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.onboarding-tool-left input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.onboarding-tool-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.onboarding-tool-title-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.onboarding-tool-name {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.onboarding-cli-tag {
+  font-family: var(--font-mono-stack);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--surface-solid);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.onboarding-version {
+  font-family: var(--font-mono-stack);
+  font-size: 11px;
+}
+
+.onboarding-subline {
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.onboarding-subline.is-warn {
+  color: var(--warn-color);
+}
+
+.onboarding-subline.is-error,
+.onboarding-error-text {
+  color: var(--danger-color);
+  font-size: 11.5px;
+}
+
+.onboarding-log-tail {
+  font-family: var(--font-mono-stack);
+  color: var(--text-secondary);
+}
+
+.onboarding-tool-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.onboarding-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.onboarding-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.health-install-row {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }

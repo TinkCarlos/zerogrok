@@ -104,6 +104,10 @@ describe('MCP Server & Resource Contract', () => {
         'bots_set_all_enabled',
         'bots_set_plugin_enabled',
         'bots_run_events',
+        'bots_onboarding_status',
+        'bots_onboarding_detect',
+        'bots_onboarding_install',
+        'bots_onboarding_dismiss',
         'bots_reload',
       ];
       for (const name of expectedTools) {
@@ -307,7 +311,7 @@ describe('MCP Server & Resource Contract', () => {
     await client.connect(transport);
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 26);
+      assert.equal(tools.length, 30);
 
       await client.callTool({
         name: 'bots_create',
@@ -342,7 +346,7 @@ describe('MCP Server & Resource Contract', () => {
     await client.connect(transport);
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 26);
+      assert.equal(tools.length, 30);
     } finally {
       await client.close();
     }

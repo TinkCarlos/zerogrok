@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import path from 'node:path';
@@ -168,7 +169,9 @@ export function resolveBinaryPath(
   candidates: readonly string[],
   fallbackPaths: readonly string[] = [],
 ): string | null {
-  const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  const scopedPath = binarySearchPathStorage.getStore();
+  const effectivePath = scopedPath ?? process.env.PATH ?? '';
+  const pathDirs = effectivePath.split(path.delimiter).filter(Boolean);
   for (const dir of pathDirs) {
     for (const candidate of candidates) {
       const target = path.isAbsolute(candidate) ? candidate : path.join(dir, candidate);
@@ -529,3 +532,24 @@ export const defaultCommandRunner: CommandRunner = (spec) => {
     }
   });
 };
+
+const binarySearchPathStorage = new AsyncLocalStorage<string>();
+const REAL_COMMAND_RUNNERS = new WeakSet<CommandRunner>([defaultCommandRunner]);
+
+export function runWithBinarySearchPath<T>(searchPath: string, fn: () => Promise<T>): Promise<T> {
+  return binarySearchPathStorage.run(searchPath, fn);
+}
+
+export function isRealCommandRunner(runner: CommandRunner): boolean {
+  return REAL_COMMAND_RUNNERS.has(runner);
+}
+
+export function createDefaultCommandRunnerWithEnv(envOverrides: Record<string, string>): CommandRunner {
+  const wrapped: CommandRunner = (spec) =>
+    defaultCommandRunner({
+      ...spec,
+      env: { ...envOverrides, ...spec.env },
+    });
+  REAL_COMMAND_RUNNERS.add(wrapped);
+  return wrapped;
+}

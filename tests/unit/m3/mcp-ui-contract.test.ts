@@ -231,7 +231,7 @@ describe('M3 MCP UI Resource, Symlink Resolution & Run Payload Cap', () => {
       const inline = (await client.readResource({ uri: inlineUri })).contents[0];
       assert.ok('text' in inline && inline.text.includes(`content="${uiBuild}"`));
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 26);
+      assert.equal(tools.length, 30);
       assert.ok(tools.some((entry) => entry.name === 'hot_swap_slot'));
       assert.ok(tools.some((entry) => entry.name === 'cancel_bot_run'));
       const cancelModelTool = tools.find((entry) => entry.name === 'cancel_bot_run');

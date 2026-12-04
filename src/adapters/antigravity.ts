@@ -14,6 +14,7 @@ import {
   defaultCommandRunner,
   formatCommandPreview,
   isBlockedFlagToken,
+  isRealCommandRunner,
   resolveBinaryPath,
   sanitizeExtraArgs,
   splitJsonLines,
@@ -352,7 +353,7 @@ export const antigravityAdapter: AgentAdapter = {
 
   async checkHealth(runner = defaultCommandRunner): Promise<HealthStatus> {
     const binaryPath = resolveBinaryPath(['agy'], AGY_FALLBACK_PATHS);
-    if (!binaryPath && runner === defaultCommandRunner) {
+    if (!binaryPath && isRealCommandRunner(runner)) {
       return {
         agent: 'antigravity',
         installed: false,
@@ -413,7 +414,7 @@ export const antigravityAdapter: AgentAdapter = {
 
   async discoverOptions(runner = defaultCommandRunner): Promise<AgentOptionsCatalog> {
     const binaryPath = resolveBinaryPath(['agy'], AGY_FALLBACK_PATHS);
-    if (!binaryPath && runner === defaultCommandRunner) {
+    if (!binaryPath && isRealCommandRunner(runner)) {
       return {
         agent: 'antigravity',
         source: 'agy models',

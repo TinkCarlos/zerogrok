@@ -16,6 +16,7 @@ import {
   MAX_EXTRA_MODELS_PER_BOT,
   MAX_RUNS_RETAINED,
   MIN_RUNS_RETAINED,
+  ONBOARDING_TOOLS,
   PERMISSION_MODES,
   collectBotPreflightWarnings,
   formatModelProfileLabel,
@@ -34,6 +35,9 @@ import {
   type HealthStatus,
   type HotSwapSlotResult,
   type MultiModelDispatchResult,
+  type OnboardingStatus,
+  type OnboardingToolId,
+  type OnboardingToolState,
   type PermissionMode,
   type PluginUpdateStatus,
   type ResolvedPluginSettings,
@@ -96,6 +100,14 @@ import {
   showTopLayerPopover,
   type CustomSelectExternalController,
 } from './custom-select.ts';
+
+declare const __ZEROGROK_APP_VERSION__: string | undefined;
+
+function getBuildAppVersion(): string | undefined {
+  return typeof __ZEROGROK_APP_VERSION__ === 'string' && __ZEROGROK_APP_VERSION__.trim()
+    ? __ZEROGROK_APP_VERSION__.trim()
+    : undefined;
+}
 
 export {
   getAgentSummaries,
@@ -468,6 +480,7 @@ interface ManagerSnapshot {
   pluginVersion?: string;
   pluginSettings?: ResolvedPluginSettings;
   updateStatus?: PluginUpdateStatus;
+  onboarding?: OnboardingStatus;
   pluginEnabled?: boolean;
   settingsError?: string;
   uiBuildId?: string;
@@ -508,6 +521,9 @@ interface ManagerState {
   pluginVersion?: string;
   pluginSettings?: ResolvedPluginSettings;
   updateStatus?: PluginUpdateStatus;
+  onboarding?: OnboardingStatus;
+  onboardingSelected: OnboardingToolId[];
+  onboardingBusy: boolean;
   settingsOpen: boolean;
   updateBusy: boolean;
   settingsSaving: boolean;
@@ -1095,6 +1111,8 @@ export async function mountManagerApp(
     pluginEnabled: true,
     pluginStatusLoaded: false,
     legacyMcpServer: false,
+    onboardingSelected: [],
+    onboardingBusy: false,
     settingsOpen: false,
     updateBusy: false,
     settingsSaving: false,
@@ -1148,6 +1166,8 @@ export async function mountManagerApp(
   let renderedFormSignature = '';
   let lastRenderedFormLocale: UiLocale | null = null;
   let testPollController: AbortController | null = null;
+  let onboardingPollTimer: ReturnType<typeof setTimeout> | undefined;
+  let onboardingPollInFlight: Promise<void> | undefined;
   let liveTimer: ReturnType<typeof setTimeout> | undefined;
   let liveRequest: { seq: number; promise: Promise<void> } | undefined;
   let pollSeq = 0;
@@ -1382,6 +1402,13 @@ export async function mountManagerApp(
     state.localePinned = true;
   }
 
+  function resolvePluginVersion(): string | undefined {
+    const raw = (state.updateStatus?.currentVersion ?? state.pluginVersion ?? getBuildAppVersion())?.trim();
+    if (!raw) return undefined;
+    const normalized = raw.replace(/^v/i, '');
+    return normalized || undefined;
+  }
+
   async function setLocale(next: UiLocale): Promise<void> {
     state.locale = next;
     state.localePinned = true;
@@ -1549,6 +1576,157 @@ export async function mountManagerApp(
       if (!state.settingsOpen) syncDraftFromPluginSettings(data.pluginSettings);
     }
     if (data.updateStatus) state.updateStatus = data.updateStatus;
+    if (data.onboarding) {
+      applyOnboardingStatus(data.onboarding);
+    }
+  }
+
+  const ONBOARDING_TOOL_SET = new Set<string>(ONBOARDING_TOOLS);
+
+  function stopOnboardingPolling(): void {
+    if (onboardingPollTimer !== undefined) {
+      clearTimeout(onboardingPollTimer);
+      onboardingPollTimer = undefined;
+    }
+  }
+
+  function applyOnboardingStatus(next: OnboardingStatus): { finishedAnyInstall: boolean; finishedScan: boolean } {
+    const prev = state.onboarding;
+    const prevPhases = new Map<OnboardingToolId, OnboardingToolState['installPhase']>();
+    if (prev) {
+      for (const item of prev.tools) prevPhases.set(item.tool, item.installPhase);
+    }
+    state.onboarding = next;
+    state.onboardingSelected = state.onboardingSelected.filter((toolId) => {
+      const item = next.tools.find((t) => t.tool === toolId);
+      return Boolean(item && !item.installed && item.installPhase !== 'queued' && item.installPhase !== 'installing' && item.installPhase !== 'verifying');
+    });
+
+    const finishedAnyInstall = next.tools.some(
+      (item) => item.installPhase === 'installed' && prevPhases.get(item.tool) !== 'installed',
+    );
+    const finishedScan = Boolean(prev?.scanning && !next.scanning);
+    syncOnboardingPolling();
+    return { finishedAnyInstall, finishedScan };
+  }
+
+  function syncOnboardingPolling(): void {
+    const shouldPoll = Boolean(
+      !tornDown &&
+      state.connected &&
+      state.onboarding &&
+      (state.onboarding.scanning || state.onboarding.activeInstalls > 0),
+    );
+    if (!shouldPoll) {
+      stopOnboardingPolling();
+      return;
+    }
+    if (onboardingPollTimer !== undefined || onboardingPollInFlight) return;
+    onboardingPollTimer = setTimeout(() => {
+      onboardingPollTimer = undefined;
+      void pollOnboardingOnce();
+    }, 2_000);
+    (onboardingPollTimer as { unref?: () => void }).unref?.();
+  }
+
+  async function pollOnboardingOnce(): Promise<void> {
+    if (tornDown || !state.connected || onboardingPollInFlight) return;
+    const task = (async () => {
+      try {
+        const next = await callTool<OnboardingStatus>('bots_onboarding_status', {});
+        if (tornDown) return;
+        const { finishedAnyInstall, finishedScan } = applyOnboardingStatus(next);
+        if (finishedAnyInstall || finishedScan) {
+          await loadBots().catch(() => {});
+          if (state.view === 'health') {
+            await loadHealth().catch(() => {});
+          } else {
+            state.healthLoaded = false;
+          }
+        }
+        render();
+      } catch {
+        // Keep current onboarding state and let next action or manual rescan recover.
+      } finally {
+        onboardingPollInFlight = undefined;
+        syncOnboardingPolling();
+      }
+    })();
+    onboardingPollInFlight = task;
+    return task;
+  }
+
+  async function handleOnboardingRescan(undismiss = false): Promise<void> {
+    if (!state.connected || state.onboardingBusy) return;
+    state.onboardingBusy = true;
+    render();
+    try {
+      const data = await callTool<{ onboarding: OnboardingStatus; bots?: BotConfig[] }>('bots_onboarding_detect', {
+        autoWire: true,
+        undismiss,
+      });
+      if (Array.isArray(data.bots)) {
+        state.bots = data.bots;
+      }
+      if (data.onboarding) {
+        applyOnboardingStatus(data.onboarding);
+      }
+      if (state.view === 'health') {
+        await loadHealth().catch(() => {});
+      } else {
+        state.healthLoaded = false;
+      }
+    } catch (err) {
+      state.banner = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      state.onboardingBusy = false;
+      render();
+    }
+  }
+
+  async function handleOnboardingInstall(tools: OnboardingToolId[]): Promise<void> {
+    if (!state.connected) return;
+    if (tools.length === 0) {
+      state.banner = { kind: 'warn', text: (t) => t.onboarding.installNothingBanner };
+      render();
+      return;
+    }
+    try {
+      const res = await callTool<{
+        onboarding: OnboardingStatus;
+        acceptedTools: OnboardingToolId[];
+      }>('bots_onboarding_install', { tools });
+      if (res.onboarding) {
+        applyOnboardingStatus(res.onboarding);
+      }
+      if (Array.isArray(res.acceptedTools) && res.acceptedTools.length > 0) {
+        state.banner = {
+          kind: 'info',
+          text: (t) => t.onboarding.installQueuedBanner(res.acceptedTools.length),
+        };
+      }
+    } catch (err) {
+      state.banner = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      render();
+    }
+  }
+
+  async function handleOnboardingDismiss(dismissed = true): Promise<void> {
+    if (!state.connected || state.onboardingBusy) return;
+    state.onboardingBusy = true;
+    render();
+    try {
+      const res = await callTool<{ onboarding: OnboardingStatus }>('bots_onboarding_dismiss', { dismissed });
+      if (res.onboarding) {
+        applyOnboardingStatus(res.onboarding);
+      }
+    } catch (err) {
+      state.banner = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      state.onboardingBusy = false;
+      render();
+    }
   }
 
   async function loadBots(): Promise<void> {
@@ -5045,6 +5223,10 @@ export async function mountManagerApp(
       newBotBtn,
     ]));
 
+    if (state.onboarding && !state.onboarding.dismissed) {
+      container.appendChild(renderOnboardingCard(t));
+    }
+
     if (state.bots.length === 0) {
       const empty = el('div', { className: 'panel empty-state' }, [
         el('p', {}, [t.noBotsEmpty]),
@@ -5252,7 +5434,23 @@ export async function mountManagerApp(
     refreshHealthBtn.addEventListener('click', () => {
       void handleRefreshHealth();
     });
+    const setupToolsBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn-sm',
+        'data-action': 'health-open-onboarding',
+        disabled: !state.connected || state.onboardingBusy,
+      },
+      [state.onboardingBusy ? t.onboarding.rescanningButton : t.healthDetectSetupButton],
+    );
+    setupToolsBtn.addEventListener('click', () => {
+      void handleOnboardingRescan(true).then(() => {
+        setView('bots');
+      });
+    });
     toolbarControls.appendChild(diagnoseBtn);
+    toolbarControls.appendChild(setupToolsBtn);
     toolbarControls.appendChild(refreshHealthBtn);
     toolbar.appendChild(toolbarControls);
     container.appendChild(toolbar);
@@ -5392,10 +5590,241 @@ export async function mountManagerApp(
         );
       }
       card.appendChild(capList);
+
+      if (!status.installed && ONBOARDING_TOOL_SET.has(status.agent)) {
+        const toolId = status.agent as OnboardingToolId;
+        const obTool = state.onboarding?.tools.find((item) => item.tool === toolId);
+        const phase = obTool?.installPhase ?? 'idle';
+        const isActiveInstall = phase === 'queued' || phase === 'installing' || phase === 'verifying';
+        const installBtnLabel = isActiveInstall
+          ? t.onboarding.phaseLabels[phase]
+          : phase === 'failed'
+            ? t.healthRetryInstallButton
+            : t.healthInstallButton;
+        const installBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-sm btn-primary health-install-btn',
+            'data-action': 'health-install-tool',
+            'data-tool': toolId,
+            disabled: !state.connected || isActiveInstall,
+          },
+          [installBtnLabel],
+        );
+        installBtn.addEventListener('click', () => {
+          void handleOnboardingInstall([toolId]);
+        });
+        const installFooter = el('div', { className: 'health-install-row' }, [installBtn]);
+        if (obTool?.installError) {
+          installFooter.appendChild(el('span', { className: 'onboarding-error-text' }, [obTool.installError]));
+        }
+        card.appendChild(installFooter);
+      }
+
       grid.appendChild(card);
     }
     container.appendChild(grid);
     return container;
+  }
+
+  function renderOnboardingCard(t: UiMessages): HTMLElement {
+    const ob = state.onboarding!;
+    const missingTools = ob.tools.filter(
+      (item) =>
+        !item.installed &&
+        item.installPhase !== 'queued' &&
+        item.installPhase !== 'installing' &&
+        item.installPhase !== 'verifying',
+    );
+    const missingIds = missingTools.map((item) => item.tool);
+    const allSelected =
+      missingIds.length > 0 && missingIds.every((id) => state.onboardingSelected.includes(id));
+
+    const rescanBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn-xs',
+        'data-action': 'onboarding-rescan',
+        disabled: !state.connected || state.onboardingBusy || ob.scanning,
+      },
+      [ob.scanning || state.onboardingBusy ? t.onboarding.rescanningButton : t.onboarding.rescanButton],
+    );
+    rescanBtn.addEventListener('click', () => {
+      void handleOnboardingRescan(false);
+    });
+
+    const dismissBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn-xs btn-ghost',
+        'data-action': 'onboarding-dismiss',
+        disabled: !state.connected || state.onboardingBusy,
+      },
+      [t.onboarding.dismissButton],
+    );
+    dismissBtn.addEventListener('click', () => {
+      void handleOnboardingDismiss(true);
+    });
+
+    const card = el('section', { className: 'panel onboarding-card', 'data-role': 'onboarding-card' }, [
+      el('div', { className: 'onboarding-head' }, [
+        el('div', { className: 'onboarding-title-wrap' }, [
+          el('h2', { className: 'panel-title' }, [t.onboarding.cardTitle]),
+          el('p', { className: 'muted onboarding-subtitle' }, [
+            ob.scanning ? t.onboarding.scanningSubtitle : t.onboarding.cardSubtitle,
+          ]),
+        ]),
+        el('div', { className: 'onboarding-head-actions' }, [rescanBtn, dismissBtn]),
+      ]),
+    ]);
+
+    const list = el('div', { className: 'onboarding-tool-list' });
+    for (const item of ob.tools) {
+      const isInstalling =
+        item.installPhase === 'queued' ||
+        item.installPhase === 'installing' ||
+        item.installPhase === 'verifying';
+      const row = el('div', {
+        className: `onboarding-tool-row${item.installed ? ' is-installed' : isInstalling ? ' is-installing' : ''}`,
+        'data-onboarding-tool': item.tool,
+      });
+
+      const left = el('div', { className: 'onboarding-tool-left' });
+      if (!item.installed && !isInstalling) {
+        const checked = state.onboardingSelected.includes(item.tool);
+        const checkbox = el('input', {
+          type: 'checkbox',
+          checked: checked ? 'checked' : undefined,
+          'data-action': 'onboarding-toggle-tool',
+          'data-tool': item.tool,
+          'aria-label': item.label,
+        }) as HTMLInputElement;
+        checkbox.checked = checked;
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked) {
+            if (!state.onboardingSelected.includes(item.tool)) {
+              state.onboardingSelected = [...state.onboardingSelected, item.tool];
+            }
+          } else {
+            state.onboardingSelected = state.onboardingSelected.filter((id) => id !== item.tool);
+          }
+          render();
+        });
+        left.appendChild(checkbox);
+      }
+
+      const titleLine = el('div', { className: 'onboarding-tool-title-line' }, [
+        el('strong', { className: 'onboarding-tool-name' }, [item.label]),
+        el('code', { className: 'onboarding-cli-tag' }, [item.cliName]),
+      ]);
+      if (item.version) {
+        titleLine.appendChild(el('span', { className: 'muted onboarding-version' }, [item.version]));
+      }
+
+      const info = el('div', { className: 'onboarding-tool-info' }, [titleLine]);
+      if (item.installed && !item.authenticated && !item.botEnabled) {
+        info.appendChild(
+          el('div', { className: 'onboarding-subline is-warn' }, [
+            t.onboarding.loginNeededHint(item.loginHint),
+          ]),
+        );
+      } else if (!item.installed && item.installError) {
+        info.appendChild(
+          el('div', { className: 'onboarding-subline is-error' }, [item.installError]),
+        );
+      } else if (isInstalling && item.installLogTail) {
+        info.appendChild(
+          el('div', { className: 'onboarding-subline onboarding-log-tail' }, [item.installLogTail]),
+        );
+      } else if (!item.installed) {
+        info.appendChild(
+          el('div', { className: 'onboarding-subline muted' }, [item.installCommandPreview]),
+        );
+      }
+      left.appendChild(info);
+      row.appendChild(left);
+
+      const right = el('div', { className: 'onboarding-tool-right' });
+      if (item.installed) {
+        if (item.botId) {
+          right.appendChild(
+            badge(
+              item.botEnabled ? t.onboarding.autoWiredEnabledBadge : t.onboarding.autoWiredPausedBadge,
+              item.botEnabled ? 'enabled' : 'paused',
+            ),
+          );
+        } else {
+          right.appendChild(badge(t.onboarding.installedBadge, 'enabled'));
+        }
+      } else if (isInstalling) {
+        right.appendChild(badge(t.onboarding.phaseLabels[item.installPhase], 'info'));
+      } else if (item.installPhase === 'failed') {
+        right.appendChild(badge(t.onboarding.phaseLabels.failed, 'status-failed'));
+        const retryBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-xs',
+            'data-action': 'onboarding-retry-tool',
+            'data-tool': item.tool,
+          },
+          [t.onboarding.retryButton],
+        );
+        retryBtn.addEventListener('click', () => {
+          void handleOnboardingInstall([item.tool]);
+        });
+        right.appendChild(retryBtn);
+      } else {
+        right.appendChild(badge(t.onboarding.missingBadge, 'neutral'));
+      }
+
+      row.appendChild(right);
+      list.appendChild(row);
+    }
+    card.appendChild(list);
+
+    if (missingIds.length > 0) {
+      const selectAllCheckbox = el('input', {
+        type: 'checkbox',
+        checked: allSelected ? 'checked' : undefined,
+        'data-action': 'onboarding-select-all',
+      }) as HTMLInputElement;
+      selectAllCheckbox.checked = allSelected;
+      selectAllCheckbox.addEventListener('change', () => {
+        state.onboardingSelected = selectAllCheckbox.checked ? [...missingIds] : [];
+        render();
+      });
+
+      const selectedToInstall = state.onboardingSelected.filter((id) => missingIds.includes(id));
+      const installSelectedBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-primary btn-sm',
+          'data-action': 'onboarding-install-selected',
+          disabled: !state.connected || selectedToInstall.length === 0,
+        },
+        [t.onboarding.installSelectedButton(selectedToInstall.length)],
+      );
+      installSelectedBtn.addEventListener('click', () => {
+        void handleOnboardingInstall(selectedToInstall);
+      });
+
+      card.appendChild(
+        el('div', { className: 'onboarding-footer' }, [
+          el('label', { className: 'onboarding-select-all' }, [
+            selectAllCheckbox,
+            t.onboarding.selectAllMissing,
+          ]),
+          installSelectedBtn,
+        ]),
+      );
+    }
+
+    return card;
   }
 
   function measureFlowWidth(): number | undefined {
@@ -9881,7 +10310,10 @@ export async function mountManagerApp(
       ]),
       el('div', { className: 'update-meta-line' }, [
         el('span', {}, [s.currentVersionLabel]),
-        el('strong', {}, [`v${updateStatus?.currentVersion ?? state.pluginVersion ?? '0.1.2'}`]),
+        el('strong', {}, [(() => {
+          const currentVersion = resolvePluginVersion();
+          return currentVersion ? `v${currentVersion}` : '—';
+        })()]),
       ]),
       updateStatus?.latestVersion
         ? el('div', { className: 'update-meta-line' }, [
@@ -10042,10 +10474,16 @@ export async function mountManagerApp(
     const active = doc.activeElement;
     const action = active?.getAttribute('data-action');
     const activeBotId = active?.getAttribute('data-bot-id');
+    const activeTool = active?.getAttribute('data-tool');
     const liveFocusKey = active?.getAttribute('data-live-focus');
     const retainControlFocus = active &&
       (typeof root.contains !== 'function' || root.contains(active)) &&
-      (action === 'toggle-bot' || action === 'toggle-all-bots' || action === 'toggle-plugin' || action === 'reload');
+      (action === 'toggle-bot' ||
+        action === 'toggle-all-bots' ||
+        action === 'toggle-plugin' ||
+        action === 'reload' ||
+        action === 'onboarding-toggle-tool' ||
+        action === 'onboarding-select-all');
     const prevTabRect = lastView !== null && state.view !== lastView ? captureActiveRect('.tab-btn.active') : null;
     const prevLangRect = lastLocale !== null && state.locale !== lastLocale ? captureActiveRect('.lang-btn.active') : null;
     const viewDataReady =
@@ -10108,9 +10546,13 @@ export async function mountManagerApp(
       langSwitch.appendChild(langBtn);
     }
 
+    const displayVersion = resolvePluginVersion();
     const brandTitleWrap = el('div', { className: 'brand-title-wrap' }, [
       createBrandIcon(doc),
       el('h1', { className: 'app-title' }, [t.appTitle]),
+      displayVersion
+        ? el('span', { className: 'app-version', 'data-role': 'app-version' }, [`v${displayVersion}`])
+        : null,
     ]);
 
     const header = el('header', { className: 'topbar' }, [
@@ -10263,6 +10705,35 @@ export async function mountManagerApp(
       }
     }
 
+    if (state.onboarding && state.onboarding.activeInstalls > 0) {
+      const activeTools = state.onboarding.tools.filter(
+        (item) => item.installPhase === 'installing' || item.installPhase === 'verifying',
+      );
+      const queuedCount = state.onboarding.tools.filter((item) => item.installPhase === 'queued').length;
+      const shownTools = activeTools.length > 0
+        ? activeTools
+        : state.onboarding.tools.filter((item) => item.installPhase === 'queued').slice(0, 1);
+      const toolsText = shownTools
+        .map((item) => `${item.label} (${t.onboarding.phaseLabels[item.installPhase]})`)
+        .join(' · ');
+      const remaining = activeTools.length > 0 ? queuedCount : Math.max(0, queuedCount - 1);
+      shell.appendChild(
+        el(
+          'div',
+          {
+            className: 'banner banner-info onboarding-progress-bar',
+            'data-role': 'onboarding-progress-bar',
+            role: 'status',
+          },
+          [
+            el('span', { className: 'onboarding-progress-text' }, [
+              t.onboarding.progressBarText(toolsText, remaining),
+            ]),
+          ],
+        ),
+      );
+    }
+
     if (state.banner) {
       const bannerRoleAttr = state.banner.dataRole && !state.settingsError ? state.banner.dataRole : 'toast-banner';
       const bannerEl = el('div', {
@@ -10318,7 +10789,8 @@ export async function mountManagerApp(
     syncSettingsDialog(t, Boolean(retainControlFocus), liveFocusKey);
     if (retainControlFocus) {
       const botSelector = activeBotId && BOT_ID_PATTERN.test(activeBotId) ? `[data-bot-id="${activeBotId}"]` : '';
-      root.querySelector<HTMLElement>(`[data-action="${action}"]${botSelector}`)?.focus?.({ preventScroll: true });
+      const toolSelector = activeTool && /^[a-z0-9-]+$/.test(activeTool) ? `[data-tool="${activeTool}"]` : '';
+      root.querySelector<HTMLElement>(`[data-action="${action}"]${botSelector}${toolSelector}`)?.focus?.({ preventScroll: true });
     }
     if (liveFocusKey) restoreLiveControlFocus(liveFocusKey);
     fitMountedFlow(true, animFlags.enterView);
@@ -10648,6 +11120,7 @@ export async function mountManagerApp(
     foregroundSyncPending = undefined;
     lastForegroundSyncAt = -Infinity;
     cancelTestPolling();
+    stopOnboardingPolling();
     pollSeq++;
     stopLivePolling();
     stopHostConversationWatch();
@@ -10778,7 +11251,7 @@ function autoBoot(): void {
   }
 
   const isStandaloneWindow = typeof window.parent !== 'undefined' && window.parent === window;
-  const app = new App({ name: 'ZeroGrok', version: '0.1.2' }, {});
+  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.3' }, {});
   void mountManagerApp(root, app, { standalone: isStandaloneWindow });
 }
 

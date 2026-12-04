@@ -652,6 +652,14 @@ export class BotStore {
     if (patch.maxRunsRetained !== undefined) {
       assertIntRange('maxRunsRetained', patch.maxRunsRetained, MIN_RUNS_RETAINED, MAX_RUNS_RETAINED);
     }
+    if (patch.onboardingCompletedAt !== undefined) {
+      if (typeof patch.onboardingCompletedAt !== 'string' || !patch.onboardingCompletedAt.trim()) {
+        throw new Error('onboardingCompletedAt must be a non-empty string.');
+      }
+    }
+    if (patch.onboardingDismissed !== undefined && typeof patch.onboardingDismissed !== 'boolean') {
+      throw new Error('onboardingDismissed must be a boolean.');
+    }
 
     return this.enqueueWrite(async () => {
       const current = this.getPluginSettings();
@@ -667,6 +675,8 @@ export class BotStore {
         ...(patch.maxConcurrentGlobal !== undefined ? { maxConcurrentGlobal: patch.maxConcurrentGlobal } : {}),
         ...(patch.maxConcurrentPerEngine !== undefined ? { maxConcurrentPerEngine: patch.maxConcurrentPerEngine } : {}),
         ...(patch.maxRunsRetained !== undefined ? { maxRunsRetained: patch.maxRunsRetained } : {}),
+        ...(patch.onboardingCompletedAt !== undefined ? { onboardingCompletedAt: patch.onboardingCompletedAt.trim() } : {}),
+        ...(patch.onboardingDismissed !== undefined ? { onboardingDismissed: patch.onboardingDismissed } : {}),
       };
       delete next.settingsError;
       await this.atomicWriteJson(path.join(this.dataDir, 'settings.json'), next);

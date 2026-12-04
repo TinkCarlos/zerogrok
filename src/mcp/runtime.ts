@@ -26,6 +26,7 @@ import {
   MAX_CONCURRENT_PER_BOT_LIMIT,
   MAX_RUNS_RETAINED,
   MIN_RUNS_RETAINED,
+  ONBOARDING_TOOLS,
   PERMISSION_MODES,
   UI_LOCALES,
   UI_THEMES,
@@ -76,6 +77,7 @@ import {
 } from './artifacts.ts';
 import { OverviewCdpBridge, type HostConversationSnapshot, type OverviewBridgeOptions } from '../overview/cdp-bridge.ts';
 import { capDispatchResultForMcp, capMultiModelDispatchResultForMcp, capRunsForMcpResult, jsonToolResult } from './tool-results.ts';
+import { ToolOnboardingManager, type OnboardingInstallRunner } from './onboarding.ts';
 import { PluginUpdater, type PluginUpdaterOptions } from './updater.ts';
 
 export { RUNTIME_ABI_VERSION };
@@ -94,6 +96,8 @@ export interface BotMcpServerOptions {
   updater?: PluginUpdater;
   updaterOptions?: Partial<PluginUpdaterOptions>;
   enableAutoUpdateScheduler?: boolean;
+  enableOnboarding?: boolean;
+  onboardingInstaller?: OnboardingInstallRunner;
   getHostConversation?: () => HostConversationSnapshot | undefined;
   waitForHostConversationChange?: (
     afterSeq: number,
@@ -158,6 +162,19 @@ export function shouldAutoEnableConversationTitles(
   return isRealPluginDataDir(dataDir);
 }
 
+export function shouldAutoEnableOnboarding(
+  options: Pick<BotMcpServerOptions, 'enableOnboarding' | 'store' | 'runner' | 'registry'>,
+  dataDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (options.enableOnboarding === false) return false;
+  if (options.enableOnboarding === true) return true;
+  if (env.ZEROGROK_DISABLE_ONBOARDING === '1') return false;
+  if (env.ZEROGROK_ENABLE_ONBOARDING === '1') return true;
+  if (options.store || options.runner || options.registry) return false;
+  return isRealPluginDataDir(dataDir);
+}
+
 function resolveConversationIndex(options: RuntimeOptions, dataDir: string): ConversationRunIndex | undefined {
   if (options.conversationIndex === false) return undefined;
   if (options.conversationIndex) return options.conversationIndex;
@@ -184,7 +201,7 @@ export function createBotRuntime(options: RuntimeOptions) {
   const router = new BotRouter({ store, registry, runner: options.runner, conversationIndex });
   const server = new McpServer({
     name: 'zerogrok',
-    version: '0.1.2',
+    version: '0.1.3',
   });
 
   // Keep the SDK's tool validation and MCP App metadata while letting stdio own the connection.
@@ -208,6 +225,16 @@ export function createBotRuntime(options: RuntimeOptions) {
   });
   if (options.enableAutoUpdateScheduler ?? runtimeBundled) {
     updater.startScheduler();
+  }
+  const onboardingEnabled = shouldAutoEnableOnboarding(options, store.dataDir);
+  const onboarding = new ToolOnboardingManager({
+    store,
+    registry,
+    runner: options.runner,
+    installer: options.onboardingInstaller,
+  });
+  if (onboardingEnabled) {
+    void onboarding.runAutoDetectIfNeeded().catch(() => {});
   }
   const overviewBridge = shouldAutoEnableOverviewBridge(options, store.dataDir)
     ? new OverviewCdpBridge({
@@ -293,6 +320,9 @@ export function createBotRuntime(options: RuntimeOptions) {
   };
   const managerPayload = async () => {
     const [bots, prefs] = await Promise.all([store.listBots(), store.getUiPrefs()]);
+    if (onboardingEnabled) {
+      onboarding.syncBots(bots);
+    }
     const rawSettings = store.getPluginSettings();
     const { pluginEnabled, settingsError } = rawSettings;
     const pluginSettings = resolveEffectivePluginSettings(rawSettings);
@@ -312,6 +342,7 @@ export function createBotRuntime(options: RuntimeOptions) {
       pluginVersion: updateStatus.currentVersion,
       pluginSettings,
       updateStatus,
+      ...(onboardingEnabled ? { onboarding: onboarding.getStatus() } : {}),
     };
   };
 
@@ -1020,6 +1051,83 @@ export function createBotRuntime(options: RuntimeOptions) {
   );
 
   server.registerTool(
+    'bots_onboarding_status',
+    {
+      title: 'Get First-Run Tool Onboarding Status',
+      description: 'Inspect detected external CLIs, auto-wired bots, and background installation progress.',
+      inputSchema: {},
+      _meta: appOnlyMeta,
+    },
+    async () => jsonToolResult(onboarding.getStatus() as unknown as Record<string, unknown>),
+  );
+
+  server.registerTool(
+    'bots_onboarding_detect',
+    {
+      title: 'Detect and Auto-Wire External Tools',
+      description: 'Probe local CLIs (claude, codex, opencode, pi, cursor) and auto-wire installed tools without overwriting existing bots.',
+      inputSchema: {
+        autoWire: z.boolean().optional(),
+        undismiss: z.boolean().optional(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async ({ autoWire, undismiss }) => {
+      try {
+        const status = await onboarding.detectAndAutoWire({
+          autoWire: autoWire ?? true,
+          markFirstRunCompleted: true,
+          undismiss: undismiss ?? false,
+        });
+        const bots = await store.listBots();
+        return jsonToolResult({ onboarding: status, bots } as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'bots_onboarding_install',
+    {
+      title: 'Install Selected External Tools in Background',
+      description: 'Queue background CLI installation for selected tools without blocking plugin usage.',
+      inputSchema: {
+        tools: z.array(z.enum(ONBOARDING_TOOLS)).min(1).max(ONBOARDING_TOOLS.length),
+      },
+      _meta: appOnlyMeta,
+    },
+    async ({ tools }) => {
+      try {
+        const res = onboarding.startInstall(tools);
+        return jsonToolResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'bots_onboarding_dismiss',
+    {
+      title: 'Dismiss or Reopen Tool Onboarding',
+      description: 'Persist dismissal state for the first-run tool setup card.',
+      inputSchema: {
+        dismissed: z.boolean().optional(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async ({ dismissed }) => {
+      try {
+        const status = await onboarding.setDismissed(dismissed ?? true);
+        return jsonToolResult({ onboarding: status } as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errorToolResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     'bots_create',
     {
       title: 'Create Bot',
@@ -1590,6 +1698,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     listResources: (request: ListResourcesRequest = { method: 'resources/list' }) => handle<ListResourcesResult>(request),
     readResource: (request: ReadResourceRequest) => handle<ReadResourceResult>(request),
     async dispose({ cancelActiveRuns }: { cancelActiveRuns: boolean }) {
+      onboarding.dispose();
       try {
         cancelSignalWatcher?.close();
       } catch {}

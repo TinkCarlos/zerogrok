@@ -76,6 +76,7 @@ function resolveAllowedProviderKeys(
   if (agent === 'codex') return new Set(PROVIDER_ENV_GROUPS.openai);
   if (agent === 'antigravity') return new Set(PROVIDER_ENV_GROUPS.google);
   if (agent === 'cursor') return new Set(PROVIDER_ENV_GROUPS.cursor);
+  if (agent === 'claude') return new Set(PROVIDER_ENV_GROUPS.anthropic);
 
   if (agent === 'acp') {
     const cmdName = (cliCommand ?? '').trim().toLowerCase().split(/[\\/]/).pop() ?? '';

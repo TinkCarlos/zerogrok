@@ -13,6 +13,7 @@ import {
   defaultCommandRunner,
   formatCommandPreview,
   isBlockedFlagToken,
+  isRealCommandRunner,
   resolveBinaryPath,
   sanitizeExtraArgs,
   splitJsonLines,
@@ -304,7 +305,7 @@ export const opencodeAdapter: AgentAdapter = {
 
   async checkHealth(runner = defaultCommandRunner): Promise<HealthStatus> {
     const binaryPath = resolveBinaryPath(['opencode'], OPENCODE_FALLBACK_PATHS);
-    if (!binaryPath && runner === defaultCommandRunner) {
+    if (!binaryPath && isRealCommandRunner(runner)) {
       return {
         agent: 'opencode',
         installed: false,
@@ -361,7 +362,7 @@ export const opencodeAdapter: AgentAdapter = {
     const explicitlyUnauth =
       /no (?:credentials|auth|stored)|none stored|not logged in|0 credentials/i.test(combined);
     const hasApiKey =
-      runner === defaultCommandRunner && Boolean(process.env.OPENCODE_API_KEY?.trim());
+      isRealCommandRunner(runner) && Boolean(process.env.OPENCODE_API_KEY?.trim());
     const authenticated =
       hasApiKey ||
       (!explicitlyUnauth &&
@@ -386,7 +387,7 @@ export const opencodeAdapter: AgentAdapter = {
 
   async discoverOptions(runner = defaultCommandRunner): Promise<AgentOptionsCatalog> {
     const binaryPath = resolveBinaryPath(['opencode'], OPENCODE_FALLBACK_PATHS);
-    if (!binaryPath && runner === defaultCommandRunner) {
+    if (!binaryPath && isRealCommandRunner(runner)) {
       return {
         agent: 'opencode',
         source: 'opencode api /api/model',

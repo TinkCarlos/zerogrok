@@ -75,6 +75,14 @@ describe('Default AdapterRegistry & BotRouter M2 Integration', () => {
           timedOut: false,
         };
       }
+      if (spec.cmd.includes('claude')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'from-claude' }),
+          stderr: '',
+          timedOut: false,
+        };
+      }
       return { exitCode: 1, stdout: '', stderr: 'unexpected cmd', timedOut: false };
     };
 
@@ -111,6 +119,12 @@ describe('Default AdapterRegistry & BotRouter M2 Integration', () => {
       routingPrompt: 'Antigravity tasks',
       permissionMode: 'plan',
     });
+    const claudeBot = await store.createBot({
+      name: 'Claude Bot',
+      agent: 'claude',
+      routingPrompt: 'Claude tasks',
+      permissionMode: 'agent',
+    });
 
     const piRes = await router.dispatchBot({ botId: piBot.id, task: 'hello', cwd: tmpDir });
     assert.equal(piRes.isError, false);
@@ -134,8 +148,13 @@ describe('Default AdapterRegistry & BotRouter M2 Integration', () => {
     assert.equal(agyRes.result.status, 'completed');
     assert.equal(agyRes.result.output, 'from-agy');
 
+    const claudeRes = await router.dispatchBot({ botId: claudeBot.id, task: 'code', cwd: tmpDir });
+    assert.equal(claudeRes.isError, false);
+    assert.equal(claudeRes.result.status, 'completed');
+    assert.equal(claudeRes.result.output, 'from-claude');
+
     const runs = await store.listRuns();
-    assert.equal(runs.length, 5);
+    assert.equal(runs.length, 6);
     const piRun = runs.find((r) => r.botId === piBot.id);
     assert.ok(piRun);
     assert.ok(!piRun.commandPreview.includes('secret-val'));

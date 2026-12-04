@@ -2,6 +2,7 @@ import type {
   AgentType,
   BotRunStatus,
   MergeStatus,
+  OnboardingInstallPhase,
   PermissionMode,
   UiLocale,
   UpdatePhase,
@@ -201,6 +202,31 @@ export interface UiMessages {
   healthBinaryLine: (binaryPath?: string) => string;
   healthAuthLine: (detail: string) => string;
   healthUnsupportedText: string;
+  healthDetectSetupButton: string;
+  healthInstallButton: string;
+  healthRetryInstallButton: string;
+  onboarding: {
+    cardTitle: string;
+    cardSubtitle: string;
+    scanningSubtitle: string;
+    rescanButton: string;
+    rescanningButton: string;
+    dismissButton: string;
+    selectAllMissing: string;
+    installSelectedButton: (count: number) => string;
+    installingShortButton: string;
+    retryButton: string;
+    installButton: string;
+    autoWiredEnabledBadge: string;
+    autoWiredPausedBadge: string;
+    installedBadge: string;
+    missingBadge: string;
+    loginNeededHint: (loginHint: string) => string;
+    installQueuedBanner: (count: number) => string;
+    installNothingBanner: string;
+    progressBarText: (toolsText: string, remaining: number) => string;
+    phaseLabels: Record<OnboardingInstallPhase, string>;
+  };
   live: {
     botCount: string;
     autoRefresh: string;
@@ -457,6 +483,18 @@ const AGENT_SUMMARIES_BY_LOCALE: Record<UiLocale, Record<AgentType, AgentSummary
         full: '`--dangerously-skip-permissions` (unattended full execution)',
       },
     },
+    claude: {
+      label: 'Claude Code',
+      cli: 'claude',
+      summary: 'Claude Code CLI (`claude -p --output-format stream-json --verbose`) with native permission modes and MCP bridge.',
+      modes: {
+        chat: '`--permission-mode plan --tools "" --strict-mcp-config` (pure Q&A, zero tools)',
+        plan: '`--permission-mode plan --tools Read,Grep,Glob` (read-only exploration)',
+        ask: '`--permission-mode dontAsk --allowedTools Read,Grep,Glob` (fail-closed on mutations)',
+        agent: '`--permission-mode acceptEdits` (workspace-scoped edits + MCP bridge)',
+        full: '`--dangerously-skip-permissions` (unattended full execution)',
+      },
+    },
     acp: {
       label: 'ACP (Generic)',
       cli: 'acp',
@@ -528,6 +566,18 @@ const AGENT_SUMMARIES_BY_LOCALE: Record<UiLocale, Record<AgentType, AgentSummary
         plan: '`--mode plan --sandbox` 搭配 `toolPermission=request-review` + 只读命令白名单与 `write_file(*)` 拦截',
         ask: '`--sandbox` 搭配 `toolPermission=strict`（无值守变更自动拒绝并返回 denied）',
         agent: '`--mode accept-edits --sandbox` 搭配 `toolPermission=proceed-in-sandbox`',
+        full: '`--dangerously-skip-permissions`（无值守全权限执行）',
+      },
+    },
+    claude: {
+      label: 'Claude Code',
+      cli: 'claude',
+      summary: 'Claude Code CLI（`claude -p --output-format stream-json --verbose`），原生权限隔离与动态 MCP 网桥。',
+      modes: {
+        chat: '`--permission-mode plan --tools "" --strict-mcp-config`（纯问答，禁用全部工具）',
+        plan: '`--permission-mode plan --tools Read,Grep,Glob`（只读探索与规划）',
+        ask: '`--permission-mode dontAsk --allowedTools Read,Grep,Glob`（写操作与执行默认拒绝）',
+        agent: '`--permission-mode acceptEdits`（工作区内编码与 MCP 协作网桥）',
         full: '`--dangerously-skip-permissions`（无值守全权限执行）',
       },
     },
@@ -731,6 +781,7 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
         if (agent === 'codex') return 'Passed via -c model_reasoning_effort="<level>".';
         if (agent === 'opencode') return 'Appended as #variant to OpenCode --model (-m provider/model#variant).';
         if (agent === 'antigravity') return 'Mapped to verified agy models effort variants or --effort <level>.';
+        if (agent === 'claude') return 'Passed via Claude Code --effort <level> (low, medium, high, xhigh, max).';
         if (agent === 'acp') return 'Stored as preferred effort metadata (or pass CLI flags via Extra Args).';
         return 'Mapped to verified Cursor model variant or bracket parameter.';
       }
@@ -833,6 +884,41 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
     healthBinaryLine: (binaryPath) => `Binary: ${binaryPath ?? 'not found'}`,
     healthAuthLine: (detail) => `Auth: ${detail}`,
     healthUnsupportedText: 'unsupported',
+    healthDetectSetupButton: 'Detect & Setup Tools',
+    healthInstallButton: 'Install in Background',
+    healthRetryInstallButton: 'Retry Install',
+    onboarding: {
+      cardTitle: 'Third-Party CLI Auto-Setup',
+      cardSubtitle: 'Installed tools are auto-wired below. Check any missing tools to install them in the background without interrupting your work.',
+      scanningSubtitle: 'Scanning your machine for Claude Code, Codex, OpenCode, Pi, and Cursor...',
+      rescanButton: 'Re-scan',
+      rescanningButton: 'Scanning...',
+      dismissButton: 'Dismiss',
+      selectAllMissing: 'Select all missing',
+      installSelectedButton: (count) => `Install Selected in Background (${count})`,
+      installingShortButton: 'Installing...',
+      retryButton: 'Retry',
+      installButton: 'Install',
+      autoWiredEnabledBadge: 'auto-wired · active',
+      autoWiredPausedBadge: 'auto-wired · paused (login needed)',
+      installedBadge: 'installed',
+      missingBadge: 'not installed',
+      loginNeededHint: (loginHint) => `Run \`${loginHint}\` in terminal to sign in, then enable the bot.`,
+      installQueuedBanner: (count) => `Background installation started for ${count} tool(s). You can keep using ZeroGrok normally.`,
+      installNothingBanner: 'Select at least one missing tool to install.',
+      progressBarText: (toolsText, remaining) =>
+        remaining > 0
+          ? `Installing in background: ${toolsText} (+${remaining} queued)`
+          : `Installing in background: ${toolsText}`,
+      phaseLabels: {
+        idle: 'not installed',
+        queued: 'queued',
+        installing: 'installing...',
+        verifying: 'verifying & wiring...',
+        installed: 'installed & wired',
+        failed: 'install failed',
+      },
+    },
     live: {
       botCount: 'Bots called',
       autoRefresh: 'LIVE · Auto-refresh',
@@ -1185,6 +1271,7 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
         if (agent === 'codex') return '通过 -c model_reasoning_effort="<level>" 传入思考强度。';
         if (agent === 'opencode') return '自动拼接为 OpenCode 的 -m <model>#<variant> 思考变体参数。';
         if (agent === 'antigravity') return '自动映射到 agy models 真实思考变体或 --effort <level> 参数。';
+        if (agent === 'claude') return '通过 Claude Code --effort <level> 参数传入思考强度（low/medium/high/xhigh/max）。';
         if (agent === 'acp') return '作为思考强度偏好记录（需要透传参数时可在附加 CLI 参数中指定）。';
         return '自动映射到 Cursor 真实变体 ID 或括号参数中的思考强度。';
       }
@@ -1310,6 +1397,41 @@ export const UI_MESSAGES: Record<UiLocale, UiMessages> = {
     healthBinaryLine: (binaryPath) => `路径：${binaryPath ?? '未找到'}`,
     healthAuthLine: (detail) => `鉴权状态：${detail}`,
     healthUnsupportedText: '不支持',
+    healthDetectSetupButton: '一键检测与引导配置',
+    healthInstallButton: '后台安装',
+    healthRetryInstallButton: '重试安装',
+    onboarding: {
+      cardTitle: '三方 CLI 工具自动检测与接入',
+      cardSubtitle: '已安装的工具已自动对接；勾选下方未安装的工具，系统将在后台静默安装，不影响你正常使用插件。',
+      scanningSubtitle: '正在检测本机是否安装 Claude Code、Codex、OpenCode、Pi、Cursor…',
+      rescanButton: '重新检测',
+      rescanningButton: '检测中…',
+      dismissButton: '收起',
+      selectAllMissing: '全选未安装',
+      installSelectedButton: (count) => `后台安装已选工具 (${count})`,
+      installingShortButton: '安装中…',
+      retryButton: '重试安装',
+      installButton: '后台安装',
+      autoWiredEnabledBadge: '已自动对接 · 已启用',
+      autoWiredPausedBadge: '已自动对接 · 待登录暂停',
+      installedBadge: '已安装',
+      missingBadge: '未安装',
+      loginNeededHint: (loginHint) => `请在终端运行 \`${loginHint}\` 完成登录后启用此 Bot。`,
+      installQueuedBanner: (count) => `已启动 ${count} 个工具的后台安装，你可以继续正常使用 ZeroGrok。`,
+      installNothingBanner: '请先勾选至少一个未安装的工具。',
+      progressBarText: (toolsText, remaining) =>
+        remaining > 0
+          ? `后台正在安装：${toolsText}（另有 ${remaining} 项排队中）`
+          : `后台正在安装：${toolsText}`,
+      phaseLabels: {
+        idle: '未安装',
+        queued: '排队中',
+        installing: '正在安装…',
+        verifying: '校验并自动对接…',
+        installed: '已安装并对接',
+        failed: '安装失败',
+      },
+    },
     live: {
       botCount: '本次调用 Bot 数',
       autoRefresh: 'LIVE · 自动刷新',

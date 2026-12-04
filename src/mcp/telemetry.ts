@@ -921,18 +921,72 @@ export class RunTelemetryAccumulator {
     if (type === 'assistant' && isRecord(parsed.message)) {
       this.updateModelFromObject(parsed.message);
       const callId = typeof parsed.model_call_id === 'string' && parsed.model_call_id ? parsed.model_call_id : undefined;
+      const msgId =
+        (typeof parsed.message.id === 'string' && parsed.message.id) ||
+        callId;
       if (callId) this.bumpStep('call', `cursor-call:${callId}`);
+      else if (msgId) this.bumpStep('turn', `claude-msg:${msgId}`);
+
+      if (Array.isArray(parsed.message.content)) {
+        for (const item of parsed.message.content) {
+          if (!isRecord(item)) continue;
+          if (item.type === 'tool_use' && typeof item.name === 'string' && item.name.trim()) {
+            const toolUseId = typeof item.id === 'string' && item.id ? item.id : `claude-${++this.anonCounter}`;
+            const detail = summarizeToolAction(item.name, item.input);
+            this.recordToolStart(toolUseId, item.name, nowIso, emitted, detail);
+          }
+        }
+      }
+
+      const thinkText = extractThinkingFromContent(parsed.message.content);
+      if (thinkText) {
+        emitted.push(
+          this.pushEvent('thinking', thinkText, nowIso, {
+            ...(msgId ? { messageId: `think:${msgId}` } : {}),
+            step: this.steps?.value,
+          }),
+        );
+      }
+
+      if (isRecord(parsed.message.usage) && !this.usageAuthoritative) {
+        const usageKey = msgId ? `claude-msg-usage:${msgId}` : `claude-msg-usage-${++this.anonCounter}`;
+        if (!this.seenUsageKeys.has(usageKey)) {
+          this.seenUsageKeys.add(usageKey);
+          const u = parsed.message.usage;
+          const input = asNonNegNumber(u.input_tokens ?? u.inputTokens) ?? 0;
+          const output = asNonNegNumber(u.output_tokens ?? u.outputTokens) ?? 0;
+          const cacheRead = asNonNegNumber(u.cache_read_input_tokens ?? u.cache_read_tokens ?? u.cacheReadTokens);
+          const cacheWrite = asNonNegNumber(u.cache_creation_input_tokens ?? u.cache_write_tokens ?? u.cacheWriteTokens);
+          const total = asNonNegNumber(u.total_tokens ?? u.totalTokens) ?? (input + output + (cacheRead ?? 0) + (cacheWrite ?? 0));
+          this.usage = addUsage(this.usage, {
+            inputTokens: input,
+            outputTokens: output,
+            ...(cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {}),
+            ...(cacheWrite !== undefined ? { cacheWriteTokens: cacheWrite } : {}),
+            totalTokens: total,
+          });
+        }
+      }
+
       const text = extractTextFromContent(parsed.message.content);
       if (text) {
-        const msgId =
-          (typeof parsed.message.id === 'string' && parsed.message.id) ||
-          callId;
         emitted.push(
           this.pushEvent('message', text, nowIso, {
             ...(msgId ? { messageId: msgId } : {}),
             step: this.steps?.value,
           }),
         );
+      }
+      return emitted;
+    }
+
+    if (type === 'user' && isRecord(parsed.message) && Array.isArray(parsed.message.content)) {
+      for (const item of parsed.message.content) {
+        if (!isRecord(item) || item.type !== 'tool_result') continue;
+        const toolUseId = typeof item.tool_use_id === 'string' && item.tool_use_id ? item.tool_use_id : `claude-${++this.anonCounter}`;
+        const isErr = item.is_error === true;
+        const errText = isErr ? extractTextFromContent(item.content) || 'tool_result error' : undefined;
+        this.recordToolEnd(toolUseId, this.toolCalls.get(toolUseId)?.name ?? 'tool', isErr, nowIso, emitted, undefined, errText);
       }
       return emitted;
     }
@@ -963,12 +1017,16 @@ export class RunTelemetryAccumulator {
     }
 
     if (type === 'result') {
+      const numTurns = asNonNegNumber(parsed.num_turns);
+      if (numTurns !== undefined && numTurns > (this.steps?.value ?? 0)) {
+        this.steps = { value: numTurns, unit: 'turn' };
+      }
       if (isRecord(parsed.usage)) {
         const input = asNonNegNumber(parsed.usage.input_tokens ?? parsed.usage.inputTokens) ?? 0;
         const output = asNonNegNumber(parsed.usage.output_tokens ?? parsed.usage.outputTokens) ?? 0;
-        const cacheRead = asNonNegNumber(parsed.usage.cache_read_tokens ?? parsed.usage.cached_input_tokens ?? parsed.usage.cacheReadTokens);
-        const cacheWrite = asNonNegNumber(parsed.usage.cache_write_tokens ?? parsed.usage.cacheWriteTokens);
-        const total = asNonNegNumber(parsed.usage.total_tokens ?? parsed.usage.totalTokens) ?? (input + output);
+        const cacheRead = asNonNegNumber(parsed.usage.cache_read_tokens ?? parsed.usage.cached_input_tokens ?? parsed.usage.cache_read_input_tokens ?? parsed.usage.cacheReadTokens);
+        const cacheWrite = asNonNegNumber(parsed.usage.cache_write_tokens ?? parsed.usage.cache_creation_input_tokens ?? parsed.usage.cacheWriteTokens);
+        const total = asNonNegNumber(parsed.usage.total_tokens ?? parsed.usage.totalTokens) ?? (input + output + (cacheRead ?? 0) + (cacheWrite ?? 0));
         const nextUsage: RunTokenUsage = {
           inputTokens: input,
           outputTokens: output,

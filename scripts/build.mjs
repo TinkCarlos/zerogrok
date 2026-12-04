@@ -7,6 +7,11 @@ import { buildManifest, fingerprintUi, withUiBuildId } from '../src/mcp/artifact
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = path.join(rootDir, 'dist');
+const pluginManifest = JSON.parse(await readFile(path.join(rootDir, 'plugin.json'), 'utf8'));
+const appVersion = typeof pluginManifest.version === 'string' && pluginManifest.version.trim()
+  ? pluginManifest.version.trim()
+  : '';
+if (!appVersion) throw new Error('plugin.json is missing a valid version string.');
 
 async function writeArtifact(outRel, bytes) {
   const output = path.join(distDir, outRel);
@@ -65,6 +70,9 @@ async function compileUi(entryRel, cssRel, templateRel) {
       platform: 'browser',
       target: ['es2022'],
       minify: true,
+      define: {
+        __ZEROGROK_APP_VERSION__: JSON.stringify(appVersion),
+      },
     }),
     readFile(path.join(rootDir, cssRel), 'utf8'),
     readFile(path.join(rootDir, templateRel), 'utf8'),

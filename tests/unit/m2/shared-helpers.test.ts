@@ -221,8 +221,9 @@ describe('Adapter Shared Helpers', () => {
     assert.equal(decoded.endsWith('末尾保留'), true);
   });
 
-  it('exposes 6-engine capability matrix and collects preflight degradation warnings accurately', () => {
-    assert.equal(Object.keys(ADAPTER_CAPABILITY_MATRIX).length, 6);
+  it('exposes 7-engine capability matrix and collects preflight degradation warnings accurately', () => {
+    assert.equal(Object.keys(ADAPTER_CAPABILITY_MATRIX).length, 7);
+    assert.deepEqual(ADAPTER_CAPABILITY_MATRIX.claude.mcpBridgeModes, ['plan', 'ask', 'agent', 'full']);
     assert.deepEqual(ADAPTER_CAPABILITY_MATRIX.antigravity.mcpBridgeModes, []);
     assert.deepEqual(ADAPTER_CAPABILITY_MATRIX.acp.mcpBridgeModes, ['plan', 'ask', 'agent', 'full']);
     assert.equal(ADAPTER_CAPABILITY_MATRIX.pi.supportsContextWindow, false);

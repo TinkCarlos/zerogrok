@@ -16,6 +16,7 @@ import {
   buildPrompt,
   defaultCommandRunner,
   formatCommandPreview,
+  isRealCommandRunner,
   resolveBinaryPath,
   sanitizeExtraArgs,
   splitJsonLines,
@@ -556,7 +557,7 @@ export const piAdapter: AgentAdapter = {
 
   async checkHealth(runner = defaultCommandRunner): Promise<HealthStatus> {
     const binaryPath = resolveBinaryPath(['pi'], PI_FALLBACK_PATHS);
-    if (!binaryPath && runner === defaultCommandRunner) {
+    if (!binaryPath && isRealCommandRunner(runner)) {
       return {
         agent: 'pi',
         installed: false,
@@ -614,7 +615,7 @@ export const piAdapter: AgentAdapter = {
       ),
     );
 
-    const localAuthKeys = runner === defaultCommandRunner ? readLocalPiAuthProviders() : [];
+    const localAuthKeys = isRealCommandRunner(runner) ? readLocalPiAuthProviders() : [];
     const hasModels = modelsRes.exitCode === 0 && !noModelsWarning && modelLines.length > 0;
     const authenticated = hasModels;
 
@@ -645,7 +646,7 @@ export const piAdapter: AgentAdapter = {
 
   async discoverOptions(runner = defaultCommandRunner): Promise<AgentOptionsCatalog> {
     const binaryPath = resolveBinaryPath(['pi'], PI_FALLBACK_PATHS);
-    if (!binaryPath && runner === defaultCommandRunner) {
+    if (!binaryPath && isRealCommandRunner(runner)) {
       return {
         agent: 'pi',
         source: 'pi --list-models',
@@ -667,7 +668,7 @@ export const piAdapter: AgentAdapter = {
       timeoutMs: 15_000,
     });
     let models = parsePiListModels(res.stdout);
-    const storeJson = runner === defaultCommandRunner ? readLocalPiModelsStoreJson() : undefined;
+    const storeJson = isRealCommandRunner(runner) ? readLocalPiModelsStoreJson() : undefined;
     if (storeJson) {
       models = enrichPiModelsWithCursorStore(models, storeJson);
     }

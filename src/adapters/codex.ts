@@ -15,6 +15,7 @@ import {
   buildPrompt,
   defaultCommandRunner,
   formatCommandPreview,
+  isRealCommandRunner,
   resolveBinaryPath,
   sanitizeExtraArgs,
   splitJsonLines,
@@ -549,7 +550,7 @@ export const codexAdapter: AgentAdapter = {
 
   async checkHealth(runner = defaultCommandRunner): Promise<HealthStatus> {
     const binaryPath = resolveBinaryPath(['codex'], CODEX_FALLBACK_PATHS);
-    if (!binaryPath && runner === defaultCommandRunner) {
+    if (!binaryPath && isRealCommandRunner(runner)) {
       return {
         agent: 'codex',
         installed: false,
@@ -595,7 +596,7 @@ export const codexAdapter: AgentAdapter = {
       combined,
     );
     const hasEnvApiKey =
-      runner === defaultCommandRunner &&
+      isRealCommandRunner(runner) &&
       Boolean(process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim());
     const authenticated =
       hasEnvApiKey ||

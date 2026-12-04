@@ -21,6 +21,7 @@ import {
   defaultCommandRunner,
   formatCommandPreview,
   isBlockedFlagToken,
+  isRealCommandRunner,
   resolveBinaryPath,
   sanitizeExtraArgs,
   splitJsonLines,
@@ -858,7 +859,7 @@ export async function discoverCursorOptions(
   deps?: DiscoverCursorOptionsDeps,
 ): Promise<AgentOptionsCatalog> {
   const binaryPath = resolveBinaryPath(['cursor-agent'], CURSOR_FALLBACK_PATHS);
-  if (!binaryPath && runner === defaultCommandRunner) {
+  if (!binaryPath && isRealCommandRunner(runner)) {
     return {
       agent: 'cursor',
       source: 'cursor-agent models',
@@ -872,11 +873,11 @@ export async function discoverCursorOptions(
   }
 
   const cmd = binaryPath ?? 'cursor-agent';
-  const allowExternalParamLookup = runner === defaultCommandRunner || Boolean(deps);
+  const allowExternalParamLookup = isRealCommandRunner(runner) || Boolean(deps);
   const acpPromise = allowExternalParamLookup
     ? (deps?.fetchAcpModels
         ? deps.fetchAcpModels(cmd).catch(() => [])
-        : runner === defaultCommandRunner
+        : isRealCommandRunner(runner)
           ? fetchCursorAcpModels(cmd)
           : Promise.resolve([]))
     : Promise.resolve([]);
@@ -906,7 +907,7 @@ export async function discoverCursorOptions(
       } else {
         const storeJson = deps?.readModelsStore
           ? deps.readModelsStore()
-          : runner === defaultCommandRunner
+          : isRealCommandRunner(runner)
             ? readLocalCursorStoreJson()
             : undefined;
         const piEntries = storeJson ? parsePiModelsStoreEntries(storeJson) : [];
@@ -951,7 +952,7 @@ export const cursorAdapter: AgentAdapter = {
   async checkHealth(runner = defaultCommandRunner): Promise<HealthStatus> {
     // Explicitly resolve cursor-agent only; never fall back to bare `agent` (Grok CLI).
     const binaryPath = resolveBinaryPath(['cursor-agent'], CURSOR_FALLBACK_PATHS);
-    if (!binaryPath && runner === defaultCommandRunner) {
+    if (!binaryPath && isRealCommandRunner(runner)) {
       return {
         agent: 'cursor',
         installed: false,
@@ -996,7 +997,7 @@ export const cursorAdapter: AgentAdapter = {
       /not logged in|unauthenticated|partially authenticated|login required|authentication required/i.test(
         combined,
       );
-    const hasApiKey = runner === defaultCommandRunner && Boolean(process.env.CURSOR_API_KEY?.trim());
+    const hasApiKey = isRealCommandRunner(runner) && Boolean(process.env.CURSOR_API_KEY?.trim());
     const authenticated =
       hasApiKey ||
       (!unauthenticated && statusRes.exitCode === 0 && /logged in|authenticated/i.test(combined));
@@ -1091,7 +1092,7 @@ export const cursorAdapter: AgentAdapter = {
         mkdirSync(path.join(tmpPluginDir, '.cursor-plugin'), { recursive: true, mode: 0o700 });
         writeFileSync(
           path.join(tmpPluginDir, '.cursor-plugin', 'plugin.json'),
-          JSON.stringify({ name: 'zerogrok', version: '0.1.2', description: 'ZeroGrok peer bridge' }, null, 2),
+          JSON.stringify({ name: 'zerogrok', version: '0.1.3', description: 'ZeroGrok peer bridge' }, null, 2),
           { encoding: 'utf8', mode: 0o600 },
         );
         writeFileSync(
