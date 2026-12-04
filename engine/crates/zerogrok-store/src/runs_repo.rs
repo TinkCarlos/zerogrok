@@ -379,7 +379,7 @@ pub fn recover_inflight_records_tx(
     )?;
     let updated_slots = tx.execute(
         "UPDATE task_slots
-         SET state = 'failed_terminal',
+         SET state = CASE WHEN current_epoch >= max_epochs THEN 'failed_terminal' ELSE 'failed_recoverable' END,
              updated_at_ms = ?1
          WHERE state IN ('pending','running','hot_swapping')",
         params![now_ms],
@@ -493,6 +493,10 @@ pub fn enforce_tree_retention_with_slots_tx(
             "DELETE FROM task_contracts WHERE slot_id IN (SELECT slot_id FROM task_slots WHERE root_run_id = ?1)",
             params![root_id],
         )?;
+        tx.execute(
+            "DELETE FROM kv_state WHERE key IN (SELECT 'slot_spec:' || slot_id FROM task_slots WHERE root_run_id = ?1)",
+            params![root_id],
+        )?;
         tx.execute("DELETE FROM task_slots WHERE root_run_id = ?1", params![root_id])?;
         tx.execute("DELETE FROM bot_runs WHERE root_run_id = ?1", params![root_id])?;
     }
@@ -506,4 +510,29 @@ pub fn enforce_tree_retention_with_slots_tx(
 
 pub fn enforce_tree_retention_tx(tx: &Transaction<'_>, max_runs: usize) -> rusqlite::Result<Vec<String>> {
     Ok(enforce_tree_retention_with_slots_tx(tx, max_runs, None)?.evicted_runs)
+}
+
+pub fn upsert_kv_state_tx(
+    tx: &Transaction<'_>,
+    key: &str,
+    value_json: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO kv_state (key, value_json, updated_at_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        params![key, value_json, now_ms],
+    )?;
+    Ok(())
+}
+
+pub fn load_kv_state_prefix(conn: &Connection, prefix: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    let like_pat = format!("{prefix}%");
+    let mut stmt = conn.prepare("SELECT key, value_json FROM kv_state WHERE key LIKE ?1 ORDER BY key ASC")?;
+    let rows = stmt.query_map(params![like_pat], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+pub fn delete_kv_state_tx(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<usize> {
+    tx.execute("DELETE FROM kv_state WHERE key = ?1", params![key])
 }

@@ -7,6 +7,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatbeltProfile {
+    #[default]
+    Off,
+    ReadOnly,
+    WorkspaceWrite,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationMode {
@@ -92,7 +101,7 @@ fn default_min_bytes() -> u64 {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskContract {
     #[serde(default = "default_contract_version")]
@@ -112,6 +121,10 @@ pub struct TaskContract {
     pub required_output_fields: Vec<String>,
     #[serde(default = "default_require_handoff")]
     pub require_mcp_handoff: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_warning_threshold: Option<u64>,
 }
 
 fn default_contract_version() -> u32 {
@@ -150,6 +163,7 @@ pub enum SlotStatus {
     Running,
     HotSwapping,
     Completed,
+    FailedRecoverable,
     FailedTerminal,
 }
 
@@ -185,6 +199,7 @@ pub enum GuardrailTrip {
     TransportTimeout { idle_ms: u64 },
     SemanticStall { stall_ms: u64 },
     CoordinatorKill { reason: String },
+    TokenBudgetExceeded { used_tokens: u64, max_tokens: u64 },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +207,8 @@ pub enum GuardrailTrip {
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +289,8 @@ pub struct WorkerExecSpec {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset_env: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_prompt: Option<String>,
     /// Command template used to resume the parent session when Model B fires (`{session_id}` and `{mailbox_json}` supported).

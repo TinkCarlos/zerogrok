@@ -12,7 +12,6 @@ use std::path::{Component, Path, PathBuf};
 #[serde(rename_all = "snake_case")]
 pub enum SandboxBackend {
     ApfsClonefile,
-    GitWorktree,
     CopyFallback,
 }
 
@@ -494,4 +493,99 @@ fn walk_manifest(
         }
     }
     Ok(())
+}
+
+pub fn seatbelt_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        Path::new("/usr/bin/sandbox-exec").is_file()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+fn escape_sbpl_str(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn collect_tmp_subpaths() -> Vec<String> {
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/tmp"),
+        std::env::temp_dir(),
+    ];
+    if let Some(t) = std::env::var_os("TMPDIR") {
+        if !t.is_empty() {
+            dirs.push(PathBuf::from(t));
+        }
+    }
+    let mut out = Vec::new();
+    for d in dirs {
+        let resolved = fs::canonicalize(&d).unwrap_or(d);
+        let s = resolved.to_string_lossy().to_string();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Builds a macOS Seatbelt SBPL profile string restricting filesystem writes.
+/// `ReadOnly` allows writes only to `/dev/null`, `/dev/tty`, and temporary FIFO/stream dirs.
+/// `WorkspaceWrite` additionally allows writes inside canonicalized `exec_cwd` and `extra_writable_dirs`.
+pub fn build_seatbelt_sbpl(
+    profile: zerogrok_proto::SeatbeltProfile,
+    exec_cwd: &Path,
+    extra_writable_dirs: &[PathBuf],
+) -> Option<String> {
+    match profile {
+        zerogrok_proto::SeatbeltProfile::Off => None,
+        zerogrok_proto::SeatbeltProfile::ReadOnly
+        | zerogrok_proto::SeatbeltProfile::WorkspaceWrite => {
+            let mut allow_rules = vec![
+                "(literal \"/dev/null\")".to_string(),
+                "(literal \"/dev/tty\")".to_string(),
+            ];
+            for tmp in collect_tmp_subpaths() {
+                allow_rules.push(format!("(subpath \"{}\")", escape_sbpl_str(&tmp)));
+            }
+            let cwd_real = fs::canonicalize(exec_cwd).unwrap_or_else(|_| exec_cwd.to_path_buf());
+            let mut extra_deny = Vec::new();
+            for dir in extra_writable_dirs {
+                if profile == zerogrok_proto::SeatbeltProfile::WorkspaceWrite {
+                    let real = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                    allow_rules.push(format!(
+                        "(subpath \"{}\")",
+                        escape_sbpl_str(&real.to_string_lossy())
+                    ));
+                }
+            }
+            if profile == zerogrok_proto::SeatbeltProfile::ReadOnly {
+                // Allow explicitly passed tmp dirs (e.g., worker TMPDIR override) before denying exec_cwd.
+                for dir in extra_writable_dirs {
+                    let real = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                    allow_rules.push(format!(
+                        "(subpath \"{}\")",
+                        escape_sbpl_str(&real.to_string_lossy())
+                    ));
+                }
+                extra_deny.push(format!(
+                    " (deny file-write* (subpath \"{}\"))",
+                    escape_sbpl_str(&cwd_real.to_string_lossy())
+                ));
+            } else {
+                allow_rules.push(format!(
+                    "(subpath \"{}\")",
+                    escape_sbpl_str(&cwd_real.to_string_lossy())
+                ));
+            }
+            Some(format!(
+                "(version 1) (allow default) (deny file-write*) (allow file-write* {}){}",
+                allow_rules.join(" "),
+                extra_deny.join("")
+            ))
+        }
+    }
 }

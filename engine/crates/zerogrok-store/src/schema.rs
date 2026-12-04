@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS task_slots (
   max_epochs             INTEGER NOT NULL DEFAULT 3,
   depends_on_slots_json  TEXT NOT NULL DEFAULT '[]',
   supervision_strategy   TEXT NOT NULL DEFAULT 'one_for_one' CHECK (supervision_strategy IN ('one_for_one','rest_for_one')),
-  state                  TEXT NOT NULL CHECK (state IN ('pending','running','hot_swapping','completed','failed_terminal')),
+  state                  TEXT NOT NULL CHECK (state IN ('pending','running','hot_swapping','completed','failed_recoverable','failed_terminal')),
   active_run_id          TEXT,
   resolved_handoff_json  TEXT,
   created_at_ms          INTEGER NOT NULL,
@@ -155,6 +155,49 @@ pub fn initialize_connection(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
     ensure_contract_handoff_column(conn)?;
+    ensure_task_slots_recoverable_state(conn)?;
+    Ok(())
+}
+
+fn ensure_task_slots_recoverable_state(conn: &Connection) -> rusqlite::Result<()> {
+    let sql_opt: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_slots'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(sql) = sql_opt {
+        if !sql.contains("failed_recoverable") {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE task_slots_v2 (
+                   slot_id                TEXT PRIMARY KEY,
+                   root_run_id            TEXT NOT NULL,
+                   parent_run_id          TEXT,
+                   parent_slot_id         TEXT,
+                   bot_id                 TEXT NOT NULL,
+                   task_prompt            TEXT NOT NULL,
+                   contract_version       INTEGER NOT NULL DEFAULT 1,
+                   current_epoch          INTEGER NOT NULL DEFAULT 1,
+                   max_epochs             INTEGER NOT NULL DEFAULT 3,
+                   depends_on_slots_json  TEXT NOT NULL DEFAULT '[]',
+                   supervision_strategy   TEXT NOT NULL DEFAULT 'one_for_one' CHECK (supervision_strategy IN ('one_for_one','rest_for_one')),
+                   state                  TEXT NOT NULL CHECK (state IN ('pending','running','hot_swapping','completed','failed_recoverable','failed_terminal')),
+                   active_run_id          TEXT,
+                   resolved_handoff_json  TEXT,
+                   created_at_ms          INTEGER NOT NULL,
+                   updated_at_ms          INTEGER NOT NULL
+                 );
+                 INSERT INTO task_slots_v2 SELECT * FROM task_slots;
+                 DROP TABLE task_slots;
+                 ALTER TABLE task_slots_v2 RENAME TO task_slots;
+                 CREATE INDEX IF NOT EXISTS idx_slots_root   ON task_slots(root_run_id);
+                 CREATE INDEX IF NOT EXISTS idx_slots_parent ON task_slots(parent_run_id);
+                 COMMIT;",
+            )?;
+        }
+    }
     Ok(())
 }
 

@@ -59,6 +59,7 @@ fn parse_slot_status(s: &str) -> SlotStatus {
         "running" => SlotStatus::Running,
         "hot_swapping" => SlotStatus::HotSwapping,
         "completed" => SlotStatus::Completed,
+        "failed_recoverable" => SlotStatus::FailedRecoverable,
         _ => SlotStatus::FailedTerminal,
     }
 }
@@ -762,6 +763,7 @@ pub fn get_contract(
                     .unwrap_or_default(),
                 required_output_fields: serde_json::from_str(&req_json).unwrap_or_default(),
                 require_mcp_handoff: req_mcp != 0,
+                ..Default::default()
             })
         },
     )

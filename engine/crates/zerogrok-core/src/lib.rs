@@ -253,6 +253,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -268,7 +269,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -301,6 +304,7 @@ mod tests {
                     }],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -316,7 +320,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -354,6 +360,7 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
                 reason: "bypass parent after scope violation".into(),
                 ..Default::default()
@@ -401,6 +408,7 @@ mod tests {
                     }],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -419,7 +427,9 @@ mod tests {
                         "printf '%s' \"$ZEROGROK_MAILBOX_JSON\" > backend/integrated.txt".into(),
                     ],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -448,6 +458,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -464,7 +475,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -525,6 +538,7 @@ mod tests {
                     }],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -540,7 +554,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -572,6 +588,7 @@ mod tests {
                     }],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec!["slot-ui-r".into()],
                 supervision: SupervisionStrategy::RestForOne,
@@ -587,7 +604,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -611,6 +630,7 @@ mod tests {
                 resume_cmd: None,
                 resume_args: vec![],
                 resume_stdin_prompt: None,
+                ..Default::default()
             },
             reason: "upstream dirty -> clean_v2 triggers RestForOne sibling reset".into(),
             ..Default::default()
@@ -652,6 +672,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -667,7 +688,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -683,6 +706,7 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
                 reason: "must refuse irreversible".into(),
                 ..Default::default()
@@ -732,6 +756,7 @@ mod tests {
                     }],
                     required_output_fields: vec!["verifiedUrl".into()],
                     require_mcp_handoff: true,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -747,7 +772,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -772,6 +799,7 @@ mod tests {
                 resume_cmd: None,
                 resume_args: vec![],
                 resume_stdin_prompt: None,
+                ..Default::default()
             },
             reason: "retry with valid handoff and artifact".into(),
             ..Default::default()
@@ -840,6 +868,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -855,7 +884,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -910,6 +941,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -925,7 +957,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -959,6 +993,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -974,7 +1009,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1023,6 +1060,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -1038,7 +1076,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1072,6 +1112,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -1087,7 +1128,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1121,6 +1164,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -1136,7 +1180,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1292,6 +1338,7 @@ mod tests {
             }],
             required_output_fields: vec![],
             require_mcp_handoff: false,
+                ..Default::default()
         };
         let dummy_handoff = zerogrok_proto::HandoffEnvelope {
             status: "done".into(),
@@ -1420,6 +1467,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -1435,7 +1483,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1496,6 +1546,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -1511,7 +1562,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1538,6 +1591,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec!["slot-up-irrev".into()],
                 supervision: SupervisionStrategy::RestForOne,
@@ -1553,7 +1607,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1577,6 +1633,7 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
                 reason: "must refuse because dependent RestForOne sibling is Irreversible".into(),
                 ..Default::default()
@@ -1611,6 +1668,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -1626,7 +1684,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1653,6 +1713,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec!["slot-u-cap".into()],
                 supervision: SupervisionStrategy::RestForOne,
@@ -1668,7 +1729,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1691,6 +1754,7 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
                 reason: "swap u".into(),
                 ..Default::default()
@@ -1734,6 +1798,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -1749,7 +1814,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1776,6 +1843,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -1791,7 +1859,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1894,6 +1964,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -1909,7 +1980,9 @@ mod tests {
                     resume_cmd: Some("/usr/bin/true".into()),
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1948,6 +2021,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -1963,7 +2037,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2016,6 +2092,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2031,7 +2108,9 @@ mod tests {
                     resume_cmd: Some("/usr/bin/true".into()),
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2071,6 +2150,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2092,7 +2172,9 @@ mod tests {
                         format!("printf '%s' \"$ZEROGROK_RESUMED_SESSION_ID\" > {}", sid_out.display()),
                     ],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2120,6 +2202,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2135,7 +2218,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2178,6 +2263,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2193,7 +2279,9 @@ mod tests {
                     resume_cmd: Some("/bin/sh".into()),
                     resume_args: vec!["-c".into(), format!("echo ZOMBIE_RESUMED > {}", work.join("zombie.txt").display())],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2221,6 +2309,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2236,7 +2325,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2316,6 +2407,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2331,7 +2423,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2360,6 +2454,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2375,7 +2470,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2402,6 +2499,7 @@ mod tests {
                 slot_id: slot_be.clone(),
                 expected_epoch: Some(1),
                 inherit_prior_sandbox: None,
+                seatbelt_profile: None,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec![
@@ -2413,6 +2511,7 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
                 reason: "resume failed backend with sandbox carryover".into(),
                 ..Default::default()
@@ -2465,6 +2564,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2480,7 +2580,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2496,6 +2598,7 @@ mod tests {
                 slot_id: slot_discard.clone(),
                 expected_epoch: Some(1),
                 inherit_prior_sandbox: Some(false),
+                seatbelt_profile: None,
                 worker: WorkerExecSpec {
                     cmd: "/bin/sh".into(),
                     args: vec![
@@ -2507,6 +2610,7 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
                 reason: "explicit clean restart".into(),
                 ..Default::default()
@@ -2543,6 +2647,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2558,7 +2663,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2613,6 +2720,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2632,7 +2740,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2733,6 +2843,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2748,7 +2859,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2797,6 +2910,7 @@ mod tests {
                     objective_gates: vec![],
                     required_output_fields: vec![],
                     require_mcp_handoff: false,
+                ..Default::default()
                 },
                 depends_on_slots: vec![],
                 supervision: SupervisionStrategy::OneForOne,
@@ -2815,7 +2929,9 @@ mod tests {
                     resume_cmd: None,
                     resume_args: vec![],
                     resume_stdin_prompt: None,
+                ..Default::default()
                 },
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2824,6 +2940,316 @@ mod tests {
         assert_eq!(res.state, SlotStatus::FailedTerminal);
         assert!(sroot.join(&run_id).exists(), "sandbox must be preserved when patch write fails");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn worker_unset_env_strips_inherited_keys() {
+        let tmp = make_temp_dir("zg-unset-env");
+        let work = tmp.join("work");
+        let sroot = tmp.join("sandboxes");
+        let db = tmp.join("zg.db");
+        fs::create_dir_all(&work).unwrap();
+
+        let env_key = "ZEROGROK_TEST_INHERITED_SECRET";
+        unsafe { std::env::set_var(env_key, "should-be-stripped"); }
+
+        let store = Store::open(&db).unwrap();
+        let orch = SlotOrchestrator::new(store, &sroot);
+        let (slot_id, _, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-unset-env".into()),
+                root_run_id: "root-unset-env".into(),
+                bot_id: "bot-unset".into(),
+                bot_name: "UnsetBot".into(),
+                agent: "antigravity".into(),
+                permission_mode: "readonly".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Readonly,
+                contract: TaskContract {
+                    goal_spec: "verify unset_env".into(),
+                    side_effect_class: SideEffectClass::ReadOnly,
+                    require_mcp_handoff: false,
+                    ..Default::default()
+                },
+                max_epochs: 1,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        format!(
+                            "if [ -n \"${{{env_key}:-}}\" ]; then echo LEAKED; exit 2; else echo STRIPPED; fi"
+                        ),
+                    ],
+                    unset_env: vec![env_key.to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let res = orch.wait_for_slot(&slot_id).await.unwrap();
+        unsafe { std::env::remove_var(env_key); }
+        assert_eq!(res.state, SlotStatus::Completed);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn token_budget_exceeded_trips_guardrail_and_flushes_telemetry() {
+        let tmp = make_temp_dir("zg-token-budget");
+        let work = tmp.join("work");
+        let sroot = tmp.join("sandboxes");
+        let db = tmp.join("zg.db");
+        fs::create_dir_all(&work).unwrap();
+
+        let store = Store::open(&db).unwrap();
+        let orch = SlotOrchestrator::new(store.clone(), &sroot);
+        let (slot_id, _, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-budget-1".into()),
+                root_run_id: "root-budget-1".into(),
+                bot_id: "bot-budget".into(),
+                bot_name: "BudgetBot".into(),
+                agent: "acp".into(),
+                permission_mode: "plan".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Readonly,
+                contract: TaskContract {
+                    goal_spec: "enforce max_total_tokens".into(),
+                    side_effect_class: SideEffectClass::ReadOnly,
+                    require_mcp_handoff: false,
+                    token_warning_threshold: Some(50),
+                    max_total_tokens: Some(100),
+                    ..Default::default()
+                },
+                max_epochs: 1,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "printf '{\"type\":\"acp_usage\",\"usage\":{\"inputTokens\":40,\"outputTokens\":20,\"totalTokens\":60}}\\n'; sleep 0.05; printf '{\"type\":\"acp_usage\",\"usage\":{\"inputTokens\":80,\"outputTokens\":40,\"totalTokens\":120}}\\n'; sleep 5".into(),
+                    ],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let res = orch.wait_for_slot(&slot_id).await.unwrap();
+        assert_eq!(res.state, SlotStatus::FailedTerminal);
+        let evs = store
+            .with_conn(|c| zerogrok_store::events_repo::query_coordinator_events(c, 0, Some("root-budget-1"), 50))
+            .unwrap();
+        assert!(evs.iter().any(|e| e.event_type == "TokenBudgetWarning"));
+        assert!(evs.iter().any(|e| e.event_type == "TokenBudgetExceeded"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn slot_spec_persists_redacted_across_restart_and_allows_post_restart_hotswap() {
+        let tmp = make_temp_dir("zg-persist-spec");
+        let work = tmp.join("work");
+        let sroot = tmp.join("sandboxes");
+        let db = tmp.join("zg.db");
+        fs::create_dir_all(&work).unwrap();
+
+        let store1 = Store::open(&db).unwrap();
+        let orch1 = SlotOrchestrator::new(store1.clone(), &sroot);
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("ZEROGROK_BRIDGE_TOKEN".into(), "super-secret-token".into());
+        env.insert("OPENAI_API_KEY".into(), "sk-secret-key".into());
+        env.insert(
+            "OPENCODE_CONFIG_CONTENT".into(),
+            "{\"mcp\":{\"zerogrok\":{\"headers\":{\"Authorization\":\"Bearer bridge-tok\"}}}}".into(),
+        );
+        env.insert("ZEROGROK_SAFE_FLAG".into(), "keep-me".into());
+
+        let (slot_id, _, _) = orch1
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-restart-1".into()),
+                root_run_id: "root-restart-1".into(),
+                bot_id: "bot-r".into(),
+                bot_name: "RestartBot".into(),
+                agent: "antigravity".into(),
+                permission_mode: "plan".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Readonly,
+                contract: TaskContract {
+                    goal_spec: "survive restart".into(),
+                    side_effect_class: SideEffectClass::ReadOnly,
+                    require_mcp_handoff: false,
+                    ..Default::default()
+                },
+                max_epochs: 3,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec!["-c".into(), "sleep 10".into()],
+                    env,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Wait briefly so child is running in DB, then simulate daemon restart by dropping orch1 without finalizing.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        drop(orch1);
+        drop(store1);
+
+        let store2 = Store::open(&db).unwrap();
+        let rows = store2
+            .with_conn(|c| zerogrok_store::runs_repo::load_kv_state_prefix(c, "slot_spec:"))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].1.contains("super-secret-token"), "bridge token must be redacted");
+        assert!(!rows[0].1.contains("sk-secret-key"), "API key must be redacted");
+        assert!(!rows[0].1.contains("OPENCODE_CONFIG_CONTENT"), "OPENCODE_CONFIG_CONTENT must be redacted");
+        assert!(rows[0].1.contains("keep-me"), "non-secret env should be preserved");
+
+        let orch2 = SlotOrchestrator::new(store2.clone(), &sroot);
+        let slot_after = store2
+            .with_conn(|c| zerogrok_store::slots_repo::get_slot(c, &slot_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(slot_after.state, SlotStatus::FailedRecoverable);
+
+        let swap = orch2
+            .hot_swap_slot(HotSwapRequest {
+                slot_id: slot_id.clone(),
+                expected_epoch: Some(1),
+                new_bot_id: None,
+                new_bot_name: None,
+                new_agent: None,
+                new_permission_mode: None,
+                revised_task: Some("resumed after restart".into()),
+                inherit_prior_sandbox: Some(false),
+                seatbelt_profile: None,
+                reason: "post_restart_recovery".into(),
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "echo '{\"status\":\"done\",\"summary\":\"recovered\",\"artifacts\":[],\"evidence\":[\"ok\"]}'".into(),
+                    ],
+                    ..Default::default()
+                },
+                    ..Default::default()
+            })
+            .await
+            .expect("hot_swap_slot must succeed after daemon restart");
+        assert_eq!(swap.fencing.epoch, 2);
+
+        let res = orch2.wait_for_slot(&slot_id).await.unwrap();
+        assert_eq!(res.state, SlotStatus::Completed);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_seatbelt_readonly_and_workspace_write_enforce_boundaries() {
+        let tmp = make_temp_dir("zg-seatbelt");
+        let work = tmp.join("work");
+        let outside = PathBuf::from(format!("/private/var/tmp/zg-sb-outside-{}", uuid::Uuid::new_v4()));
+        let sroot = tmp.join("sandboxes");
+        let db = tmp.join("zg.db");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let store = Store::open(&db).unwrap();
+        let orch = SlotOrchestrator::new(store, &sroot);
+
+        // 1. ReadOnly Seatbelt blocks workspace writes.
+        let ro_target = work.join("escape-ro.txt");
+        let (s_ro, _, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-sb-ro".into()),
+                root_run_id: "root-sb-ro".into(),
+                bot_id: "bot-sb".into(),
+                bot_name: "SbBot".into(),
+                agent: "antigravity".into(),
+                permission_mode: "plan".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Readonly,
+                contract: TaskContract {
+                    goal_spec: "seatbelt ro".into(),
+                    side_effect_class: SideEffectClass::ReadOnly,
+                    require_mcp_handoff: false,
+                    ..Default::default()
+                },
+                max_epochs: 1,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                seatbelt_profile: zerogrok_proto::SeatbeltProfile::ReadOnly,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec!["-c".into(), format!("echo hacked > '{}'", ro_target.display())],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ro_res = orch.wait_for_slot(&s_ro).await.unwrap();
+        assert_eq!(ro_res.state, SlotStatus::FailedTerminal);
+        assert!(!ro_target.exists(), "ReadOnly Seatbelt must prevent workspace write");
+
+        // 2. WorkspaceWrite Seatbelt allows writing inside `work` and blocks writing to `outside`.
+        let inside_target = work.join("allowed.txt");
+        let outside_target = outside.join("blocked.txt");
+        let (s_ww, _, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-sb-ww".into()),
+                root_run_id: "root-sb-ww".into(),
+                bot_id: "bot-sb".into(),
+                bot_name: "SbBot".into(),
+                agent: "pi".into(),
+                permission_mode: "agent".into(),
+                cwd: work.clone(),
+                isolation: IsolationMode::Shared,
+                contract: TaskContract {
+                    goal_spec: "seatbelt workspace write".into(),
+                    side_effect_class: SideEffectClass::Idempotent,
+                    require_mcp_handoff: false,
+                    ..Default::default()
+                },
+                max_epochs: 1,
+                transport_timeout_ms: 10_000,
+                semantic_timeout_ms: 10_000,
+                seatbelt_profile: zerogrok_proto::SeatbeltProfile::WorkspaceWrite,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        format!(
+                            "echo inside > '{}' && (echo out > '{}' 2>/dev/null && exit 9 || echo '{{\"status\":\"done\",\"summary\":\"ok\",\"artifacts\":[],\"evidence\":[\"seatbelt\"]}}')",
+                            inside_target.display(),
+                            outside_target.display()
+                        ),
+                    ],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ww_res = orch.wait_for_slot(&s_ww).await.unwrap();
+        assert_eq!(ww_res.state, SlotStatus::Completed);
+        assert!(inside_target.exists(), "WorkspaceWrite Seatbelt must allow inside write");
+        assert!(!outside_target.exists(), "WorkspaceWrite Seatbelt must block outside write");
+
+        let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

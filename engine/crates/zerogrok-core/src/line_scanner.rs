@@ -243,6 +243,7 @@ fn extract_agy_usage(usage_obj: &Map<String, Value>) -> TokenUsage {
     TokenUsage {
         input_tokens: input,
         output_tokens: output + thinking,
+        thinking_tokens: (thinking > 0).then_some(thinking),
         cache_read_tokens: cache_read,
         cache_write_tokens: None,
         total_tokens: total,
@@ -253,6 +254,7 @@ fn has_measured_usage(u: &TokenUsage) -> bool {
     u.input_tokens > 0
         || u.output_tokens > 0
         || u.total_tokens > 0
+        || u.thinking_tokens.unwrap_or(0) > 0
         || u.cache_read_tokens.unwrap_or(0) > 0
         || u.cache_write_tokens.unwrap_or(0) > 0
 }
@@ -278,6 +280,14 @@ impl TelemetryAccumulator {
                 semantic_progress: false,
             };
         };
+        if obj.get("isReplay").and_then(|v| v.as_bool()) == Some(true)
+            || obj.get("replay").and_then(|v| v.as_bool()) == Some(true)
+        {
+            return ParsedLineOutcome {
+                tool_event: None,
+                semantic_progress: false,
+            };
+        }
         let event_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
         if event_type == "oversized_line_dropped" {
@@ -479,8 +489,8 @@ impl TelemetryAccumulator {
                         input_tokens: input,
                         output_tokens: output,
                         cache_read_tokens: cached,
-                        cache_write_tokens: None,
                         total_tokens: total,
+                        ..Default::default()
                     });
                 }
             }
@@ -617,6 +627,7 @@ impl TelemetryAccumulator {
                         cache_read_tokens: cache_read,
                         cache_write_tokens: cache_write,
                         total_tokens: total,
+                        ..Default::default()
                     });
                 }
             }
@@ -976,6 +987,7 @@ impl TelemetryAccumulator {
                         cache_read_tokens: cache_read,
                         cache_write_tokens: cache_write,
                         total_tokens: total,
+                        ..Default::default()
                     });
                 }
             }
@@ -1005,6 +1017,7 @@ impl TelemetryAccumulator {
                     cache_read_tokens: cache_read,
                     cache_write_tokens: cache_write,
                     total_tokens: total,
+                    ..Default::default()
                 };
                 if has_measured_usage(&next_usage) || self.telemetry.usage.is_none() {
                     self.usage_authoritative = true;
@@ -1141,11 +1154,138 @@ impl TelemetryAccumulator {
                         self.add_usage(TokenUsage {
                             input_tokens: input,
                             output_tokens: output + reasoning,
+                            thinking_tokens: (reasoning > 0).then_some(reasoning),
                             cache_read_tokens: cache_read,
                             cache_write_tokens: cache_write,
                             total_tokens: total,
                         });
                     }
+                }
+            }
+            return ParsedLineOutcome {
+                tool_event: None,
+                semantic_progress: true,
+            };
+        }
+
+        // ZeroGrok ACP runner normalized events
+        if event_type == "acp_session" {
+            if self.native_session_id.is_none() {
+                if let Some(sid) = obj
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| crate::native_bin::is_valid_session_id(s))
+                {
+                    self.native_session_id = Some(sid.to_string());
+                }
+            }
+            if let Some(m) = obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                self.telemetry.model = Some(m.to_string());
+            }
+            return ParsedLineOutcome {
+                tool_event: None,
+                semantic_progress: true,
+            };
+        }
+
+        if event_type == "acp_text" || event_type == "acp_thought" {
+            return ParsedLineOutcome {
+                tool_event: None,
+                semantic_progress: true,
+            };
+        }
+
+        if event_type == "acp_tool_start" {
+            let call_id = obj
+                .get("callId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    self.anon_counter += 1;
+                    format!("acp-{}", self.anon_counter)
+                });
+            let tool_name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tool")
+                .to_string();
+            if self.seen_tools.insert(call_id) {
+                self.telemetry.total_tool_calls += 1;
+                *self.telemetry.tool_counts.entry(tool_name).or_insert(0) += 1;
+            }
+            return ParsedLineOutcome {
+                tool_event: None,
+                semantic_progress: true,
+            };
+        }
+
+        if event_type == "acp_tool_end" {
+            let call_id = obj
+                .get("callId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    self.anon_counter += 1;
+                    format!("acp-{}", self.anon_counter)
+                });
+            let tool_name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tool")
+                .to_string();
+            if self.seen_tools.insert(call_id) {
+                self.telemetry.total_tool_calls += 1;
+                *self
+                    .telemetry
+                    .tool_counts
+                    .entry(tool_name.clone())
+                    .or_insert(0) += 1;
+            }
+            let is_err = obj.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+            return ParsedLineOutcome {
+                tool_event: Some(ParsedToolEvent {
+                    tool_name,
+                    args_canonical: String::new(),
+                    is_error: is_err,
+                    error_sig: if is_err { "acp_tool_error".to_string() } else { String::new() },
+                }),
+                semantic_progress: !is_err,
+            };
+        }
+
+        if event_type == "acp_usage" || event_type == "acp_result" {
+            if event_type == "acp_result" {
+                if let Some(sid) = obj.get("sessionId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    self.bump_step_unique(&format!("acp-turn:{sid}"));
+                } else {
+                    self.telemetry.steps += 1;
+                }
+            }
+            if let Some(u_obj) = obj.get("usage").and_then(|v| v.as_object()) {
+                let input = json_u64(u_obj.get("inputTokens")).unwrap_or(0);
+                let output = json_u64(u_obj.get("outputTokens")).unwrap_or(0);
+                let thinking = json_u64(u_obj.get("thinkingTokens")).unwrap_or(0);
+                let cache_read = json_u64(u_obj.get("cacheReadTokens")).filter(|c| *c > 0);
+                let total = json_u64(u_obj.get("totalTokens")).unwrap_or(input + output);
+                let next_usage = TokenUsage {
+                    input_tokens: input,
+                    output_tokens: output,
+                    thinking_tokens: (thinking > 0).then_some(thinking),
+                    cache_read_tokens: cache_read,
+                    cache_write_tokens: None,
+                    total_tokens: total,
+                };
+                if event_type == "acp_result" {
+                    if has_measured_usage(&next_usage) || self.telemetry.usage.is_none() {
+                        self.usage_authoritative = true;
+                        self.telemetry.usage = Some(next_usage);
+                    }
+                } else if has_measured_usage(&next_usage) && !self.usage_authoritative {
+                    self.telemetry.usage = Some(next_usage);
                 }
             }
             return ParsedLineOutcome {
@@ -1171,6 +1311,9 @@ impl TelemetryAccumulator {
         cur.input_tokens += delta.input_tokens;
         cur.output_tokens += delta.output_tokens;
         cur.total_tokens += delta.total_tokens;
+        if let Some(t) = delta.thinking_tokens {
+            cur.thinking_tokens = Some(cur.thinking_tokens.unwrap_or(0) + t);
+        }
         if let Some(c) = delta.cache_read_tokens {
             cur.cache_read_tokens = Some(cur.cache_read_tokens.unwrap_or(0) + c);
         }
@@ -1286,5 +1429,34 @@ mod tests {
                 assert!(matches!(tripped, Some(zerogrok_proto::GuardrailTrip::ThrashDetected { .. })));
             }
         }
+    }
+
+    #[test]
+    fn parses_acp_events_thinking_tokens_is_replay_and_unicode_line_separators() {
+        let mut acc = TelemetryAccumulator::default();
+        // Historical replay frame must be ignored.
+        let replay = acc.ingest_line(r#"{"type":"acp_tool_start","callId":"old1","name":"write","isReplay":true}"#);
+        assert!(!replay.semantic_progress);
+        assert_eq!(acc.telemetry.total_tool_calls, 0);
+
+        assert!(acc.ingest_line(r#"{"type":"acp_session","sessionId":"sess-acp-1","model":"gemini-4-neon-high"}"#).semantic_progress);
+        assert_eq!(acc.native_session_id.as_deref(), Some("sess-acp-1"));
+        assert_eq!(acc.telemetry.model.as_deref(), Some("gemini-4-neon-high"));
+
+        assert!(acc.ingest_line(r#"{"type":"acp_tool_start","callId":"t1","name":"read_file","kind":"read"}"#).semantic_progress);
+        assert!(acc.ingest_line(r#"{"type":"acp_tool_end","callId":"t1","name":"read_file","isError":false}"#).semantic_progress);
+        assert!(acc.ingest_line(r#"{"type":"acp_result","sessionId":"sess-acp-1","usage":{"inputTokens":100,"outputTokens":80,"thinkingTokens":30,"cacheReadTokens":60,"totalTokens":180}}"#).semantic_progress);
+        let usage = acc.telemetry.usage.as_ref().unwrap();
+        assert_eq!(usage.thinking_tokens, Some(30));
+        assert_eq!(usage.cache_read_tokens, Some(60));
+        assert_eq!(usage.total_tokens, 180);
+
+        // ByteLineScanner must split strictly on `\n` and keep U+2028/U+2029 inside JSON intact.
+        let mut scanner = ByteLineScanner::new(64 * 1024);
+        let mut lines = Vec::new();
+        let payload = "{\"type\":\"acp_text\",\"text\":\"a\u{2028}b\u{2029}c\"}\n".as_bytes();
+        scanner.push(payload, |l| lines.push(l.to_string()));
+        assert_eq!(lines.len(), 1);
+        assert!(serde_json::from_str::<Value>(&lines[0]).is_ok());
     }
 }

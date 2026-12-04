@@ -235,6 +235,7 @@ async fn run_benchmark_inner(
                 objective_gates: vec![],
                 required_output_fields: vec![],
                 require_mcp_handoff: false,
+                ..Default::default()
             },
             depends_on_slots: vec![],
             supervision: SupervisionStrategy::OneForOne,
@@ -250,7 +251,9 @@ async fn run_benchmark_inner(
                 resume_cmd: None,
                 resume_args: vec![],
                 resume_stdin_prompt: None,
+                ..Default::default()
             },
+                ..Default::default()
         })
         .unwrap(),
     )
@@ -308,6 +311,7 @@ async fn run_benchmark_inner(
                 ],
                 required_output_fields: vec![],
                 require_mcp_handoff: false,
+                ..Default::default()
             },
             depends_on_slots: vec![],
             supervision: SupervisionStrategy::OneForOne,
@@ -329,7 +333,9 @@ async fn run_benchmark_inner(
                 resume_cmd: None,
                 resume_args: vec![],
                 resume_stdin_prompt: None,
+                ..Default::default()
             },
+                ..Default::default()
         })
         .unwrap(),
     )
@@ -365,6 +371,7 @@ async fn run_benchmark_inner(
                 }],
                 required_output_fields: vec![],
                 require_mcp_handoff: false,
+                ..Default::default()
             },
             depends_on_slots: vec!["slot-ui-a".into()],
             supervision: SupervisionStrategy::RestForOne,
@@ -380,7 +387,9 @@ async fn run_benchmark_inner(
                 resume_cmd: None,
                 resume_args: vec![],
                 resume_stdin_prompt: None,
+                ..Default::default()
             },
+                ..Default::default()
         })
         .unwrap(),
     )
@@ -453,6 +462,7 @@ async fn run_benchmark_inner(
                 resume_cmd: None,
                 resume_args: vec![],
                 resume_stdin_prompt: None,
+                ..Default::default()
             },
             reason: "bypass upstream after ScopeViolation".into(),
             ..Default::default()
@@ -493,6 +503,7 @@ async fn run_benchmark_inner(
                 resume_cmd: None,
                 resume_args: vec![],
                 resume_stdin_prompt: None,
+                ..Default::default()
             },
             reason: "post-completion RestForOne re-verification check".into(),
             ..Default::default()
@@ -549,6 +560,7 @@ async fn run_benchmark_inner(
                 }],
                 required_output_fields: vec![],
                 require_mcp_handoff: false,
+                ..Default::default()
             },
             depends_on_slots: vec![],
             supervision: SupervisionStrategy::OneForOne,
@@ -567,7 +579,9 @@ async fn run_benchmark_inner(
                     "printf '%s' \"$ZEROGROK_MAILBOX_JSON\" > backend/model_b_resumed.json".into(),
                 ],
                 resume_stdin_prompt: None,
+                ..Default::default()
             },
+                ..Default::default()
         })
         .unwrap(),
     )
@@ -605,6 +619,7 @@ async fn run_benchmark_inner(
                 objective_gates: vec![],
                 required_output_fields: vec![],
                 require_mcp_handoff: false,
+                ..Default::default()
             },
             depends_on_slots: vec![],
             supervision: SupervisionStrategy::OneForOne,
@@ -621,7 +636,9 @@ async fn run_benchmark_inner(
                 resume_cmd: None,
                 resume_args: vec![],
                 resume_stdin_prompt: None,
+                ..Default::default()
             },
+                ..Default::default()
         })
         .unwrap(),
     )

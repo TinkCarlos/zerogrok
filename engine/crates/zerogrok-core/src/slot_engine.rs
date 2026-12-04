@@ -11,9 +11,10 @@ use crate::guardrail::{
 use crate::line_scanner::{ByteLineScanner, TelemetryAccumulator};
 use crate::merge_queue::{MergeOutcome, SerialMergeQueue};
 use crate::sandbox::{
-    capture_manifest, cleanup_sandbox, clone_directory, create_cow_sandbox_from_seed,
-    create_cow_sandbox_with_dir_name, diff_manifest_paths, resolve_cwd_identity,
-    resolve_safe_rel_path, FileSnapshotMeta, SandboxHandle,
+    build_seatbelt_sbpl, capture_manifest, cleanup_sandbox, clone_directory,
+    create_cow_sandbox_from_seed, create_cow_sandbox_with_dir_name, diff_manifest_paths,
+    resolve_cwd_identity, resolve_safe_rel_path, seatbelt_available, FileSnapshotMeta,
+    SandboxHandle,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,15 +30,16 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 use zerogrok_proto::{
     CoordinatorEvent, FencingToken, GuardrailTrip, HandoffEnvelope, IsolationMode, MergeStatus,
-    ObjectiveGate, RunStatus, RunTelemetry, SideEffectClass, SlotStatus, SupervisionStrategy,
-    TaskContract, WorkerExecSpec,
+    ObjectiveGate, RunStatus, RunTelemetry, SeatbeltProfile, SideEffectClass, SlotStatus,
+    SupervisionStrategy, TaskContract, WorkerExecSpec,
 };
 use zerogrok_store::events_repo::{append_coordinator_event_tx, query_coordinator_events};
 use zerogrok_store::runs_repo::{
     enforce_tree_retention_with_slots_tx, finalize_run_tx, get_run, insert_run_tx,
-    is_run_waiting_on_slots, list_runs_by_root, mark_run_waiting_on_slots_tx,
+    is_run_waiting_on_slots, list_runs_by_root, load_kv_state_prefix, mark_run_waiting_on_slots_tx,
     recover_inflight_records_tx, set_run_sandbox_dir, touch_run_activity,
-    update_run_pid_and_session, update_run_telemetry_tx, BotRunRow, NewRunRecord, RetentionOutcome,
+    update_run_pid_and_session, update_run_telemetry_tx, upsert_kv_state_tx, BotRunRow,
+    NewRunRecord, RetentionOutcome,
 };
 use zerogrok_store::slots_repo::{
     append_escalation_mailbox_tx, bind_slot_active_run_tx, cancel_run_and_slot_tx,
@@ -51,7 +53,7 @@ use zerogrok_store::{current_time_ms, DbResult, Store};
 
 const DEFAULT_MAX_RUNS_RETAINED: usize = 500;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSlotRequest {
     pub slot_id: Option<String>,
@@ -78,7 +80,49 @@ pub struct CreateSlotRequest {
     pub semantic_timeout_ms: u64,
     #[serde(default)]
     pub skip_merge: bool,
+    #[serde(default)]
+    pub seatbelt_profile: SeatbeltProfile,
     pub worker: WorkerExecSpec,
+}
+
+fn is_sensitive_env_entry(key: &str, value: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "ZEROGROK_ACP_CONFIG" | "OPENCODE_CONFIG_CONTENT"
+    ) {
+        return true;
+    }
+    if upper.contains("KEY")
+        || upper.contains("TOKEN")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("AUTH")
+        || upper.contains("BEARER")
+        || upper.contains("COOKIE")
+        || upper.contains("PRIVATE")
+    {
+        return true;
+    }
+    let val_lower = value.to_ascii_lowercase();
+    val_lower.contains("bearer ")
+        || val_lower.contains("basic ")
+        || (val_lower.contains("://") && val_lower.contains('@'))
+}
+
+/// Strips credential/token/inline-config env vars before persisting runtime slot specs to SQLite `kv_state`.
+pub fn redact_slot_spec_for_storage(spec: &CreateSlotRequest) -> CreateSlotRequest {
+    let mut redacted = spec.clone();
+    redacted
+        .worker
+        .env
+        .retain(|k, v| !is_sensitive_env_entry(k, v));
+    redacted
+}
+
+fn slot_spec_kv_key(slot_id: &str) -> String {
+    format!("slot_spec:{slot_id}")
 }
 
 fn default_max_epochs() -> u32 {
@@ -109,6 +153,8 @@ pub struct HotSwapRequest {
     pub expected_epoch: Option<u32>,
     #[serde(default)]
     pub inherit_prior_sandbox: Option<bool>,
+    #[serde(default)]
+    pub seatbelt_profile: Option<SeatbeltProfile>,
     pub worker: WorkerExecSpec,
     #[serde(default = "default_reason")]
     pub reason: String,
@@ -181,6 +227,19 @@ impl SlotOrchestrator {
             Ok(())
         });
 
+        let mut hydrated_specs: HashMap<String, CreateSlotRequest> = HashMap::new();
+        let mut hydrated_waiters: HashMap<String, watch::Sender<Option<SlotResolution>>> = HashMap::new();
+        if let Ok(rows) = store.with_conn(|c| load_kv_state_prefix(c, "slot_spec:")) {
+            for (key, value_json) in rows {
+                if let Some(sid) = key.strip_prefix("slot_spec:") {
+                    if let Ok(spec) = serde_json::from_str::<CreateSlotRequest>(&value_json) {
+                        hydrated_specs.insert(sid.to_string(), spec);
+                        hydrated_waiters.insert(sid.to_string(), watch::channel(None).0);
+                    }
+                }
+            }
+        }
+
         let (event_tx, _) = broadcast::channel(512);
         Self {
             store,
@@ -188,8 +247,8 @@ impl SlotOrchestrator {
             sandbox_root: sroot,
             socket_path: None,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
-            slot_specs: Arc::new(Mutex::new(HashMap::new())),
-            slot_waiters: Arc::new(Mutex::new(HashMap::new())),
+            slot_specs: Arc::new(Mutex::new(hydrated_specs)),
+            slot_waiters: Arc::new(Mutex::new(hydrated_waiters)),
             slot_task_locks: Arc::new(Mutex::new(HashMap::new())),
             slot_sandbox_locks: Arc::new(Mutex::new(HashMap::new())),
             preserved_sandboxes: Arc::new(Mutex::new(HashMap::new())),
@@ -370,6 +429,9 @@ impl SlotOrchestrator {
                     },
                 )?;
                 bind_slot_active_run_tx(tx, &sid_db, f, &rid_db, now_ms)?;
+                if let Ok(spec_json) = serde_json::to_string(&redact_slot_spec_for_storage(&req_db)) {
+                    upsert_kv_state_tx(tx, &slot_spec_kv_key(&sid_db), &spec_json, now_ms)?;
+                }
                 Ok(f)
             })
             .await
@@ -423,7 +485,10 @@ impl SlotOrchestrator {
             return Err(format!("slot `{slot_id}` not found"));
         };
 
-        if slot.state == SlotStatus::Completed || slot.state == SlotStatus::FailedTerminal {
+        if matches!(
+            slot.state,
+            SlotStatus::Completed | SlotStatus::FailedRecoverable | SlotStatus::FailedTerminal
+        ) {
             let cached_opt = { rx.borrow().clone() };
             if let Some(cached) = cached_opt {
                 if cached.epoch == slot.current_epoch && cached.state == slot.state {
@@ -817,17 +882,43 @@ impl SlotOrchestrator {
         base_spec.agent = eff_agent;
         base_spec.permission_mode = eff_perm;
         base_spec.contract.goal_spec = eff_task;
+        if let Some(sb) = req.seatbelt_profile {
+            base_spec.seatbelt_profile = sb;
+        }
         base_spec.worker = req.worker;
+        let mut updated_specs_to_persist: Vec<(String, String)> = Vec::new();
         {
             let mut specs = self.slot_specs.lock().unwrap_or_else(|e| e.into_inner());
             specs.insert(req.slot_id.clone(), base_spec.clone());
+            if let Ok(j) = serde_json::to_string(&redact_slot_spec_for_storage(&base_spec)) {
+                updated_specs_to_persist.push((slot_spec_kv_key(&req.slot_id), j));
+            }
             if let Some(ref old_rid) = old_run_id {
-                for spec in specs.values_mut() {
+                for (child_sid, spec) in specs.iter_mut() {
                     if spec.parent_run_id.as_deref() == Some(old_rid.as_str()) {
                         spec.parent_run_id = Some(next_run_id.clone());
+                        if let Ok(j) = serde_json::to_string(&redact_slot_spec_for_storage(spec)) {
+                            updated_specs_to_persist.push((slot_spec_kv_key(child_sid), j));
+                        }
                     }
                 }
             }
+        }
+        if !updated_specs_to_persist.is_empty() {
+            let _ = self
+                .store
+                .with_immediate_tx_blocking(move |tx| -> DbResult<()> {
+                    let ts = current_time_ms();
+                    for (k, v) in updated_specs_to_persist {
+                        upsert_kv_state_tx(tx, &k, &v, ts)?;
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        {
+            let mut waiters = self.slot_waiters.lock().unwrap_or_else(|e| e.into_inner());
+            waiters.entry(req.slot_id.clone()).or_insert_with(|| watch::channel(None).0);
         }
         drop(slot_guard);
 
@@ -1037,16 +1128,35 @@ impl SlotOrchestrator {
             }
         }
         base_spec.worker = worker;
+        let mut updated_specs_to_persist: Vec<(String, String)> = Vec::new();
         {
             let mut specs = self.slot_specs.lock().unwrap_or_else(|e| e.into_inner());
             specs.insert(slot_id.to_string(), base_spec.clone());
+            if let Ok(j) = serde_json::to_string(&redact_slot_spec_for_storage(&base_spec)) {
+                updated_specs_to_persist.push((slot_spec_kv_key(slot_id), j));
+            }
             if let Some(ref old_rid) = old_dep_run_id {
-                for spec in specs.values_mut() {
+                for (child_sid, spec) in specs.iter_mut() {
                     if spec.parent_run_id.as_deref() == Some(old_rid.as_str()) {
                         spec.parent_run_id = Some(next_run_id.clone());
+                        if let Ok(j) = serde_json::to_string(&redact_slot_spec_for_storage(spec)) {
+                            updated_specs_to_persist.push((slot_spec_kv_key(child_sid), j));
+                        }
                     }
                 }
             }
+        }
+        if !updated_specs_to_persist.is_empty() {
+            let _ = self
+                .store
+                .with_immediate_tx_blocking(move |tx| -> DbResult<()> {
+                    let ts = current_time_ms();
+                    for (k, v) in updated_specs_to_persist {
+                        upsert_kv_state_tx(tx, &k, &v, ts)?;
+                    }
+                    Ok(())
+                })
+                .await;
         }
         drop(_guard);
 
@@ -1456,8 +1566,8 @@ impl SlotOrchestrator {
                 }
                 wait_res = self.wait_for_slot(dep) => {
                     let dep_failed_reason = match wait_res {
-                        Ok(res) if res.state == SlotStatus::FailedTerminal => {
-                            Some(format!("upstream dependency `{dep}` failed terminally"))
+                        Ok(res) if res.state != SlotStatus::Completed => {
+                            Some(format!("upstream dependency `{dep}` did not complete (state={:?})", res.state))
                         }
                         Ok(_) => None,
                         Err(e) => Some(format!("upstream dependency `{dep}` wait error: {e}")),
@@ -1770,10 +1880,36 @@ impl SlotOrchestrator {
         let self_bin = std::env::current_exe().ok();
         let isolated_handoff_rel = format!(".zerogrok-handoff-{run_id}.json");
 
-        let mut cmd = Command::new(&resolved_cmd);
-        cmd.args(&req.worker.args)
-            .current_dir(&exec_cwd)
-            .envs(&req.worker.env)
+        let worker_tmp_dirs: Vec<PathBuf> = req
+            .worker
+            .env
+            .get("TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(|v| vec![PathBuf::from(v)])
+            .unwrap_or_default();
+        // Codex uses internal `sandbox_apply` in non-`full` modes, which fails with exit 71 if nested in outer Seatbelt.
+        let use_outer_seatbelt = req.seatbelt_profile != SeatbeltProfile::Off
+            && seatbelt_available()
+            && !(req.agent == "codex" && req.permission_mode != "full");
+        let sbpl_opt = if use_outer_seatbelt {
+            build_seatbelt_sbpl(req.seatbelt_profile, &exec_cwd, &worker_tmp_dirs)
+        } else {
+            None
+        };
+        let mut cmd = if let Some(ref sbpl) = sbpl_opt {
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.arg("-p").arg(sbpl).arg("--").arg(&resolved_cmd).args(&req.worker.args);
+            c
+        } else {
+            let mut c = Command::new(&resolved_cmd);
+            c.args(&req.worker.args);
+            c
+        };
+        cmd.current_dir(&exec_cwd);
+        for key in &req.worker.unset_env {
+            cmd.env_remove(key);
+        }
+        cmd.envs(&req.worker.env)
             .env("ZEROGROK_CHILD_RUN", "1")
             .env("ZEROGROK_RUN_ID", &run_id)
             .env("ZEROGROK_ROOT_RUN_ID", &req.root_run_id)
@@ -1886,6 +2022,9 @@ impl SlotOrchestrator {
         let mut last_shared_ws_sig: Option<u64> = None;
         let mut liveness_tick_counter: u32 = 0;
         let mut last_db_touch_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        let mut last_telemetry_flush_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        let mut last_flushed_tel_sig: (u64, u64, u64) = (0, 0, 0);
+        let mut warned_token_budget = false;
         let mut wd_tick = tokio::time::interval(std::time::Duration::from_millis(200));
         wd_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -2014,6 +2153,50 @@ impl SlotOrchestrator {
                                     }).await;
                                 }
                             }
+                            let cur_tokens = telemetry_acc.telemetry.usage.as_ref().map(|u| u.total_tokens).unwrap_or(0);
+                            if !warned_token_budget {
+                                if let Some(warn_at) = req.contract.token_warning_threshold {
+                                    if warn_at > 0 && cur_tokens >= warn_at {
+                                        warned_token_budget = true;
+                                        self.emit_coordinator_event(
+                                            "TokenBudgetWarning",
+                                            &req.root_run_id,
+                                            &run_id,
+                                            Some(&slot_id),
+                                            &req.bot_id,
+                                            &req.bot_name,
+                                            &format!("Token usage ({cur_tokens}) reached warning threshold ({warn_at})"),
+                                            Some(json!({ "usedTokens": cur_tokens, "warningThreshold": warn_at })),
+                                            false,
+                                        ).await;
+                                    }
+                                }
+                            }
+                            if let Some(max_tokens) = req.contract.max_total_tokens {
+                                if max_tokens > 0 && cur_tokens > max_tokens {
+                                    tripped = Some(GuardrailTrip::TokenBudgetExceeded {
+                                        used_tokens: cur_tokens,
+                                        max_tokens,
+                                    });
+                                    break;
+                                }
+                            }
+                            let cur_sig = (
+                                cur_tokens,
+                                telemetry_acc.telemetry.steps,
+                                telemetry_acc.telemetry.total_tool_calls,
+                            );
+                            if cur_sig != last_flushed_tel_sig
+                                && last_telemetry_flush_at.elapsed() >= std::time::Duration::from_secs(2)
+                            {
+                                last_flushed_tel_sig = cur_sig;
+                                last_telemetry_flush_at = std::time::Instant::now();
+                                let rid_live = run_id.clone();
+                                let tel_live = telemetry_acc.telemetry.clone();
+                                let _ = self.store.with_immediate_tx_blocking(move |tx| {
+                                    update_run_telemetry_tx(tx, &rid_live, &tel_live, None, current_time_ms())
+                                }).await;
+                            }
                             let tripped_now = { trip_rx.borrow().clone() };
                             if let Some(t) = tripped_now {
                                 tripped = Some(t);
@@ -2104,6 +2287,36 @@ impl SlotOrchestrator {
                 &mut plain_output,
             );
         });
+
+        let final_tokens = telemetry_acc.telemetry.usage.as_ref().map(|u| u.total_tokens).unwrap_or(0);
+        if !warned_token_budget {
+            if let Some(warn_at) = req.contract.token_warning_threshold {
+                if warn_at > 0 && final_tokens >= warn_at {
+                    self.emit_coordinator_event(
+                        "TokenBudgetWarning",
+                        &req.root_run_id,
+                        &run_id,
+                        Some(&slot_id),
+                        &req.bot_id,
+                        &req.bot_name,
+                        &format!("Token usage ({final_tokens}) reached warning threshold ({warn_at})"),
+                        Some(json!({ "usedTokens": final_tokens, "warningThreshold": warn_at })),
+                        false,
+                    )
+                    .await;
+                }
+            }
+        }
+        if tripped.is_none() {
+            if let Some(max_tokens) = req.contract.max_total_tokens {
+                if max_tokens > 0 && final_tokens > max_tokens {
+                    tripped = Some(GuardrailTrip::TokenBudgetExceeded {
+                        used_tokens: final_tokens,
+                        max_tokens,
+                    });
+                }
+            }
+        }
 
         if let Some(h) = sentinel_handle {
             h.abort();
@@ -2223,6 +2436,7 @@ impl SlotOrchestrator {
                 match &trip {
                     GuardrailTrip::ScopeViolation { .. } => "ScopeViolation",
                     GuardrailTrip::ThrashDetected { .. } => "ThrashDetected",
+                    GuardrailTrip::TokenBudgetExceeded { .. } => "TokenBudgetExceeded",
                     _ => "RunIntercepted",
                 },
                 &req.root_run_id,

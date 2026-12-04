@@ -149,6 +149,7 @@ mod tests {
             objective_gates: vec![],
             required_output_fields: vec![],
             require_mcp_handoff: true,
+                ..Default::default()
         };
 
         let (fencing_epoch1, fencing_epoch2) = store
@@ -378,6 +379,7 @@ mod tests {
             objective_gates: vec![],
             required_output_fields: vec![],
             require_mcp_handoff: false,
+                ..Default::default()
         };
 
         // 2. Contract require_mcp_handoff=false roundtrip fidelity (SPEC-01) + run_seq increment (SPEC-05).
@@ -641,10 +643,16 @@ mod tests {
                 let ret = runs_repo::enforce_tree_retention_with_slots_tx(tx, 1, Some("run-root-1"))?;
                 assert!(ret.evicted_roots.is_empty(), "must never evict excluded/hot_swapping root");
 
-                // 7. Startup recovery converges non-terminal runs & slots.
+                // 7. Startup recovery converges non-terminal runs & slots (to failed_recoverable),
+                //    and kv_state helpers round-trip cleanly with zero foreign keys.
+                runs_repo::upsert_kv_state_tx(tx, "slot_spec:slot-c2", "{\"ok\":true}", 138)?;
                 let (rec_runs, rec_slots) =
                     runs_repo::recover_inflight_records_tx(tx, RunStatus::Failed, "crash_recovery", 140)?;
-                assert!(rec_slots >= 1);
+                assert!(rec_slots >= 2);
+                let rec_slot = slots_repo::get_slot(tx, "slot-c2")?.expect("recovered slot-c2");
+                assert_eq!(rec_slot.state, zerogrok_proto::SlotStatus::FailedTerminal);
+                let rec_gc = slots_repo::get_slot(tx, "slot-grandchild")?.expect("recovered slot-grandchild");
+                assert_eq!(rec_gc.state, zerogrok_proto::SlotStatus::FailedRecoverable);
                 let _ = rec_runs;
                 Ok(())
             })
