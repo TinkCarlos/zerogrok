@@ -670,6 +670,7 @@ export class ZerogrokdClient {
         }
         return false;
       }
+      if (this.closed) return false;
       this.externalDaemon = true;
       this.actualSocketPath = this.resolveConnectPath();
       this.externalPid = res.pid;
@@ -689,9 +690,11 @@ export class ZerogrokdClient {
 
     this.startPromise = (async () => {
       if (await this.probeExistingDaemon()) return;
+      if (this.closed) throw new Error('ZerogrokdClient is shut down.');
       try {
         await this.spawnDaemon();
       } catch (err) {
+        if (this.closed) throw new Error('ZerogrokdClient is shut down.');
         // Another process may have bound the socket concurrently while we were starting.
         if (await this.probeExistingDaemon()) return;
         throw err;
@@ -703,6 +706,9 @@ export class ZerogrokdClient {
   }
 
   private async spawnDaemon(): Promise<void> {
+    if (this.closed) {
+      throw new Error('ZerogrokdClient is shut down.');
+    }
     mkdirSync(path.dirname(this.socketPath), { recursive: true });
     mkdirSync(path.dirname(this.dbPath), { recursive: true });
     mkdirSync(this.sandboxRoot, { recursive: true });
@@ -1015,6 +1021,8 @@ export class ZerogrokdClient {
       if (this.startPromise) {
         await this.startPromise.catch(() => {});
       }
+      this.externalDaemon = false;
+      this.externalPid = undefined;
       const child = this.proc;
       if (!child || child.exitCode !== null) {
         this.proc = null;

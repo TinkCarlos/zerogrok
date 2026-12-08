@@ -262,13 +262,9 @@ function fetchViaProxy(
         }
         let nextUrl: URL;
         try {
-          nextUrl = new URL(location, targetUrl);
+          nextUrl = resolveSafeRedirectUrl(targetUrl, location);
         } catch (err) {
           reject(err);
-          return;
-        }
-        if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
-          reject(new Error(`Refusing redirect to unsupported protocol: ${nextUrl.protocol}`));
           return;
         }
         const nextMethod = status === 303 && method !== 'GET' && method !== 'HEAD' ? 'GET' : method;
@@ -502,6 +498,22 @@ function readInstalledManifest(pluginRoot: string): { name?: string; version?: s
   }
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const norm = hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  return norm === '127.0.0.1' || norm === 'localhost' || norm === '::1';
+}
+
+export function resolveSafeRedirectUrl(currentUrl: URL, location: string): URL {
+  const nextUrl = new URL(location, currentUrl);
+  if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+    throw new Error(`Refusing redirect to unsupported protocol: ${nextUrl.protocol}`);
+  }
+  if (currentUrl.protocol === 'https:' && nextUrl.protocol === 'http:' && !isLoopbackHostname(nextUrl.hostname)) {
+    throw new Error(`Refusing insecure HTTPS-to-HTTP redirect to ${nextUrl.origin}`);
+  }
+  return nextUrl;
+}
+
 function assertValidTarballUrl(rawUrl: string): URL {
   let parsed: URL;
   try {
@@ -509,11 +521,36 @@ function assertValidTarballUrl(rawUrl: string): URL {
   } catch {
     throw new Error(`Invalid tarball URL: "${rawUrl}"`);
   }
-  const isLocalHttp = parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+  const isLocalHttp = parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
   if (parsed.protocol !== 'https:' && !isLocalHttp) {
     throw new Error(`Refusing non-HTTPS tarball URL: "${rawUrl}"`);
   }
   return parsed;
+}
+
+export async function assertSafeTarArchive(tgzPath: string): Promise<void> {
+  const { stdout: listOut } = await execFileAsync('tar', ['-tzf', tgzPath]);
+  for (const rawLine of listOut.split(/\r?\n/)) {
+    const entry = rawLine.trim();
+    if (!entry) continue;
+    if (entry.startsWith('/')) {
+      throw new Error(`Refusing tarball entry with absolute path: "${entry}"`);
+    }
+    const normalized = entry.replace(/^\.\//, '');
+    const parts = normalized.split('/').filter(Boolean);
+    if (parts.includes('..') || parts[0] !== 'package') {
+      throw new Error(`Refusing unsafe tarball path outside package/: "${entry}"`);
+    }
+  }
+  const { stdout: verbOut } = await execFileAsync('tar', ['-tvzf', tgzPath]);
+  for (const rawLine of verbOut.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const typeChar = line[0];
+    if (typeChar !== '-' && typeChar !== 'd') {
+      throw new Error(`Refusing non-regular tarball entry (symlink/hardlink/special, type=${typeChar}): "${line}"`);
+    }
+  }
 }
 
 function verifyTarballIntegrity(bytes: Buffer, integrity?: string, shasum?: string): void {
@@ -844,6 +881,7 @@ export class PluginUpdater {
           const unpackDir = path.join(extractRoot, 'unpack');
           await mkdir(unpackDir, { recursive: true });
           await writeFile(tgzPath, tgzBytes);
+          await assertSafeTarArchive(tgzPath);
           await execFileAsync('tar', ['-xzf', tgzPath, '-C', unpackDir, '--no-same-owner']);
           const packageDir = path.join(unpackDir, 'package');
           if (!existsSync(packageDir)) {

@@ -458,4 +458,37 @@ describe('PluginUpdater (npm auto-update)', () => {
       await new Promise<void>((resolve) => connectProxy.close(() => resolve()));
     }
   });
+
+  it('blocks HTTPS-to-nonlocal-HTTP redirect downgrades and pre-rejects path traversal / non-regular tar entries', async () => {
+    const { assertSafeTarArchive, resolveSafeRedirectUrl } = await import('../../../src/mcp/updater.ts');
+
+    // 1. HTTPS -> non-local HTTP redirect downgrade must be refused, while HTTPS -> localhost HTTP or HTTPS -> HTTPS is allowed.
+    assert.throws(
+      () => resolveSafeRedirectUrl(new URL('https://registry.npmjs.org/zerogrok/latest'), 'http://evil.example/evil.json'),
+      /HTTPS-to-HTTP/i,
+    );
+    assert.equal(
+      resolveSafeRedirectUrl(new URL('https://registry.npmjs.org/zerogrok/latest'), 'https://cdn.example/pkg.tgz').toString(),
+      'https://cdn.example/pkg.tgz',
+    );
+    assert.equal(
+      resolveSafeRedirectUrl(new URL('https://registry.npmjs.org/zerogrok/latest'), 'http://127.0.0.1:8080/local.tgz').toString(),
+      'http://127.0.0.1:8080/local.tgz',
+    );
+
+    // 2. assertSafeTarArchive rejects symlinks and paths outside package/ before extraction.
+    const symSrc = path.join(tmpDir, 'sym-src/package');
+    await mkdir(symSrc, { recursive: true });
+    await symlink('/etc/passwd', path.join(symSrc, 'leak'));
+    const symTgz = path.join(tmpDir, 'sym-precheck.tgz');
+    execFileSync('tar', ['-czf', symTgz, '-C', path.join(tmpDir, 'sym-src'), 'package']);
+    await assert.rejects(() => assertSafeTarArchive(symTgz), /non-regular|symlink/i);
+
+    const outsideSrc = path.join(tmpDir, 'outside-src/otherpkg');
+    await mkdir(outsideSrc, { recursive: true });
+    await writeFile(path.join(outsideSrc, 'file.txt'), 'hi');
+    const outsideTgz = path.join(tmpDir, 'outside.tgz');
+    execFileSync('tar', ['-czf', outsideTgz, '-C', path.join(tmpDir, 'outside-src'), 'otherpkg']);
+    await assert.rejects(() => assertSafeTarArchive(outsideTgz), /outside package/i);
+  });
 });

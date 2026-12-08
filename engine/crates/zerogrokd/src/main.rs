@@ -3,8 +3,9 @@
 mod bench;
 
 use serde_json::{json, Value};
-use std::fs;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::{UnixListener, UnixStream};
@@ -91,6 +92,25 @@ fn bind_private_uds_listener(
     bind_path: &Path,
     addr_file: Option<&Path>,
 ) -> Result<UnixListener, String> {
+    let lock_path = PathBuf::from(format!("{}.lock", bind_path.to_string_lossy()));
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open UDS bind lock {}: {e}", lock_path.display()))?;
+    loop {
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(format!("failed to lock UDS bind lock {}: {err}", lock_path.display()));
+        }
+    }
+
     if let Ok(meta) = fs::symlink_metadata(bind_path) {
         if !meta.file_type().is_socket() {
             return Err(format!(
@@ -560,5 +580,43 @@ mod tests {
         let id1 = zerogrok_core::line_scanner::cached_current_exe_build_id();
         let id2 = zerogrok_core::line_scanner::cached_current_exe_build_id();
         assert!(id1.is_some() && id1 == id2 && !id1.unwrap().is_empty());
+
+        // 6. Concurrent bind_private_uds_listener on a stale socket serializes via flock: exactly 1 succeeds.
+        let conc_dir = PathBuf::from(format!("/tmp/zg-r-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+        fs::create_dir_all(&conc_dir).unwrap();
+        let conc_sock = conc_dir.join("race.sock");
+        {
+            let _stale = UnixListener::bind(&conc_sock).unwrap();
+        }
+        assert!(conc_sock.exists());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let rt_handle = tokio::runtime::Handle::current();
+        let s1 = conc_sock.clone();
+        let s2 = conc_sock.clone();
+        let b1 = barrier.clone();
+        let b2 = barrier.clone();
+        let rt1 = rt_handle.clone();
+        let rt2 = rt_handle.clone();
+        let h1 = std::thread::spawn(move || {
+            let _g = rt1.enter();
+            b1.wait();
+            bind_private_uds_listener(&s1, None)
+        });
+        let h2 = std::thread::spawn(move || {
+            let _g = rt2.enter();
+            b2.wait();
+            bind_private_uds_listener(&s2, None)
+        });
+        let r1 = h1.join().unwrap();
+        let r2 = h2.join().unwrap();
+        let ok_count = [r1.is_ok(), r2.is_ok()].into_iter().filter(|b| *b).count();
+        assert_eq!(ok_count, 1, "exactly one concurrent binder must succeed while the other sees live listener");
+        let winner = r1.ok().or_else(|| r2.ok()).unwrap();
+        assert!(
+            std::os::unix::net::UnixStream::connect(&conc_sock).is_ok(),
+            "winning listener socket must remain linked and connectable"
+        );
+        drop(winner);
+        let _ = fs::remove_dir_all(&conc_dir);
     }
 }

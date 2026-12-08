@@ -16,6 +16,7 @@ import {
   capRunsForMcpResult,
   createBotMcpServer,
 } from '../../../src/mcp/server.ts';
+import { capMultiModelDispatchResultForMcp } from '../../../src/mcp/tool-results.ts';
 import {
   PERMISSION_MODES,
   type BotDispatchResult,
@@ -138,6 +139,98 @@ describe('M3 MCP UI Resource, Symlink Resolution & Run Payload Cap', () => {
       'utf8',
     );
     assert.ok(tightBytes <= 2048, `Expected fallback cap <= 2048 bytes, got ${tightBytes}`);
+
+    // preserveNodes=true with large handoff/failureReport/telemetry must still obey strict <= maxWireBytes.
+    const preserveInput = Array.from({ length: 6 }, (_, i) => ({
+      ...normalRun,
+      runId: `r-preserve-${i}`,
+      output: 'O'.repeat(2048),
+      handoff: {
+        status: 'done' as const,
+        summary: 'S'.repeat(2048),
+        artifacts: [{ path: 'a.ts', kind: 'file' as const }],
+        evidence: ['E'.repeat(1024)],
+        source: 'mcp_tool' as const,
+      },
+      failureReport: {
+        category: 'worker_crash' as const,
+        reason: 'R'.repeat(1024),
+        attemptEpoch: 1,
+        recoverable: true,
+        recommendedAction: 'hot_swap_same_bot' as const,
+        stepsCompleted: 1,
+        toolCallsTotal: 1,
+        recentActions: ['A'.repeat(512)],
+        touchedFiles: ['F'.repeat(256)],
+      },
+    }));
+    const preserveCapped = capRunsForMcpResult(preserveInput, 4096, true);
+    assert.equal(preserveCapped.length, 6, 'preserveNodes=true must keep all 6 run nodes');
+    const preserveBytes = Buffer.byteLength(
+      JSON.stringify({
+        content: [{ type: 'text', text: JSON.stringify({ runs: preserveCapped }) }],
+        structuredContent: { runs: preserveCapped },
+      }),
+      'utf8',
+    );
+    assert.ok(preserveBytes <= 4096, `preserveNodes=true exceeded 4096B: ${preserveBytes}`);
+
+    // capMultiModelDispatchResultForMcp with large handoff/failureReport/changedFiles must obey <= maxWireBytes.
+    const mmCapped = capMultiModelDispatchResultForMcp(
+      {
+        multiModel: true,
+        multiModelGroupId: 'mm-1',
+        multiModelTaskHash: 'hash-1',
+        botId: 'dual',
+        botName: 'Dual',
+        permissionMode: 'plan',
+        status: 'failed',
+        skipMerge: false,
+        runIds: ['mm-r-0', 'mm-r-1', 'mm-r-2', 'mm-r-3'],
+        summary: { total: 4, running: 0, completed: 0, failed: 4, denied: 0 },
+        output: 'M'.repeat(4096),
+        runs: Array.from({ length: 4 }, (_, i) => ({
+          runId: `mm-r-${i}`,
+          botId: 'dual',
+          agent: 'codex' as const,
+          modelProfileKey: `codex:m${i}`,
+          permissionMode: 'plan' as const,
+          status: 'failed' as const,
+          exitCode: 1,
+          durationMs: 10,
+          output: 'X'.repeat(2048),
+          changedFiles: Array.from({ length: 20 }, (__, j) => `src/long/file/path/${j}.ts`),
+          handoff: {
+            status: 'failed' as const,
+            summary: 'H'.repeat(2048),
+            artifacts: [],
+            evidence: ['V'.repeat(1024)],
+            source: 'mcp_tool' as const,
+          },
+          failureReport: {
+            category: 'worker_crash' as const,
+            reason: 'F'.repeat(1024),
+            attemptEpoch: 1,
+            recoverable: true,
+            recommendedAction: 'hot_swap_same_bot' as const,
+            stepsCompleted: 1,
+            toolCallsTotal: 1,
+            recentActions: ['A'.repeat(512)],
+            touchedFiles: ['T'.repeat(256)],
+          },
+        })),
+      },
+      false,
+      4096,
+    );
+    const mmBytes = Buffer.byteLength(
+      JSON.stringify({
+        content: [{ type: 'text', text: JSON.stringify(mmCapped) }],
+        structuredContent: mmCapped,
+      }),
+      'utf8',
+    );
+    assert.ok(mmBytes <= 4096, `capMultiModelDispatchResultForMcp exceeded 4096B: ${mmBytes}`);
   });
 
   it('keeps bots_run_history and get_bot_runs MCP payloads < 1 MiB for 4x 256 KiB runs', async () => {

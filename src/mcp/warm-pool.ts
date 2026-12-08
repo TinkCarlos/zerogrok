@@ -8,6 +8,7 @@ import { collectCrossProviderScrubEnvKeys } from './env-scrub.ts';
 const DEFAULT_MAX_WARM_WORKERS = 4;
 const DEFAULT_CODEX_IDLE_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_PI_IDLE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_INIT_TIMEOUT_MS = 15_000;
 
 const WARM_SCRUB_BRIDGE_KEYS = [
   'ZEROGROK_PEER_CLI',
@@ -30,6 +31,7 @@ export interface WarmPoolOptions {
   maxWorkers?: number;
   codexIdleTtlMs?: number;
   piIdleTtlMs?: number;
+  initTimeoutMs?: number;
   codexCmd?: string;
   piCmd?: string;
 }
@@ -126,9 +128,11 @@ function buildWarmChildEnv(bot: BotConfig): NodeJS.ProcessEnv {
 export class WarmRpcPool {
   private readonly workers = new Map<string, WarmWorker>();
   private readonly spawningKeys = new Set<string>();
+  private readonly spawningWorkers = new Set<WarmWorker>();
   private readonly maxWorkers: number;
   private readonly codexIdleTtlMs: number;
   private readonly piIdleTtlMs: number;
+  private readonly initTimeoutMs: number;
   private readonly codexCmd?: string;
   private readonly piCmd?: string;
   private disposed = false;
@@ -139,8 +143,22 @@ export class WarmRpcPool {
       opts.codexIdleTtlMs ?? parsePositiveIntEnv(process.env.ZEROGROK_WARM_POOL_IDLE_MS, DEFAULT_CODEX_IDLE_TTL_MS);
     this.piIdleTtlMs =
       opts.piIdleTtlMs ?? parsePositiveIntEnv(process.env.ZEROGROK_WARM_POOL_IDLE_MS, DEFAULT_PI_IDLE_TTL_MS);
+    this.initTimeoutMs =
+      opts.initTimeoutMs ?? parsePositiveIntEnv(process.env.ZEROGROK_WARM_POOL_INIT_TIMEOUT_MS, DEFAULT_INIT_TIMEOUT_MS);
     this.codexCmd = opts.codexCmd;
     this.piCmd = opts.piCmd;
+  }
+
+  private static hasUnsupportedWarmConfig(bot: BotConfig): boolean {
+    if (bot.cliCommand?.trim()) return true;
+    if (bot.extraArgs?.some((a) => a.trim().length > 0)) return true;
+    if (
+      bot.agent === 'codex' &&
+      Boolean(bot.reasoningEffort?.trim() || bot.contextWindow?.trim() || bot.speedMode?.trim())
+    ) {
+      return true;
+    }
+    return false;
   }
 
   static poolKey(bot: BotConfig, cwd: string): string {
@@ -167,6 +185,7 @@ export class WarmRpcPool {
     const enabled = bot.warmPool === true || process.env.ZEROGROK_WARM_POOL === '1';
     if (!enabled) return false;
     if (opts.useZerogrokd || opts.hasMcpBridge) return false;
+    if (WarmRpcPool.hasUnsupportedWarmConfig(bot)) return false;
     if (bot.agent === 'codex') return true;
     // Pi warm RPC workers only run in agent/full; chat/plan/ask always require one-shot pi-ask-guard enforcement.
     if (bot.agent === 'pi') return bot.permissionMode === 'agent' || bot.permissionMode === 'full';
@@ -194,25 +213,33 @@ export class WarmRpcPool {
     worker.idleTimer.unref();
   }
 
-  private evictWorker(key: string, expectedWorker?: WarmWorker): void {
-    const w = this.workers.get(key);
-    if (!w || (expectedWorker && w !== expectedWorker)) return;
-    this.workers.delete(key);
-    w.closed = true;
-    if (w.idleTimer) clearTimeout(w.idleTimer);
+  private terminateWorker(worker: WarmWorker): void {
+    worker.closed = true;
+    if (worker.idleTimer) clearTimeout(worker.idleTimer);
+    for (const p of worker.pending.values()) {
+      p.reject(new Error(`Warm ${worker.agent} worker disposed`));
+    }
+    worker.pending.clear();
     try {
-      w.child.kill('SIGTERM');
+      worker.child.kill('SIGTERM');
     } catch {
       // Ignore dead worker.
     }
     const killTimer = setTimeout(() => {
       try {
-        w.child.kill('SIGKILL');
+        worker.child.kill('SIGKILL');
       } catch {
         // Ignore dead worker.
       }
     }, 300);
     killTimer.unref();
+  }
+
+  private evictWorker(key: string, expectedWorker?: WarmWorker): void {
+    const w = this.workers.get(key);
+    if (!w || (expectedWorker && w !== expectedWorker)) return;
+    this.workers.delete(key);
+    this.terminateWorker(w);
   }
 
   private ensureCapacityForNewWorker(): boolean {
@@ -473,51 +500,58 @@ export class WarmRpcPool {
         closed: false,
         lastUsedAt: Date.now(),
       };
+      this.spawningWorkers.add(worker);
       this.attachStdout(worker);
 
+      let initTimer: NodeJS.Timeout | undefined;
       try {
-        if (isCodex) {
-          await this.sendCodexRequest(worker, 'initialize', {
-            clientInfo: { name: 'zerogrok-warm-pool', version: '0.1.0' },
-            capabilities: {},
-          });
-          const sandbox =
-            bot.permissionMode === 'full'
-              ? 'danger-full-access'
-              : bot.permissionMode === 'agent'
-                ? 'workspace-write'
-                : 'read-only';
-          const approvalPolicy = bot.permissionMode === 'full' ? 'never' : 'on-request';
-          const threadResp = await this.sendCodexRequest(worker, 'thread/start', {
-            cwd,
-            ...(bot.model?.trim() ? { model: bot.model.trim() } : {}),
-            approvalPolicy,
-            sandbox,
-          });
-          const threadObj = isRecord(threadResp) && isRecord(threadResp.thread) ? threadResp.thread : threadResp;
-          if (isRecord(threadObj) && typeof threadObj.id === 'string') {
-            worker.threadId = threadObj.id;
+        const initHandshake = (async () => {
+          if (isCodex) {
+            await this.sendCodexRequest(worker, 'initialize', {
+              clientInfo: { name: 'zerogrok-warm-pool', version: '0.1.0' },
+              capabilities: {},
+            });
+            const sandbox =
+              bot.permissionMode === 'full'
+                ? 'danger-full-access'
+                : bot.permissionMode === 'agent'
+                  ? 'workspace-write'
+                  : 'read-only';
+            const approvalPolicy = bot.permissionMode === 'full' ? 'never' : 'on-request';
+            const threadResp = await this.sendCodexRequest(worker, 'thread/start', {
+              cwd,
+              ...(bot.model?.trim() ? { model: bot.model.trim() } : {}),
+              approvalPolicy,
+              sandbox,
+            });
+            const threadObj = isRecord(threadResp) && isRecord(threadResp.thread) ? threadResp.thread : threadResp;
+            if (isRecord(threadObj) && typeof threadObj.id === 'string') {
+              worker.threadId = threadObj.id;
+            }
+          } else {
+            await this.sendPiCommand(worker, { type: 'get_state' });
           }
-        } else {
-          await this.sendPiCommand(worker, { type: 'get_state' });
-        }
+        })();
+        await Promise.race([
+          initHandshake,
+          new Promise<never>((_, reject) => {
+            initTimer = setTimeout(() => {
+              reject(new Error(`Warm ${worker.agent} handshake timed out after ${this.initTimeoutMs}ms`));
+            }, this.initTimeoutMs);
+            initTimer.unref();
+          }),
+        ]);
       } catch (err) {
-        worker.closed = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // Ignore.
-        }
+        this.terminateWorker(worker);
+        if (this.disposed) return null;
         throw err;
+      } finally {
+        if (initTimer) clearTimeout(initTimer);
+        this.spawningWorkers.delete(worker);
       }
 
       if (this.disposed) {
-        worker.closed = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // Ignore.
-        }
+        this.terminateWorker(worker);
         return null;
       }
 
@@ -547,6 +581,7 @@ export class WarmRpcPool {
     },
   ): Promise<CommandResult | null> {
     if (this.disposed || (bot.agent !== 'codex' && bot.agent !== 'pi')) return null;
+    if (WarmRpcPool.hasUnsupportedWarmConfig(bot)) return null;
     if (bot.agent === 'pi' && bot.permissionMode !== 'agent' && bot.permissionMode !== 'full') {
       return null;
     }
@@ -675,5 +710,9 @@ export class WarmRpcPool {
     for (const key of Array.from(this.workers.keys())) {
       this.evictWorker(key);
     }
+    for (const worker of Array.from(this.spawningWorkers)) {
+      this.terminateWorker(worker);
+    }
+    this.spawningWorkers.clear();
   }
 }

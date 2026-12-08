@@ -288,4 +288,64 @@ rl.on('line', (line) => {
     assert.match(res3?.stderr ?? '', /aborted/i);
     assert.equal(pool.size(), 0, 'pre-aborted turn must settle and evict worker without hanging');
   });
+
+  it('excludes unsupported cliCommand/extraArgs/Codex tuning and terminates spawning worker on disposeAll during handshake', async (t) => {
+    assert.equal(
+      WarmRpcPool.isEligible(makeBot('codex', { cliCommand: '/custom/codex' }), { hasMcpBridge: false, useZerogrokd: false }),
+      false,
+    );
+    assert.equal(
+      WarmRpcPool.isEligible(makeBot('pi', { permissionMode: 'agent', extraArgs: ['--thinking', 'low'] }), { hasMcpBridge: false, useZerogrokd: false }),
+      false,
+    );
+    assert.equal(
+      WarmRpcPool.isEligible(makeBot('codex', { reasoningEffort: 'high' }), { hasMcpBridge: false, useZerogrokd: false }),
+      false,
+    );
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-warm-dispose-'));
+    t.after(async () => rm(tmpDir, { recursive: true, force: true }));
+    const pidFile = path.join(tmpDir, 'child.pid');
+    const mockStalledCodex = path.join(tmpDir, 'mock-codex-hang');
+    await writeFile(
+      mockStalledCodex,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');
+setInterval(() => {}, 1000);
+`,
+      { mode: 0o755 },
+    );
+
+    const pool = new WarmRpcPool({ codexCmd: mockStalledCodex, initTimeoutMs: 5_000 });
+    const turnP = pool.executeTurn(makeBot('codex'), { task: 'hang init', cwd: tmpDir });
+    let childPid = 0;
+    for (let i = 0; i < 40; i += 1) {
+      try {
+        childPid = Number((await import('node:fs/promises').then((m) => m.readFile(pidFile, 'utf8'))).trim());
+        if (childPid > 0) break;
+      } catch {
+        // retry
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(childPid > 0, 'child must have spawned before disposeAll');
+
+    pool.disposeAll();
+    const turnRes = await turnP;
+    assert.equal(turnRes, null, 'disposeAll during handshake must settle executeTurn as null');
+    assert.equal(pool.size(), 0);
+
+    let alive = true;
+    for (let i = 0; i < 30; i += 1) {
+      try {
+        process.kill(childPid, 0);
+        await new Promise((r) => setTimeout(r, 20));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    assert.equal(alive, false, 'spawning child process must be killed by disposeAll');
+  });
 });

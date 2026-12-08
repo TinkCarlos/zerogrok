@@ -2018,12 +2018,18 @@ impl SlotOrchestrator {
             })
             .await;
 
-        if let Some(ref prompt) = req.worker.stdin_prompt {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(prompt.as_bytes()).await;
-                let _ = stdin.shutdown().await;
-            }
-        }
+        // Write stdin asynchronously so large prompts (> pipe buffer) cannot block DualLivenessWatchdog or stdout/stderr draining.
+        let stdin_task = if let Some(ref prompt) = req.worker.stdin_prompt {
+            child.stdin.take().map(|mut stdin| {
+                let bytes = prompt.as_bytes().to_vec();
+                tokio::spawn(async move {
+                    let _ = stdin.write_all(&bytes).await;
+                    let _ = stdin.shutdown().await;
+                })
+            })
+        } else {
+            None
+        };
 
         let mut stdout = child.stdout.take();
         let mut stderr = child.stderr.take();
@@ -2349,6 +2355,9 @@ impl SlotOrchestrator {
             }
         }
 
+        if let Some(h) = stdin_task {
+            h.abort();
+        }
         if let Some(h) = sentinel_handle {
             h.abort();
         }

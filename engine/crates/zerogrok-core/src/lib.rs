@@ -3407,4 +3407,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn large_stdin_prompt_does_not_block_transport_watchdog() {
+        let tmp = make_temp_dir("zg-large-stdin-wd");
+        let work = tmp.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let orch = SlotOrchestrator::new(store, tmp.join("sandboxes"));
+
+        // 256 KiB exceeds OS pipe buffer (~64 KiB); child ignores stdin and sleeps, so watchdog must trip cleanly.
+        let huge_prompt = "X".repeat(256 * 1024);
+        let (sid, _rid, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                slot_id: Some("slot-big-stdin".into()),
+                root_run_id: "root-big-stdin".into(),
+                bot_id: "stdin-bot".into(),
+                bot_name: "Stdin Bot".into(),
+                agent: "codex".into(),
+                permission_mode: "full".into(),
+                cwd: work,
+                isolation: IsolationMode::Readonly,
+                contract: TaskContract {
+                    contract_version: 1,
+                    goal_spec: "stdin".into(),
+                    side_effect_class: SideEffectClass::ReadOnly,
+                    ..Default::default()
+                },
+                max_epochs: 1,
+                transport_timeout_ms: 150,
+                semantic_timeout_ms: 5_000,
+                seatbelt_profile: zerogrok_proto::SeatbeltProfile::Off,
+                worker: WorkerExecSpec {
+                    cmd: "/bin/sh".into(),
+                    args: vec!["-c".into(), "sleep 10".into()],
+                    stdin_prompt: Some(huge_prompt),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            orch.wait_for_slot(&sid),
+        )
+        .await
+        .expect("watchdog must trip promptly instead of blocking in stdin.write_all")
+        .unwrap();
+        assert_eq!(res.state, SlotStatus::FailedTerminal);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

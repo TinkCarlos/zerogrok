@@ -4736,4 +4736,47 @@ describe('BotRouter & AdapterRegistry', () => {
     const cancelledEp2 = await store.getRun(swapAsync.newRunId);
     assert.equal(cancelledEp2?.status, 'cancelled', 'explicit cancel must not be overwritten to completed');
   });
+
+  it('ZerogrokdClient shutdown() during ensureStarted() prevents spawnDaemon and clears externalDaemon', async (t) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-zg-client-race-'));
+    t.after(async () => rm(tmpDir, { recursive: true, force: true }));
+
+    const { ZerogrokdClient } = await import('../../../src/mcp/zerogrokd-client.ts');
+    const client = new ZerogrokdClient({ binaryPath: '/nonexistent/zerogrokd', dataDir: tmpDir });
+    let releaseProbe!: () => void;
+    let enteredProbe!: () => void;
+    const probeEntered = new Promise<void>((r) => { enteredProbe = r; });
+    const probeGate = new Promise<void>((r) => { releaseProbe = r; });
+    let spawnCalled = false;
+
+    const clientInternals = client as unknown as {
+      closed: boolean;
+      externalDaemon: boolean;
+      probeExistingDaemon: () => Promise<boolean>;
+      spawnDaemon: () => Promise<void>;
+    };
+    clientInternals.probeExistingDaemon = async () => {
+      enteredProbe();
+      await probeGate;
+      if (!clientInternals.closed) {
+        clientInternals.externalDaemon = true;
+        return true;
+      }
+      return false;
+    };
+    clientInternals.spawnDaemon = async () => {
+      spawnCalled = true;
+    };
+
+    const startP = client.ensureStarted();
+    await probeEntered;
+    const shutP = client.shutdown();
+    releaseProbe();
+    await Promise.all([
+      startP.catch(() => {}),
+      shutP,
+    ]);
+    assert.equal(spawnCalled, false, 'shutdown during probe must not call spawnDaemon');
+    assert.equal(client.isRunning, false, 'client.isRunning must remain false after shutdown');
+  });
 });
