@@ -188,15 +188,15 @@ export class WarmRpcPool {
     const ttl = this.idleTtlFor(worker.agent);
     worker.idleTimer = setTimeout(() => {
       if (!worker.busy && !worker.closed) {
-        this.evictWorker(worker.key);
+        this.evictWorker(worker.key, worker);
       }
     }, ttl);
     worker.idleTimer.unref();
   }
 
-  private evictWorker(key: string): void {
+  private evictWorker(key: string, expectedWorker?: WarmWorker): void {
     const w = this.workers.get(key);
-    if (!w) return;
+    if (!w || (expectedWorker && w !== expectedWorker)) return;
     this.workers.delete(key);
     w.closed = true;
     if (w.idleTimer) clearTimeout(w.idleTimer);
@@ -579,6 +579,7 @@ export class WarmRpcPool {
         signal: req.signal,
       };
       turn.abortHandler = () => {
+        if (worker!.activeTurn !== turn) return;
         if (worker!.agent === 'codex' && worker!.threadId && turn.turnId) {
           void this.sendCodexRequest(worker!, 'turn/interrupt', {
             threadId: worker!.threadId,
@@ -589,7 +590,7 @@ export class WarmRpcPool {
         }
         worker!.activeTurn = undefined;
         worker!.busy = false;
-        this.evictWorker(worker!.key);
+        this.evictWorker(worker!.key, worker!);
         resolve({
           exitCode: null,
           stdout: turn.stdoutLines.join('\n'),
@@ -597,6 +598,7 @@ export class WarmRpcPool {
           timedOut: false,
         });
       };
+      worker!.activeTurn = turn;
       if (req.signal) {
         if (req.signal.aborted) {
           turn.abortHandler();
@@ -604,8 +606,6 @@ export class WarmRpcPool {
         }
         req.signal.addEventListener('abort', turn.abortHandler, { once: true });
       }
-
-      worker!.activeTurn = turn;
       if (worker!.agent === 'codex') {
         void this.sendCodexRequest(worker!, 'turn/start', {
           threadId: worker!.threadId,
@@ -617,10 +617,13 @@ export class WarmRpcPool {
             }
           })
           .catch((err) => {
+            if (turn.signal && turn.abortHandler) {
+              turn.signal.removeEventListener('abort', turn.abortHandler);
+            }
             if (worker!.activeTurn === turn) {
               worker!.activeTurn = undefined;
               worker!.busy = false;
-              this.evictWorker(worker!.key);
+              this.evictWorker(worker!.key, worker!);
               resolve({
                 exitCode: 1,
                 stdout: turn.stdoutLines.join('\n'),
@@ -631,10 +634,13 @@ export class WarmRpcPool {
           });
       } else {
         void this.sendPiCommand(worker!, { type: 'prompt', message: prompt }).catch((err) => {
+          if (turn.signal && turn.abortHandler) {
+            turn.signal.removeEventListener('abort', turn.abortHandler);
+          }
           if (worker!.activeTurn === turn) {
             worker!.activeTurn = undefined;
             worker!.busy = false;
-            this.evictWorker(worker!.key);
+            this.evictWorker(worker!.key, worker!);
             resolve({
               exitCode: 1,
               stdout: turn.stdoutLines.join('\n'),

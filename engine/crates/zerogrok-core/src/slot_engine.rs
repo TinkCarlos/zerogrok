@@ -1940,6 +1940,34 @@ impl SlotOrchestrator {
             });
         }
 
+        let pre_spawn_trip = trip_rx.borrow().clone();
+        if let Some(trip) = pre_spawn_trip {
+            if let Some(h) = sentinel_handle {
+                h.abort();
+            }
+            if let Some(ref sb) = sandbox_opt {
+                cleanup_sandbox(&sb.sandbox_dir);
+            }
+            if let Some(ref bs) = base_copy_dir {
+                cleanup_sandbox(bs);
+            }
+            self.active_runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
+            if matches!(trip, GuardrailTrip::CoordinatorKill { .. }) {
+                return;
+            }
+            self.fail_attempt(
+                &slot_id,
+                &run_id,
+                fencing,
+                &req,
+                format!("tripped before spawn: {trip:?}"),
+                None,
+                Vec::new(),
+            )
+            .await;
+            return;
+        }
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {

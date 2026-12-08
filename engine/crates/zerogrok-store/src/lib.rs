@@ -653,6 +653,65 @@ mod tests {
                 assert_eq!(rec_slot.state, zerogrok_proto::SlotStatus::FailedTerminal);
                 let rec_gc = slots_repo::get_slot(tx, "slot-grandchild")?.expect("recovered slot-grandchild");
                 assert_eq!(rec_gc.state, zerogrok_proto::SlotStatus::FailedRecoverable);
+
+                // 8. mark_slot_running_tx must reject settled slots, mismatched active_run_id, and non-running bot_runs.
+                let fencing_settled = rec_gc.fencing_token();
+                assert!(
+                    slots_repo::mark_slot_running_tx(tx, "slot-grandchild", fencing_settled, "run-gc-1", 145).is_err(),
+                    "mark_slot_running_tx must reject FailedRecoverable/settled slot even with matching fencing token"
+                );
+                let after_settled = slots_repo::get_slot(tx, "slot-grandchild")?.unwrap();
+                assert_eq!(after_settled.state, zerogrok_proto::SlotStatus::FailedRecoverable);
+
+                // Active slot with cancelled bot_run or mismatched active_run_id must also be rejected.
+                tx.execute(
+                    "INSERT INTO task_slots (
+                        slot_id, root_run_id, parent_run_id, parent_slot_id, bot_id, task_prompt,
+                        contract_version, current_epoch, max_epochs, depends_on_slots_json,
+                        supervision_strategy, state, active_run_id, resolved_handoff_json,
+                        created_at_ms, updated_at_ms
+                     ) VALUES (
+                        'slot-guard', 'run-root-1', NULL, NULL, 'b', 't',
+                        1, 1, 3, '[]', 'one_for_one', 'pending', 'run-guard-1', NULL, 146, 146
+                     )",
+                    [],
+                )?;
+                runs_repo::insert_run_tx(
+                    tx,
+                    &runs_repo::NewRunRecord {
+                        run_id: "run-guard-1".into(),
+                        bot_id: "b".into(),
+                        bot_name: "B".into(),
+                        agent: "codex".into(),
+                        permission_mode: "plan".into(),
+                        cwd: "/tmp".into(),
+                        canonical_cwd: Some("/tmp".into()),
+                        cwd_identity: None,
+                        sandbox_dir: None,
+                        isolation_mode: IsolationMode::Cow,
+                        task: "t".into(),
+                        parent_run_id: None,
+                        sync_peer_call: false,
+                        root_run_id: "run-root-1".into(),
+                        slot_id: Some("slot-guard".into()),
+                        epoch: Some(1),
+                        now_ms: 146,
+                    },
+                )?;
+                runs_repo::cancel_run_tx(tx, "run-guard-1", "test_cancel", 147)?;
+                let guard_fencing = slots_repo::get_slot(tx, "slot-guard")?.unwrap().fencing_token();
+                assert!(
+                    slots_repo::mark_slot_running_tx(tx, "slot-guard", guard_fencing, "run-wrong", 147).is_err(),
+                    "must reject mismatched active_run_id"
+                );
+                assert!(
+                    slots_repo::mark_slot_running_tx(tx, "slot-guard", guard_fencing, "run-guard-1", 147).is_err(),
+                    "must reject cancelled bot_run status"
+                );
+                assert_eq!(
+                    slots_repo::get_slot(tx, "slot-guard")?.unwrap().state,
+                    zerogrok_proto::SlotStatus::Pending
+                );
                 let _ = rec_runs;
                 Ok(())
             })

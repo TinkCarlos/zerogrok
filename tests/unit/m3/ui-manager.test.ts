@@ -639,6 +639,10 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       assert.ok(!/\bindexedDB\b/.test(content), 'Must not reference indexedDB');
     }
 
+    const btnRule = srcCss.match(/\.btn\s*\{([^}]*)\}/);
+    assert.ok(btnRule, 'Expected .btn CSS rule in src/ui/styles.css');
+    assert.ok(!/transition\s*:[^;]*\bbackground-color\b/i.test(btnRule[1]), '.btn must not transition background-color');
+
     assert.ok(!srcApp.includes('../shared/validation.ts'), 'UI must not import Node-dependent validation.ts');
     assert.ok(!/node:/.test(srcApp), 'UI must not import Node built-ins');
     assert.ok(!srcI18n.includes('../shared/validation.ts'), 'i18n must not import Node-dependent validation.ts');

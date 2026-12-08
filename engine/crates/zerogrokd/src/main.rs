@@ -335,6 +335,8 @@ async fn main() {
 
     match args[1].as_str() {
         "serve" => {
+            // Pre-compute executable buildId at startup so later binary replacement triggers restart detection.
+            let _ = cached_current_exe_build_id();
             let sock_req = flag_value(&args[2..], "--socket")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_socket_path);
@@ -553,5 +555,10 @@ mod tests {
         )
         .await;
         assert_eq!(resp_macho.result.unwrap()["isNativeBinary"], true);
+
+        // 5. cached_current_exe_build_id is non-empty and deterministic (warmed on serve startup).
+        let id1 = zerogrok_core::line_scanner::cached_current_exe_build_id();
+        let id2 = zerogrok_core::line_scanner::cached_current_exe_build_id();
+        assert!(id1.is_some() && id1 == id2 && !id1.unwrap().is_empty());
     }
 }

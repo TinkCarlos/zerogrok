@@ -45,6 +45,7 @@ const CLAUDE_VALUE_FLAGS = new Set([
   '--disallowed-tools',
   '--mcp-config',
   '--settings',
+  '--setting-sources',
   '--add-dir',
   '--plugin-dir',
   '--permission-prompts',
@@ -81,6 +82,7 @@ const CLAUDE_RESTRICTED_BLOCKED_FLAGS = new Set([
   '--input-format',
   '-p',
   '--print',
+  '--',
 ]);
 
 const CLAUDE_CAPABILITIES = buildCapabilities({
@@ -206,9 +208,6 @@ function buildClaudeInvocationInternal(
     bot.permissionMode === 'full'
       ? (bot.extraArgs?.filter((a) => a.trim().length > 0) ?? [])
       : sanitizeExtraArgs(bot.extraArgs, CLAUDE_RESTRICTED_BLOCKED_FLAGS, CLAUDE_VALUE_FLAGS);
-  if (extra.length > 0) {
-    args.push(...extra);
-  }
 
   let cleanup: (() => Promise<void>) | undefined;
   if (bridge) {
@@ -244,6 +243,10 @@ function buildClaudeInvocationInternal(
     cleanup = async () => {
       await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     };
+  }
+
+  if (extra.length > 0) {
+    args.push(...extra);
   }
 
   const prompt = buildPrompt(req.task, bot.systemPrompt, req.context, modePreamble);

@@ -4522,4 +4522,71 @@ describe('BotRouter & AdapterRegistry', () => {
     assert.equal(b1Attempts, bBefore + 1);
     assert.equal(seenFallbackAgent, undefined, 'cancelled conversation must NOT resurrect non-daemon fallback');
   });
+
+  it('aborts dispatchBotMultiModel without spawning models when conversation is cancelled during appendRunsAtomic', async (t) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-multimodel-cancel-'));
+    t.after(async () => rm(tmpDir, { recursive: true, force: true }));
+
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    let executedCount = 0;
+
+    for (const agent of ['codex', 'claude'] as const) {
+      registry.register({
+        agent,
+        mcpBridgeModes: ['plan'],
+        async checkHealth() { throw new Error('unused'); },
+        buildInvocation(_b, req) { return { cmd: agent, args: [], cwd: req.cwd, enforcementNote: agent }; },
+        async execute() {
+          executedCount += 1;
+          return {
+            status: 'completed',
+            output: 'ok',
+            stderr: '',
+            exitCode: 0,
+            commandPreview: agent,
+            enforcementNote: `${agent}:plan`,
+          };
+        },
+      });
+    }
+
+    await store.createBot({
+      id: 'mm-bot',
+      name: 'MM Bot',
+      agent: 'codex',
+      model: 'gpt-5',
+      extraModels: [{ agent: 'claude', model: 'claude-sonnet' }],
+      permissionMode: 'plan',
+      routingPrompt: 'multi',
+    });
+
+    const router = new BotRouter({ store, registry });
+    t.after(async () => router.shutdownAsync());
+
+    const origAppendRunsAtomic = store.appendRunsAtomic.bind(store);
+    const convId = 'conv-mm-cancel-race';
+    t.mock.method(store, 'appendRunsAtomic', async (records: import('../../../src/shared/types.ts').BotRunRecord[], check?: unknown) => {
+      const inserted = await origAppendRunsAtomic(records, check as never);
+      await router.cancelConversationRuns(convId);
+      return inserted;
+    });
+
+    await assert.rejects(
+      () =>
+        router.dispatchBotMultiModel({
+          botId: 'mm-bot',
+          task: 'Review concurrently',
+          cwd: tmpDir,
+          conversationId: convId,
+          multiModel: true,
+          waitMs: 5_000,
+        }),
+      /cancelled/i,
+    );
+    assert.equal(executedCount, 0, 'cancelled multi-model batch must spawn zero child executions');
+    const persisted = await store.listRuns();
+    assert.equal(persisted.length, 2);
+    assert.ok(persisted.every((r) => r.status === 'cancelled'), 'pre-admitted runs must be marked cancelled');
+  });
 });

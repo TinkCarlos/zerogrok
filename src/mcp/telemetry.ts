@@ -684,7 +684,11 @@ export class RunTelemetryAccumulator {
       type === 'error' ||
       type === 'turn.failed' ||
       parsed.event === 'error' ||
-      (parsed.isError === true && type !== 'tool_execution_end' && type !== 'tool_call' && type !== 'tool_use')
+      (parsed.isError === true &&
+        type !== 'tool_execution_end' &&
+        type !== 'tool_call' &&
+        type !== 'tool_use' &&
+        type !== 'acp_tool_end')
     ) {
       const errObj = isRecord(parsed.error) ? parsed.error : undefined;
       const msg =

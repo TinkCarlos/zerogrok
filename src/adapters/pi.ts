@@ -49,6 +49,7 @@ const PI_VALUE_FLAGS = new Set([
   '--session-id',
   '--fork',
   '--session-dir',
+  '--agent-dir',
   '-n',
   '--name',
   '--models',
@@ -107,6 +108,7 @@ const PI_GUARDED_BLOCKED_FLAGS = new Set([
   ...PI_COMMON_BLOCKED_FLAGS,
   '-e',
   '--extension',
+  '--agent-dir',
 ]);
 
 const PI_FULL_BLOCKED_FLAGS = new Set(PI_COMMON_BLOCKED_FLAGS);

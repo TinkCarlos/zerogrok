@@ -198,4 +198,35 @@ describe('Claude Code Adapter', () => {
     assert.equal(failedRes.status, 'failed');
     assert.match(failedRes.output, /boom/);
   });
+
+  it('blocks -- and dangling --setting-sources in restricted modes and places extraArgs after --mcp-config', () => {
+    const bot: BotConfig = {
+      id: 'claude-args',
+      name: 'Claude Args',
+      agent: 'claude',
+      permissionMode: 'plan',
+      routingPrompt: 'inspect',
+      extraArgs: ['--', '--setting-sources', '--model', 'sonnet'],
+      enabled: true,
+      createdAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    };
+    const inv = claudeAdapter.buildInvocation(bot, {
+      task: 'Check',
+      cwd: '/tmp/ws',
+      mcpBridge: {
+        serverName: 'zerogrok',
+        url: 'http://127.0.0.1:9999/mcp',
+        token: 'tok',
+        tokenEnvVar: 'ZEROGROK_BRIDGE_TOKEN',
+        timeoutSec: 30,
+        allowedToolNames: ['submit_handoff'],
+      },
+    });
+    assert.equal(inv.args.includes('--'), false, 'restricted mode must drop --');
+    assert.equal(inv.args.includes('--setting-sources'), false, 'dangling --setting-sources must be dropped');
+    const mcpIdx = inv.args.indexOf('--mcp-config');
+    const modelIdx = inv.args.indexOf('--model');
+    assert.ok(mcpIdx >= 0 && modelIdx > mcpIdx, '--mcp-config must precede sanitized extraArgs');
+  });
 });

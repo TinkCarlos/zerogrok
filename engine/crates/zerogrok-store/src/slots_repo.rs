@@ -827,10 +827,43 @@ pub fn mark_slot_running_tx(
             got: fencing,
         });
     }
-    tx.execute(
-        "UPDATE task_slots SET state = 'running', active_run_id = ?2, updated_at_ms = ?3 WHERE slot_id = ?1",
+    if matches!(
+        slot.state,
+        SlotStatus::Completed | SlotStatus::FailedTerminal | SlotStatus::FailedRecoverable
+    ) {
+        return Err(StoreGuardError::Invariant(format!(
+            "slot {slot_id} is already settled ({:?})",
+            slot.state
+        )));
+    }
+    if slot.active_run_id.as_deref() != Some(run_id) {
+        return Err(StoreGuardError::Invariant(format!(
+            "slot {slot_id} active_run_id {:?} does not match run {run_id}",
+            slot.active_run_id
+        )));
+    }
+    let run_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM bot_runs WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if !matches!(run_status.as_deref(), Some("running") | Some("waiting_on_slots")) {
+        return Err(StoreGuardError::Invariant(format!(
+            "run {run_id} is not runnable ({:?})",
+            run_status
+        )));
+    }
+    let changed = tx.execute(
+        "UPDATE task_slots SET state = 'running', active_run_id = ?2, updated_at_ms = ?3 WHERE slot_id = ?1 AND state IN ('pending', 'running', 'hot_swapping')",
         params![slot_id, run_id, now_ms],
     )?;
+    if changed == 0 {
+        return Err(StoreGuardError::Invariant(format!(
+            "slot {slot_id} transitioned away from runnable state before mark_slot_running_tx"
+        )));
+    }
     Ok(())
 }
 

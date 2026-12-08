@@ -288,6 +288,7 @@ export interface DispatchRequest {
   _triedFallbackBotIds?: string[];
   _fallbackCandidateIds?: string[];
   _fallbackMaxPermissionMode?: PermissionMode;
+  _initialConvCancelEpoch?: number;
 }
 
 export interface DispatchResponse {
@@ -2214,6 +2215,11 @@ export class BotRouter {
   async dispatchBotMultiModel(
     req: DispatchRequest & { multiModel?: boolean; models?: string[] },
   ): Promise<{ isError: boolean; result: MultiModelDispatchResult }> {
+    const initialRawConvId = req.conversationId?.trim();
+    const initialConvCancelEpoch =
+      initialRawConvId && isValidConversationId(initialRawConvId)
+        ? (this.conversationCancelEpochs.get(initialRawConvId) ?? 0)
+        : undefined;
     if (req.multiModel === false && req.models !== undefined) {
       throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
     }
@@ -2350,6 +2356,19 @@ export class BotRouter {
       }
     }
 
+    const effectiveConvCancelEpoch =
+      initialConvCancelEpoch ??
+      (conversationId ? (this.conversationCancelEpochs.get(conversationId) ?? 0) : undefined);
+    const isConvCancelled = () =>
+      Boolean(
+        conversationId &&
+          effectiveConvCancelEpoch !== undefined &&
+          (this.conversationCancelEpochs.get(conversationId) ?? 0) !== effectiveConvCancelEpoch,
+      );
+    if (isConvCancelled()) {
+      throw new BotRouterError('invalid_request', 'Conversation was cancelled.');
+    }
+
     const multiModelGroupId = crypto.randomUUID();
     const multiModelTaskHash = computeMultiModelTaskHash(cwd, req.task, req.context, req.fromRunIds);
     const rootRunId = req.rootRunId?.trim() || parentRunId || (callDepth > 0 ? crypto.randomUUID() : multiModelGroupId);
@@ -2430,6 +2449,22 @@ export class BotRouter {
         }
         throw err;
       }
+      if (isConvCancelled()) {
+        const cancelledAt = new Date().toISOString();
+        await Promise.all(
+          admittedRecords.map((rec) =>
+            this.store
+              .updateRun(rec.runId, {
+                status: 'cancelled',
+                alive: false,
+                finishedAt: cancelledAt,
+                error: 'Conversation was cancelled.',
+              })
+              .catch(() => {}),
+          ),
+        );
+        throw new BotRouterError('invalid_request', 'Conversation was cancelled.');
+      }
 
       skipMerge = isWritable;
       const deadlineMs = Date.now() + effectiveWaitMs;
@@ -2470,6 +2505,7 @@ export class BotRouter {
               multiModelTaskHash,
               skipMerge,
               preAdmittedRecord: admittedRecords[idx],
+              _initialConvCancelEpoch: effectiveConvCancelEpoch,
             }).catch((err) => {
               if (!hasRootFailure) {
                 hasRootFailure = true;
@@ -2607,9 +2643,10 @@ export class BotRouter {
   private async startDispatch(req: DispatchRequest, releaseAdmission: () => void): Promise<DispatchResponse> {
     const initialRawConvId = req.conversationId?.trim();
     const initialConvCancelEpoch =
-      initialRawConvId && isValidConversationId(initialRawConvId)
+      req._initialConvCancelEpoch ??
+      (initialRawConvId && isValidConversationId(initialRawConvId)
         ? (this.conversationCancelEpochs.get(initialRawConvId) ?? 0)
-        : undefined;
+        : undefined);
     const callerBotId = req.callerBotId?.trim() || undefined;
     const { bot: configuredBot, bots: allBots } = await this.validateDispatchAccess(req.botId, callerBotId);
     const bot = req.modelProfile ? applyModelProfile(configuredBot, req.modelProfile) : configuredBot;

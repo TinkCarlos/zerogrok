@@ -223,4 +223,69 @@ process.stdin.on('data', (chunk) => {
       true,
     );
   });
+
+  it('removes abort listener on failed turn/start so stale signal cannot evict replacement worker', async (t) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-warm-abort-'));
+    t.after(async () => rm(tmpDir, { recursive: true, force: true }));
+
+    const mockCodex = path.join(tmpDir, 'mock-codex-fail-once');
+    const spawnLog = path.join(tmpDir, 'spawns.log');
+    await writeFile(
+      mockCodex,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+fs.appendFileSync(${JSON.stringify(spawnLog)}, 'spawn\\n');
+const count = fs.readFileSync(${JSON.stringify(spawnLog)}, 'utf8').trim().split('\\n').length;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }));
+  } else if (msg.method === 'thread/start') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-' + count } } }));
+  } else if (msg.method === 'turn/start') {
+    if (count === 1) {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'turn start failed' } }));
+      return;
+    }
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-' + count } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/started', params: { turn: { id: 'turn-' + count } } }));
+    setTimeout(() => {
+      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'healthy-reply' } }));
+      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { usage: { input_tokens: 10, output_tokens: 5 } } }));
+    }, 20);
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+
+    const pool = new WarmRpcPool({ codexCmd: mockCodex, codexIdleTtlMs: 30_000 });
+    t.after(async () => pool.disposeAll());
+    const bot = makeBot('codex');
+
+    const ac1 = new AbortController();
+    const res1 = await pool.executeTurn(bot, { task: 'fail turn 1', cwd: tmpDir, signal: ac1.signal });
+    assert.equal(res1?.exitCode, 1);
+
+    // Respawn healthy worker under the same pool key.
+    const res2 = await pool.executeTurn(bot, { task: 'succeed turn 2', cwd: tmpDir });
+    assert.equal(res2?.exitCode, 0);
+    assert.ok(res2?.stdout.includes('healthy-reply'));
+    assert.equal(pool.size(), 1);
+
+    // Aborting turn 1's stale signal must NOT evict turn 2's healthy worker.
+    ac1.abort();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(pool.size(), 1, 'stale turn-1 abort signal must not evict replacement worker');
+
+    // Calling executeTurn with an already-aborted signal must settle promptly and evict worker.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const res3 = await pool.executeTurn(bot, { task: 'pre-aborted', cwd: tmpDir, signal: preAborted.signal });
+    assert.equal(res3?.exitCode, null);
+    assert.match(res3?.stderr ?? '', /aborted/i);
+    assert.equal(pool.size(), 0, 'pre-aborted turn must settle and evict worker without hanging');
+  });
 });

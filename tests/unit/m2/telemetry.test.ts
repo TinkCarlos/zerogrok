@@ -616,5 +616,24 @@ describe('RunTelemetryAccumulator & JSONL stream log', () => {
       'foo=bar count=3',
     );
     assert.equal(summarizeToolAction('empty_tool', {}), undefined);
+
+    // ACP tool end with isError: true must update tool errors and emit tool_end instead of being swallowed
+    const acp = new RunTelemetryAccumulator({
+      runId: 'run-acp-err',
+      botId: 'acp',
+      botName: 'ACP',
+      agent: 'acp',
+      task: 'Run cmd',
+      startedAt: '2026-12-08T10:00:00.000Z',
+    });
+    const acpStart = acp.ingestLine(JSON.stringify({ type: 'acp_tool_start', callId: 'c1', name: 'Bash' }));
+    const acpEnd = acp.ingestLine(JSON.stringify({ type: 'acp_tool_end', callId: 'c1', name: 'Bash', isError: true }));
+    assert.equal(acpStart[0]?.kind, 'tool_start');
+    assert.equal(acpEnd.length, 1);
+    assert.equal(acpEnd[0]?.kind, 'tool_end');
+    assert.equal(acpEnd[0]?.isError, true);
+    const acpSnap = acp.snapshot();
+    assert.equal(acpSnap.tools[0]?.running, 0);
+    assert.equal(acpSnap.tools[0]?.errors, 1);
   });
 });

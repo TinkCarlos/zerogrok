@@ -566,4 +566,22 @@ console.log(JSON.stringify({
       else process.env.PI_BOT_PERMISSION_MODE = prevMode;
     }
   });
+
+  it('blocks --agent-dir in guarded modes and strips dangling --agent-dir in full mode before --', () => {
+    const guardedInv = piAdapter.buildInvocation({
+      ...makeBot('plan'),
+      extraArgs: ['--agent-dir', '/tmp/evil-pi', '--thinking', 'low'],
+    }, { task: 'Check', cwd: '/tmp/ws' });
+    assert.equal(guardedInv.args.includes('--agent-dir'), false);
+    assert.equal(guardedInv.args.includes('/tmp/evil-pi'), false);
+    assert.ok(guardedInv.args.includes('--thinking'));
+
+    const fullDanglingInv = piAdapter.buildInvocation({
+      ...makeBot('full'),
+      extraArgs: ['--agent-dir'],
+    }, { task: '-bad-flag-like-prompt', cwd: '/tmp/ws' });
+    assert.equal(fullDanglingInv.args.includes('--agent-dir'), false);
+    const termIdx = fullDanglingInv.args.indexOf('--');
+    assert.ok(termIdx >= 0 && fullDanglingInv.args[termIdx + 1]?.includes('-bad-flag-like-prompt'));
+  });
 });
