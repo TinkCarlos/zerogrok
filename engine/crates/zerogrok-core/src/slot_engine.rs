@@ -3,7 +3,7 @@
 //! - Model A (in-flight `slot.wait` at 0 tokens) + Model B (session-resume proactive wakeup)
 //! - `RestForOne` sibling verification reset & `SideEffectClass` Saga compensation / irreversible guard.
 
-use crate::contract::{run_isolated_command_with_timeout, verify_commit_contract};
+use crate::contract::{run_isolated_command_with_timeout, verify_commit_contract_with_excluded};
 use crate::guardrail::{
     probe_agy_conversation_sig, probe_workspace_write_sig, spawn_scope_sentinel,
     DualLivenessWatchdog, PidTreeTracker, ThrashDetector,
@@ -11,14 +11,14 @@ use crate::guardrail::{
 use crate::line_scanner::{ByteLineScanner, TelemetryAccumulator};
 use crate::merge_queue::{MergeOutcome, SerialMergeQueue};
 use crate::sandbox::{
-    build_seatbelt_sbpl, capture_manifest, cleanup_sandbox, clone_directory,
-    create_cow_sandbox_from_seed, create_cow_sandbox_with_dir_name, diff_manifest_paths,
-    resolve_cwd_identity, resolve_safe_rel_path, seatbelt_available, FileSnapshotMeta,
-    SandboxHandle,
+    build_seatbelt_sbpl, capture_manifest_fixed, capture_manifest_t0, cleanup_sandbox,
+    clone_directory, create_cow_sandbox_from_seed, create_cow_sandbox_with_dir_name,
+    diff_manifest_paths, resolve_cwd_identity, resolve_safe_rel_path, seatbelt_available,
+    FileSnapshotMeta, SandboxHandle,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -176,6 +176,7 @@ struct PreservedSandboxCheckpoint {
     sandbox_dir: PathBuf,
     base_copy_dir: PathBuf,
     base_manifest: BTreeMap<PathBuf, FileSnapshotMeta>,
+    skipped_cachedir_targets: BTreeSet<PathBuf>,
     changed_files: Vec<String>,
 }
 
@@ -1687,7 +1688,7 @@ impl SlotOrchestrator {
             None => None,
         };
 
-        let (sandbox_opt, base_copy_dir, shared_base_manifest, exec_cwd) =
+        let (sandbox_opt, base_copy_dir, shared_base_manifest, shared_skipped_targets, exec_cwd) =
             if req.isolation == IsolationMode::Cow {
                 let safe_slot_dir = format!("slot-{:016x}", zerogrok_proto::fnv1a_64(&slot_id));
                 let dir_name = if use_shared_slot_dir {
@@ -1714,6 +1715,7 @@ impl SlotOrchestrator {
                             &dir_name,
                             &cp.sandbox_dir,
                             cp.base_manifest,
+                            cp.skipped_cachedir_targets,
                         );
                         let base_res = sb_res
                             .as_ref()
@@ -1751,7 +1753,7 @@ impl SlotOrchestrator {
                                 set_run_sandbox_dir(c, &rid_sb, &dir_str, current_time_ms())
                             })
                             .await;
-                        (Some(sb), Some(base_snap), None, dir)
+                        (Some(sb), Some(base_snap), None, None, dir)
                     }
                     Ok(Err(e)) => {
                         self.active_runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
@@ -1790,8 +1792,8 @@ impl SlotOrchestrator {
                     cleanup_sandbox(&cp.base_copy_dir);
                 }
                 let cwd_snap = req.cwd.clone();
-                match tokio::task::spawn_blocking(move || capture_manifest(&cwd_snap)).await {
-                    Ok(Ok(base)) => (None, None, Some(base), req.cwd.clone()),
+                match tokio::task::spawn_blocking(move || capture_manifest_t0(&cwd_snap)).await {
+                    Ok(Ok((base, skipped))) => (None, None, Some(base), Some(skipped), req.cwd.clone()),
                     Ok(Err(e)) => {
                         self.active_runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
                         self.fail_attempt(
@@ -1826,7 +1828,7 @@ impl SlotOrchestrator {
                     cleanup_sandbox(&cp.sandbox_dir);
                     cleanup_sandbox(&cp.base_copy_dir);
                 }
-                (None, None, None, req.cwd.clone())
+                (None, None, None, None, req.cwd.clone())
             };
 
         let sandbox_write_sig = if sandbox_opt.is_some() {
@@ -1841,6 +1843,7 @@ impl SlotOrchestrator {
                 req.contract.clone(),
                 trip_tx.clone(),
                 sandbox_write_sig.clone(),
+                sb.skipped_cachedir_targets.clone(),
             ))
         } else {
             None
@@ -2549,16 +2552,21 @@ impl SlotOrchestrator {
             .as_ref()
             .map(|s| s.base_manifest.clone())
             .or(shared_base_manifest);
+        let skipped_targets_opt = sandbox_opt
+            .as_ref()
+            .map(|s| s.skipped_cachedir_targets.clone())
+            .or(shared_skipped_targets);
         let ctr_clone = req.contract.clone();
         let cwd_clone = exec_cwd.clone();
         let handoff_clone = final_handoff.clone();
         let report = match tokio::task::spawn_blocking(move || {
-            verify_commit_contract(
+            verify_commit_contract_with_excluded(
                 &ctr_clone,
                 fencing.epoch,
                 &cwd_clone,
                 base_manifest_opt.as_ref(),
                 &handoff_clone,
+                skipped_targets_opt.as_ref(),
             )
         })
         .await
@@ -3088,8 +3096,9 @@ impl SlotOrchestrator {
 
         let sb_dir_scan = sb.sandbox_dir.clone();
         let base_manifest_scan = sb.base_manifest.clone();
+        let skipped_scan = sb.skipped_cachedir_targets.clone();
         let changed_files = tokio::task::spawn_blocking(move || {
-            capture_manifest(&sb_dir_scan)
+            capture_manifest_fixed(&sb_dir_scan, &skipped_scan)
                 .map(|cur| diff_manifest_paths(&base_manifest_scan, &cur, 50))
                 .unwrap_or_default()
         })
@@ -3122,6 +3131,7 @@ impl SlotOrchestrator {
                     sandbox_dir: sb.sandbox_dir,
                     base_copy_dir: bs,
                     base_manifest: sb.base_manifest,
+                    skipped_cachedir_targets: sb.skipped_cachedir_targets,
                     changed_files: changed_files.clone(),
                 },
             )

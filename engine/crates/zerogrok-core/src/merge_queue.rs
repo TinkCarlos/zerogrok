@@ -1,10 +1,10 @@
 //! Per-`cwd_identity` serialized merge queue with staging `clonefile` integration,
 //! 3-way `git merge-file`, post-merge `ObjectiveGate` validation, symlink-safe writes, and atomic rollback.
 
-use crate::contract::evaluate_objective_gates;
+use crate::contract::evaluate_objective_gates_with_excluded;
 use crate::sandbox::{
-    capture_manifest, cleanup_sandbox, clone_directory, strip_lock_artifacts, FileSnapshotMeta,
-    SandboxHandle,
+    capture_manifest_fixed, cleanup_sandbox, clone_directory_with_excluded, strip_lock_artifacts,
+    FileSnapshotMeta, SandboxHandle,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -129,7 +129,10 @@ impl SerialMergeQueue {
         };
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let sandbox_manifest = match capture_manifest(&sandbox.sandbox_dir) {
+            let sandbox_manifest = match capture_manifest_fixed(
+                &sandbox.sandbox_dir,
+                &sandbox.skipped_cachedir_targets,
+            ) {
                 Ok(manifest) => manifest,
                 Err(err) => {
                     return MergeOutcome {
@@ -566,7 +569,10 @@ fn execute_merge_job(
         };
     }
 
-    let Ok(sandbox_manifest) = capture_manifest(&sandbox.sandbox_dir) else {
+    let Ok(sandbox_manifest) = capture_manifest_fixed(
+        &sandbox.sandbox_dir,
+        &sandbox.skipped_cachedir_targets,
+    ) else {
         cleanup_sandbox(&sandbox.sandbox_dir);
         return MergeOutcome {
             status: MergeStatus::Conflict,
@@ -593,7 +599,10 @@ fn execute_merge_job(
         };
     }
 
-    let Ok(real_manifest) = capture_manifest(&sandbox.real_cwd) else {
+    let Ok(real_manifest) = capture_manifest_fixed(
+        &sandbox.real_cwd,
+        &sandbox.skipped_cachedir_targets,
+    ) else {
         cleanup_sandbox(&sandbox.sandbox_dir);
         return MergeOutcome {
             status: MergeStatus::Conflict,
@@ -619,7 +628,7 @@ fn execute_merge_job(
     if integration_dir.exists() {
         let _ = fs::remove_dir_all(&integration_dir);
     }
-    if let Err(e) = clone_directory(&sandbox.real_cwd, &integration_dir) {
+    if let Err(e) = clone_directory_with_excluded(&sandbox.real_cwd, &integration_dir, &sandbox.skipped_cachedir_targets) {
         cleanup_sandbox(&sandbox.sandbox_dir);
         return MergeOutcome {
             status: MergeStatus::Conflict,
@@ -759,11 +768,12 @@ fn execute_merge_job(
 
     // 3. Run post-merge objective gates inside `integration_dir` against `real_manifest` & `forbidden_patterns`.
     if !post_merge_gates.is_empty() {
-        let report = evaluate_objective_gates(
+        let report = evaluate_objective_gates_with_excluded(
             &integration_dir,
             post_merge_gates,
             Some(&real_manifest),
             forbidden_patterns,
+            Some(&sandbox.skipped_cachedir_targets),
         );
         if !report.passed {
             cleanup_sandbox(&integration_dir);

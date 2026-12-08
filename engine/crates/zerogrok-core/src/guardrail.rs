@@ -3,9 +3,11 @@
 
 use crate::contract::compile_globs;
 use crate::line_scanner::ParsedToolEvent;
-use crate::sandbox::{capture_manifest_incremental, FileSnapshotMeta};
+use crate::sandbox::{
+    capture_manifest_incremental, capture_manifest_incremental_fixed, FileSnapshotMeta,
+};
 use globset::GlobSet;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -608,7 +610,29 @@ pub fn check_scope_violation_with_activity(
     allow_set: Option<&GlobSet>,
     forbid_set: Option<&GlobSet>,
 ) -> (Option<GuardrailTrip>, u64) {
-    let cur = match capture_manifest_incremental(sandbox_dir, Some(base_manifest), true) {
+    check_scope_violation_with_activity_fixed(
+        sandbox_dir,
+        base_manifest,
+        contract,
+        allow_set,
+        forbid_set,
+        None,
+    )
+}
+
+pub fn check_scope_violation_with_activity_fixed(
+    sandbox_dir: &Path,
+    base_manifest: &BTreeMap<PathBuf, FileSnapshotMeta>,
+    contract: &TaskContract,
+    allow_set: Option<&GlobSet>,
+    forbid_set: Option<&GlobSet>,
+    skipped_cachedir_targets: Option<&BTreeSet<PathBuf>>,
+) -> (Option<GuardrailTrip>, u64) {
+    let scan_res = match skipped_cachedir_targets {
+        Some(fixed) => capture_manifest_incremental_fixed(sandbox_dir, Some(base_manifest), fixed, true),
+        None => capture_manifest_incremental(sandbox_dir, Some(base_manifest), true),
+    };
+    let cur = match scan_res {
         Ok(m) => m,
         Err(e) => {
             return (
@@ -788,6 +812,23 @@ pub fn probe_workspace_write_sig(dir: &Path, max_entries: usize) -> u64 {
     sig
 }
 
+const SENTINEL_MIN_INTERVAL_MS: u64 = 25;
+const SENTINEL_MAX_INTERVAL_MS: u64 = 1_000;
+
+/// Computes the next scope-sentinel sleep delay: stays at 25 ms when scans are cheap (<= 6 ms),
+/// scales proportionally (4x scan cost) to bound CPU/stat contention on large workspaces,
+/// and widens up to 2x (capped at 1 s) during extended idle streaks on medium/large scans.
+pub fn adaptive_sentinel_delay_ms(scan_ms: u64, idle_streak: u32) -> u64 {
+    let base = scan_ms
+        .saturating_mul(4)
+        .clamp(SENTINEL_MIN_INTERVAL_MS, SENTINEL_MAX_INTERVAL_MS);
+    if scan_ms >= 5 && idle_streak >= 8 {
+        base.saturating_mul(2).min(SENTINEL_MAX_INTERVAL_MS)
+    } else {
+        base
+    }
+}
+
 /// Spawns an asynchronous 0-token scope sentinel loop inside the worker's isolated CoW sandbox.
 pub fn spawn_scope_sentinel(
     sandbox_dir: PathBuf,
@@ -795,6 +836,7 @@ pub fn spawn_scope_sentinel(
     contract: TaskContract,
     trip_tx: watch::Sender<Option<GuardrailTrip>>,
     activity_sig: Option<Arc<AtomicU64>>,
+    skipped_cachedir_targets: BTreeSet<PathBuf>,
 ) -> tokio::task::JoinHandle<()> {
     let allow_res = compile_globs(&contract.write_scope_globs);
     let forbid_res = compile_globs(&contract.forbidden_patterns);
@@ -808,12 +850,12 @@ pub fn spawn_scope_sentinel(
     let forbid_set = forbid_res.ok().map(Arc::new);
     let shared_base = Arc::new(base_manifest);
     let shared_contract = Arc::new(contract);
+    let shared_skipped = Arc::new(skipped_cachedir_targets);
 
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(25));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut prev_sig: u64 = 0;
+        let mut idle_streak: u32 = 0;
         loop {
-            interval.tick().await;
             if trip_tx.borrow().is_some() {
                 break;
             }
@@ -822,17 +864,21 @@ pub fn spawn_scope_sentinel(
             let ctr = shared_contract.clone();
             let aset = allow_set.clone();
             let fset = forbid_set.clone();
+            let sset = shared_skipped.clone();
+            let scan_started = Instant::now();
             let (violation, sig) = tokio::task::spawn_blocking(move || {
-                check_scope_violation_with_activity(
+                check_scope_violation_with_activity_fixed(
                     &s_dir,
                     &base,
                     &ctr,
                     aset.as_deref(),
                     fset.as_deref(),
+                    Some(&sset),
                 )
             })
             .await
             .unwrap_or((None, 0));
+            let scan_ms = scan_started.elapsed().as_millis() as u64;
 
             if let Some(ref counter) = activity_sig {
                 counter.store(sig, Ordering::Relaxed);
@@ -841,6 +887,34 @@ pub fn spawn_scope_sentinel(
                 let _ = trip_tx.send(Some(trip));
                 break;
             }
+            if sig != prev_sig {
+                prev_sig = sig;
+                idle_streak = 0;
+            } else {
+                idle_streak = idle_streak.saturating_add(1);
+            }
+            let delay_ms = adaptive_sentinel_delay_ms(scan_ms, idle_streak);
+            tokio::select! {
+                _ = trip_tx.closed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_sentinel_stays_fast_for_cheap_scans_and_backs_off_when_expensive() {
+        assert_eq!(adaptive_sentinel_delay_ms(0, 0), 25);
+        assert_eq!(adaptive_sentinel_delay_ms(4, 20), 25);
+        assert_eq!(adaptive_sentinel_delay_ms(6, 0), 25);
+        assert_eq!(adaptive_sentinel_delay_ms(6, 8), 50);
+        assert_eq!(adaptive_sentinel_delay_ms(20, 0), 80);
+        assert_eq!(adaptive_sentinel_delay_ms(20, 8), 160);
+        assert_eq!(adaptive_sentinel_delay_ms(500, 0), 1_000);
+        assert_eq!(adaptive_sentinel_delay_ms(500, 12), 1_000);
+    }
 }

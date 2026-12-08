@@ -1,7 +1,7 @@
 //! Copy-on-Write workspace sandbox manager (macOS APFS `clonefile(2)` + fallback) and base manifest snapshots.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -33,6 +33,7 @@ pub struct SandboxHandle {
     pub sandbox_dir: PathBuf,
     pub backend: SandboxBackend,
     pub base_manifest: BTreeMap<PathBuf, FileSnapshotMeta>,
+    pub skipped_cachedir_targets: BTreeSet<PathBuf>,
 }
 
 /// Computes canonical path and `dev:ino` identity for per-directory merge serialization.
@@ -155,9 +156,10 @@ pub fn create_cow_sandbox_with_dir_name(
 
     // Clone FIRST, strip lock files, then capture `base_manifest` directly from the isolated `sandbox_dir`
     // so concurrent merges on `real_cwd` never cause a T0->T1 baseline mismatch!
-    let backend = clone_directory(&canonical_cwd, &sandbox_dir)?;
+    let (backend, mut skipped_cachedir_targets) = clone_directory_collecting(&canonical_cwd, &sandbox_dir)?;
     strip_lock_artifacts(&sandbox_dir);
-    let base_manifest = capture_manifest(&sandbox_dir)?;
+    let (base_manifest, manifest_skipped) = capture_manifest_t0(&sandbox_dir)?;
+    skipped_cachedir_targets.extend(manifest_skipped);
 
     Ok(SandboxHandle {
         run_id: run_id.to_string(),
@@ -166,6 +168,7 @@ pub fn create_cow_sandbox_with_dir_name(
         sandbox_dir,
         backend,
         base_manifest,
+        skipped_cachedir_targets,
     })
 }
 
@@ -178,6 +181,7 @@ pub fn create_cow_sandbox_from_seed(
     dir_name: &str,
     seed_sandbox_dir: &Path,
     base_manifest: BTreeMap<PathBuf, FileSnapshotMeta>,
+    skipped_cachedir_targets: BTreeSet<PathBuf>,
 ) -> std::io::Result<SandboxHandle> {
     let (canonical_cwd, cwd_identity, sandbox_dir, reuse_in_place) =
         prepare_cow_sandbox_target(real_cwd, sandbox_root, dir_name, Some(seed_sandbox_dir))?;
@@ -192,7 +196,7 @@ pub fn create_cow_sandbox_from_seed(
             SandboxBackend::CopyFallback
         }
     } else {
-        clone_directory(seed_sandbox_dir, &sandbox_dir)?
+        clone_directory_with_excluded(seed_sandbox_dir, &sandbox_dir, &skipped_cachedir_targets)?
     };
     strip_lock_artifacts(&sandbox_dir);
 
@@ -203,6 +207,7 @@ pub fn create_cow_sandbox_from_seed(
         sandbox_dir,
         backend,
         base_manifest,
+        skipped_cachedir_targets,
     })
 }
 
@@ -243,15 +248,48 @@ pub fn cleanup_sandbox(sandbox_dir: &Path) {
 }
 
 pub fn clone_directory(src: &Path, dst: &Path) -> std::io::Result<SandboxBackend> {
+    clone_directory_collecting(src, dst).map(|(backend, _)| backend)
+}
+
+pub fn clone_directory_with_excluded(
+    src: &Path,
+    dst: &Path,
+    skipped_targets: &BTreeSet<PathBuf>,
+) -> std::io::Result<SandboxBackend> {
     #[cfg(target_os = "macos")]
     {
         if try_apfs_clonefile(src, dst)? {
             return Ok(SandboxBackend::ApfsClonefile);
         }
     }
-    // Use copy_dir_recursive instead of `git worktree add HEAD` so uncommitted host changes are preserved!
-    copy_dir_recursive(src, dst, Path::new(""))?;
+    let mut policy = CachedirTargetPolicy::Fixed(skipped_targets);
+    copy_dir_recursive(src, dst, Path::new(""), &mut policy)?;
     Ok(SandboxBackend::CopyFallback)
+}
+
+pub(crate) fn copy_dir_fallback_collecting(
+    src: &Path,
+    dst: &Path,
+) -> std::io::Result<BTreeSet<PathBuf>> {
+    let mut skipped = BTreeSet::new();
+    let mut policy = CachedirTargetPolicy::Discover(&mut skipped);
+    copy_dir_recursive(src, dst, Path::new(""), &mut policy)?;
+    Ok(skipped)
+}
+
+fn clone_directory_collecting(
+    src: &Path,
+    dst: &Path,
+) -> std::io::Result<(SandboxBackend, BTreeSet<PathBuf>)> {
+    #[cfg(target_os = "macos")]
+    {
+        if try_apfs_clonefile(src, dst)? {
+            return Ok((SandboxBackend::ApfsClonefile, BTreeSet::new()));
+        }
+    }
+    // Use copy_dir_recursive instead of `git worktree add HEAD` so uncommitted host changes are preserved!
+    let skipped = copy_dir_fallback_collecting(src, dst)?;
+    Ok((SandboxBackend::CopyFallback, skipped))
 }
 
 #[cfg(target_os = "macos")]
@@ -273,7 +311,12 @@ fn try_apfs_clonefile(src: &Path, dst: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, rel_parent: &Path) -> std::io::Result<()> {
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    rel_parent: &Path,
+    target_policy: &mut CachedirTargetPolicy<'_>,
+) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -290,7 +333,23 @@ fn copy_dir_recursive(src: &Path, dst: &Path, rel_parent: &Path) -> std::io::Res
         };
         let ft = entry.file_type()?;
         if ft.is_dir() {
-            copy_dir_recursive(&s_path, &d_path, &child_rel)?;
+            if name == "target" {
+                let skip = match target_policy {
+                    CachedirTargetPolicy::Discover(skipped) => {
+                        if is_cachedir_tagged(&s_path) {
+                            skipped.insert(child_rel.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    CachedirTargetPolicy::Fixed(skipped) => skipped.contains(&child_rel),
+                };
+                if skip {
+                    continue;
+                }
+            }
+            copy_dir_recursive(&s_path, &d_path, &child_rel, target_policy)?;
         } else if ft.is_symlink() {
             let target = fs::read_link(&s_path)?;
             std::os::unix::fs::symlink(target, &d_path)?;
@@ -346,6 +405,25 @@ pub(crate) fn strip_lock_artifacts(sandbox_dir: &Path) {
     }
 }
 
+const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+// Skip nested Cargo build `target/` directories carrying a standard CACHEDIR.TAG without touching real `src/target` trees.
+fn is_cachedir_tagged(dir: &Path) -> bool {
+    use std::io::Read;
+    let tag_path = dir.join("CACHEDIR.TAG");
+    let Ok(meta) = fs::symlink_metadata(&tag_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(&tag_path) else {
+        return false;
+    };
+    let mut buf = [0u8; 43];
+    file.read_exact(&mut buf).is_ok() && buf == *CACHEDIR_TAG_SIGNATURE
+}
+
 pub(crate) fn should_skip_entry_at(rel_parent: &Path, name: &OsStr) -> bool {
     let s = name.to_string_lossy();
     // Always skip transient daemon/VCS/lock artifacts at any depth (preserving .codegraph exclusion invariant).
@@ -371,9 +449,54 @@ pub(crate) fn should_skip_entry_at(rel_parent: &Path, name: &OsStr) -> bool {
     false
 }
 
+enum CachedirTargetPolicy<'a> {
+    Discover(&'a mut BTreeSet<PathBuf>),
+    Fixed(&'a BTreeSet<PathBuf>),
+}
+
+/// Captures T0 baseline manifest and records the fixed set of `*/target/` paths carrying a valid `CACHEDIR.TAG`.
+pub fn capture_manifest_t0(
+    root: &Path,
+) -> std::io::Result<(BTreeMap<PathBuf, FileSnapshotMeta>, BTreeSet<PathBuf>)> {
+    let mut out = BTreeMap::new();
+    let mut skipped = BTreeSet::new();
+    let mut policy = CachedirTargetPolicy::Discover(&mut skipped);
+    walk_manifest(root, root, Path::new(""), None, false, &mut policy, &mut out)?;
+    Ok((out, skipped))
+}
+
 /// Captures relative path -> `(size, mtime_ns, blake3_hex, mode, is_symlink)` excluding transient/vendor trees.
 pub fn capture_manifest(root: &Path) -> std::io::Result<BTreeMap<PathBuf, FileSnapshotMeta>> {
-    capture_manifest_incremental(root, None, false)
+    capture_manifest_t0(root).map(|(manifest, _)| manifest)
+}
+
+/// Captures an authoritative full-hash manifest skipping only the T0-fixed `CACHEDIR.TAG` target set.
+pub fn capture_manifest_fixed(
+    root: &Path,
+    skipped_targets: &BTreeSet<PathBuf>,
+) -> std::io::Result<BTreeMap<PathBuf, FileSnapshotMeta>> {
+    capture_manifest_incremental_fixed(root, None, skipped_targets, false)
+}
+
+/// Captures manifest reusing unchanged `(size, mtime_ns, mode)` hashes from `prev`, skipping only T0-fixed targets.
+pub fn capture_manifest_incremental_fixed(
+    root: &Path,
+    prev: Option<&BTreeMap<PathBuf, FileSnapshotMeta>>,
+    skipped_targets: &BTreeSet<PathBuf>,
+    tolerate_transient_missing: bool,
+) -> std::io::Result<BTreeMap<PathBuf, FileSnapshotMeta>> {
+    let mut out = BTreeMap::new();
+    let mut policy = CachedirTargetPolicy::Fixed(skipped_targets);
+    walk_manifest(
+        root,
+        root,
+        Path::new(""),
+        prev,
+        tolerate_transient_missing,
+        &mut policy,
+        &mut out,
+    )?;
+    Ok(out)
 }
 
 /// Captures manifest reusing unchanged `(size, mtime_ns, mode)` hashes from `prev` and optionally tolerating
@@ -384,7 +507,17 @@ pub fn capture_manifest_incremental(
     tolerate_transient_missing: bool,
 ) -> std::io::Result<BTreeMap<PathBuf, FileSnapshotMeta>> {
     let mut out = BTreeMap::new();
-    walk_manifest(root, root, Path::new(""), prev, tolerate_transient_missing, &mut out)?;
+    let mut skipped = BTreeSet::new();
+    let mut policy = CachedirTargetPolicy::Discover(&mut skipped);
+    walk_manifest(
+        root,
+        root,
+        Path::new(""),
+        prev,
+        tolerate_transient_missing,
+        &mut policy,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -394,6 +527,7 @@ fn walk_manifest(
     rel_parent: &Path,
     prev: Option<&BTreeMap<PathBuf, FileSnapshotMeta>>,
     tolerate_missing: bool,
+    target_policy: &mut CachedirTargetPolicy<'_>,
     out: &mut BTreeMap<PathBuf, FileSnapshotMeta>,
 ) -> std::io::Result<()> {
     let entries = match fs::read_dir(dir) {
@@ -426,7 +560,23 @@ fn walk_manifest(
             Err(e) => return Err(e),
         };
         if ft.is_dir() {
-            walk_manifest(root, &path, &rel, prev, tolerate_missing, out)?;
+            if name == "target" {
+                let skip = match target_policy {
+                    CachedirTargetPolicy::Discover(skipped) => {
+                        if is_cachedir_tagged(&path) {
+                            skipped.insert(rel.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    CachedirTargetPolicy::Fixed(skipped) => skipped.contains(&rel),
+                };
+                if skip {
+                    continue;
+                }
+            }
+            walk_manifest(root, &path, &rel, prev, tolerate_missing, target_policy, out)?;
         } else if ft.is_symlink() {
             let lmeta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,

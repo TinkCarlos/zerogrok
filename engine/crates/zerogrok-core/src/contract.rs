@@ -2,10 +2,12 @@
 
 use crate::guardrail::PidTreeTracker;
 use crate::merge_queue::compute_write_set;
-use crate::sandbox::{capture_manifest, resolve_safe_rel_path, FileSnapshotMeta};
+use crate::sandbox::{
+    capture_manifest, capture_manifest_fixed, resolve_safe_rel_path, FileSnapshotMeta,
+};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -31,12 +33,33 @@ pub fn compile_globs(patterns: &[String]) -> Result<GlobSet, String> {
 /// When `base_manifest` is `None` (shared live directory with no isolated sandbox baseline),
 /// only pure `SideEffectClass::ReadOnly` contracts with empty `write_scope_globs` AND empty
 /// `forbidden_patterns` skip directory-diff auditing; all writable or scoped/forbidden contracts fail closed.
+fn capture_authoritative_manifest(
+    dir: &Path,
+    skipped_targets: Option<&BTreeSet<PathBuf>>,
+) -> std::io::Result<BTreeMap<PathBuf, FileSnapshotMeta>> {
+    match skipped_targets {
+        Some(fixed) => capture_manifest_fixed(dir, fixed),
+        None => capture_manifest(dir),
+    }
+}
+
 pub fn verify_commit_contract(
     contract: &TaskContract,
     epoch: u32,
     sandbox_dir: &Path,
     base_manifest: Option<&BTreeMap<PathBuf, FileSnapshotMeta>>,
     handoff: &HandoffEnvelope,
+) -> GateReport {
+    verify_commit_contract_with_excluded(contract, epoch, sandbox_dir, base_manifest, handoff, None)
+}
+
+pub fn verify_commit_contract_with_excluded(
+    contract: &TaskContract,
+    epoch: u32,
+    sandbox_dir: &Path,
+    base_manifest: Option<&BTreeMap<PathBuf, FileSnapshotMeta>>,
+    handoff: &HandoffEnvelope,
+    skipped_cachedir_targets: Option<&BTreeSet<PathBuf>>,
 ) -> GateReport {
     let mut results = Vec::new();
 
@@ -86,7 +109,7 @@ pub fn verify_commit_contract(
                 });
             }
         }
-        Some(base_manifest) => match capture_manifest(sandbox_dir) {
+        Some(base_manifest) => match capture_authoritative_manifest(sandbox_dir, skipped_cachedir_targets) {
             Err(e) => {
                 results.push(GateCheckResult {
                     id: "scope_manifest".into(),
@@ -147,11 +170,12 @@ pub fn verify_commit_contract(
         },
     }
 
-    let gate_report = evaluate_objective_gates(
+    let gate_report = evaluate_objective_gates_with_excluded(
         sandbox_dir,
         &contract.objective_gates,
         base_manifest,
         &contract.forbidden_patterns,
+        skipped_cachedir_targets,
     );
     results.extend(gate_report.results);
 
@@ -169,6 +193,16 @@ pub fn evaluate_objective_gates(
     gates: &[ObjectiveGate],
     base_manifest: Option<&BTreeMap<PathBuf, FileSnapshotMeta>>,
     forbidden_patterns: &[String],
+) -> GateReport {
+    evaluate_objective_gates_with_excluded(work_dir, gates, base_manifest, forbidden_patterns, None)
+}
+
+pub fn evaluate_objective_gates_with_excluded(
+    work_dir: &Path,
+    gates: &[ObjectiveGate],
+    base_manifest: Option<&BTreeMap<PathBuf, FileSnapshotMeta>>,
+    forbidden_patterns: &[String],
+    skipped_cachedir_targets: Option<&BTreeSet<PathBuf>>,
 ) -> GateReport {
     let mut results = Vec::new();
     for gate in gates {
@@ -253,7 +287,7 @@ pub fn evaluate_objective_gates(
                     ok: false,
                     detail: Some("diff_non_empty requires isolated sandbox base_manifest".into()),
                 },
-                Some(base_manifest) => match capture_manifest(work_dir) {
+                Some(base_manifest) => match capture_authoritative_manifest(work_dir, skipped_cachedir_targets) {
                     Ok(cur) => {
                         let ws = compute_write_set(base_manifest, &cur);
                         let touched = ws.touched_paths();
@@ -287,7 +321,10 @@ pub fn evaluate_objective_gates(
                     ok: false,
                     detail: Some("no_forbidden_changes requires isolated sandbox base_manifest".into()),
                 },
-                Some(base_manifest) => match (capture_manifest(work_dir), compile_globs(forbidden_patterns)) {
+                Some(base_manifest) => match (
+                    capture_authoritative_manifest(work_dir, skipped_cachedir_targets),
+                    compile_globs(forbidden_patterns),
+                ) {
                     (Ok(cur), Ok(fset)) => {
                         let ws = compute_write_set(base_manifest, &cur);
                         let bad = ws.touched_paths().into_iter().find(|p| fset.is_match(p));

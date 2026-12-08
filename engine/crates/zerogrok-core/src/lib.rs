@@ -1279,6 +1279,13 @@ mod tests {
         let sb_root = tmp.join("sandboxes");
         fs::create_dir_all(real_cwd.join("crates/demo/src/target")).unwrap();
         fs::write(real_cwd.join("crates/demo/src/target/nested.rs"), "pub const X: i32 = 1;\n").unwrap();
+        fs::create_dir_all(real_cwd.join("engine/target/debug")).unwrap();
+        fs::write(
+            real_cwd.join("engine/target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n# Cargo build cache\n",
+        )
+        .unwrap();
+        fs::write(real_cwd.join("engine/target/debug/huge.bin"), "artifact").unwrap();
         std::os::unix::fs::symlink(&outside, real_cwd.join("config.yaml")).unwrap();
 
         // STD-10: Reverse containment (`real_cwd` inside `sandbox_dir`) must be rejected without deleting `real_cwd`.
@@ -1289,11 +1296,15 @@ mod tests {
         assert!(rev_err.is_err(), "STD-10: must reject real_cwd residing inside sandbox_dir");
         assert!(fake_inside_cwd.join("precious.txt").exists(), "must not wipe real_cwd");
 
-        // STD-10: Deep `crates/demo/src/target/nested.rs` must NOT be skipped by root `target` exclusion.
+        // STD-10: Deep `crates/demo/src/target/nested.rs` must NOT be skipped, while Cargo `engine/target` (with CACHEDIR.TAG) IS skipped.
         let sb1 = create_cow_sandbox(&real_cwd, &sb_root, "r-sym").unwrap();
         assert!(
             sb1.base_manifest.contains_key(&PathBuf::from("crates/demo/src/target/nested.rs")),
             "STD-10: nested src/target directory must be tracked in manifest"
+        );
+        assert!(
+            !sb1.base_manifest.contains_key(&PathBuf::from("engine/target/debug/huge.bin")),
+            "nested Cargo target/ with CACHEDIR.TAG must be skipped from manifest"
         );
 
         // STD-06: Replacing a symlink in sandbox with a regular file must NEVER overwrite the external symlink target!
@@ -3250,6 +3261,150 @@ mod tests {
         assert!(!outside_target.exists(), "WorkspaceWrite Seatbelt must block outside write");
 
         let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cachedir_tag_t0_fixed_and_authoritative_full_hash_regressions() {
+        let tmp = make_temp_dir("zg-t0-cachedir-hash");
+        let real_cwd = tmp.join("repo");
+        let sb_root = tmp.join("sandboxes");
+        fs::create_dir_all(real_cwd.join("crates/demo/src/target")).unwrap();
+        fs::write(real_cwd.join("crates/demo/src/target/tracked.rs"), "pub const A: i32 = 1;\n").unwrap();
+        fs::write(real_cwd.join("same_len.txt"), "AAAA").unwrap();
+        fs::create_dir_all(real_cwd.join("engine/target/debug")).unwrap();
+        fs::write(
+            real_cwd.join("engine/target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(real_cwd.join("engine/target/debug/bin.o"), "obj").unwrap();
+
+        let sb = create_cow_sandbox(&real_cwd, &sb_root, "r-t0").unwrap();
+        assert!(sb.skipped_cachedir_targets.contains(&PathBuf::from("engine/target")));
+        assert!(!sb.skipped_cachedir_targets.contains(&PathBuf::from("crates/demo/src/target")));
+
+        // 1. Removing engine/target/CACHEDIR.TAG in sandbox must NOT expose pre-existing build artifacts as added!
+        let _ = fs::remove_file(sb.sandbox_dir.join("engine/target/CACHEDIR.TAG"));
+        // 2. Forging CACHEDIR.TAG inside tracked crates/demo/src/target must NOT hide edits or mark tracked.rs deleted!
+        fs::write(
+            sb.sandbox_dir.join("crates/demo/src/target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(sb.sandbox_dir.join("crates/demo/src/target/tracked.rs"), "pub const A: i32 = 2;\n").unwrap();
+
+        // 3. Equal-size, same-mode, preserved-mtime mutation in sandbox must be caught by authoritative full hashing.
+        let orig_meta = fs::metadata(sb.sandbox_dir.join("same_len.txt")).unwrap();
+        fs::write(sb.sandbox_dir.join("same_len.txt"), "BBBB").unwrap();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(sb.sandbox_dir.join("same_len.txt"))
+            .unwrap();
+        let mtime = orig_meta.modified().unwrap();
+        let _ = file.set_modified(mtime);
+
+        let ctr = TaskContract {
+            contract_version: 1,
+            goal_spec: "test".into(),
+            write_scope_globs: vec!["crates/demo/**".into()],
+            forbidden_patterns: vec![],
+            side_effect_class: SideEffectClass::Idempotent,
+            compensation_cmd: None,
+            objective_gates: vec![ObjectiveGate::DiffNonEmpty {
+                id: "diff-same-len".into(),
+                path_globs: vec!["same_len.txt".into()],
+            }],
+            required_output_fields: vec![],
+            require_mcp_handoff: false,
+            ..Default::default()
+        };
+        let handoff = zerogrok_proto::HandoffEnvelope {
+            status: "done".into(),
+            summary: "ok".into(),
+            artifacts: vec![],
+            evidence: vec![],
+            open_issues: vec![],
+            structured_output: None,
+            gate_report: None,
+            source: "mcp_tool".into(),
+        };
+        let rep = crate::contract::verify_commit_contract_with_excluded(
+            &ctr,
+            1,
+            &sb.sandbox_dir,
+            Some(&sb.base_manifest),
+            &handoff,
+            Some(&sb.skipped_cachedir_targets),
+        );
+        // Must detect same_len.txt (so diff-same-len passes AND scope check catches same_len.txt outside crates/demo/**)
+        // AND must detect forged CACHEDIR.TAG without reporting engine/target/* artifacts!
+        let diff_gate = rep.results.iter().find(|r| r.id == "diff-same-len").unwrap();
+        assert!(diff_gate.ok, "authoritative full hash must detect equal-size preserved-mtime mutation");
+        assert!(
+            rep.results
+                .iter()
+                .any(|r| r.id == "write_scope" && !r.ok && r.detail.as_deref().unwrap_or("").contains("same_len.txt")),
+            "scope gate must catch same_len.txt mutation: {:?}",
+            rep.results
+        );
+        assert!(
+            !rep.results.iter().any(|r| r.detail.as_deref().unwrap_or("").contains("engine/target")),
+            "T0-skipped engine/target must stay skipped even if CACHEDIR.TAG is removed: {:?}",
+            rep.results
+        );
+        assert!(
+            !rep.results.iter().any(|r| r.detail.as_deref().unwrap_or("").contains("tracked.rs")),
+            "tracked.rs in forged CACHEDIR.TAG dir was modified within scope, not deleted: {:?}",
+            rep.results
+        );
+
+        // 4. Verify CopyFallback preserves skipped_cachedir_targets so post-merge NoForbiddenChanges does NOT trip on missing engine/target.
+        let copy_sb_dir = sb_root.join("copy-fallback-sb");
+        let copy_skipped = crate::sandbox::copy_dir_fallback_collecting(&real_cwd, &copy_sb_dir).unwrap();
+        assert!(copy_skipped.contains(&PathBuf::from("engine/target")));
+        assert!(!copy_sb_dir.join("engine/target").exists(), "CopyFallback omits tagged target/");
+        let (copy_base_manifest, _) = crate::sandbox::capture_manifest_t0(&copy_sb_dir).unwrap();
+        fs::write(copy_sb_dir.join("new_note.txt"), "ok").unwrap();
+        let copy_base_dir = sb_root.join("copy-fallback-base");
+        let _ = crate::sandbox::copy_dir_fallback_collecting(&copy_sb_dir, &copy_base_dir).unwrap();
+        let copy_handle = crate::sandbox::SandboxHandle {
+            run_id: "r-copy-fb".into(),
+            real_cwd: fs::canonicalize(&real_cwd).unwrap(),
+            cwd_identity: crate::sandbox::resolve_cwd_identity(&real_cwd).unwrap().1,
+            sandbox_dir: copy_sb_dir,
+            backend: crate::sandbox::SandboxBackend::CopyFallback,
+            base_manifest: copy_base_manifest,
+            skipped_cachedir_targets: copy_skipped,
+        };
+        let mq = SerialMergeQueue::new(&sb_root);
+        let outcome = mq
+            .enqueue_merge(
+                copy_handle,
+                copy_base_dir,
+                vec![ObjectiveGate::NoForbiddenChanges {
+                    id: "no-forbid-target".into(),
+                }],
+                || true,
+            )
+            .await;
+        assert_eq!(outcome.status, MergeStatus::Merged, "CopyFallback merge must succeed without false target/ deletion: {}", outcome.detail);
+
+        // 5. Verify CopyFallback integration clone (`clone_directory_with_excluded`) stays fixed to T0 exclusions
+        // even if a new CACHEDIR.TAG appears later inside a tracked `*/target` directory on real_cwd.
+        fs::write(
+            real_cwd.join("crates/demo/src/target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let fixed_copy_dir = sb_root.join("copy-fixed-excluded");
+        let fixed_set = std::collections::BTreeSet::from([PathBuf::from("engine/target")]);
+        let _ = crate::sandbox::clone_directory_with_excluded(&real_cwd, &fixed_copy_dir, &fixed_set).unwrap();
+        assert!(
+            fixed_copy_dir.join("crates/demo/src/target/tracked.rs").exists(),
+            "clone_directory_with_excluded must retain T0-tracked */target even if CACHEDIR.TAG was added later"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
