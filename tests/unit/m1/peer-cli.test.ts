@@ -689,4 +689,100 @@ describe('ZeroGrok Peer CLI (dist/cli/peer.mjs)', () => {
     assert.ok(Array.isArray(parsed.runIds) && parsed.runIds.length === 2);
     assert.equal(parsed.status, 'completed');
   });
+
+  it('retries transient bridge socket resets on idempotent peer_list and coalesces peer_list in bridge batch', async () => {
+    const http = await import('node:http');
+    let listRequests = 0;
+    let batchRequests = 0;
+    let dropFirstList = true;
+
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}') as { tool?: string; args?: Record<string, unknown> };
+        if (parsed.tool === 'peer_list') {
+          listRequests += 1;
+          if (dropFirstList) {
+            dropFirstList = false;
+            req.socket.destroy();
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            isError: false,
+            data: { bots: [{ id: 'w1', name: 'Worker One', agent: 'codex', permissionMode: 'plan' }] },
+            text: '',
+          }));
+          return;
+        }
+        if (parsed.tool === 'peer_batch') {
+          batchRequests += 1;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            isError: false,
+            data: {
+              summary: { total: 3, completed: 3, failed: 0, blocked: 0 },
+              results: [
+                { botId: 'w1', runId: 'r1', status: 'completed' },
+                { botId: 'w1', runId: 'r2', status: 'completed' },
+                { botId: 'w1', runId: 'r3', status: 'completed' },
+              ],
+            },
+            text: '',
+          }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const bridgeEnv = {
+      ...process.env,
+      ZEROGROK_BRIDGE_URL: `http://127.0.0.1:${addr.port}/cli-tool`,
+      ZEROGROK_BRIDGE_TOKEN: 'test-token',
+    };
+    try {
+      // 1. Transient socket reset on first peer_list attempt recovers via retry
+      const listOut = await execFileAsync(process.execPath, [PEER_CLI, 'list', '--json'], {
+        cwd: tmpDir,
+        env: bridgeEnv,
+        encoding: 'utf8',
+      });
+      const listData = JSON.parse(listOut.stdout) as { bots: Array<{ id: string }> };
+      assert.equal(listData.bots[0]?.id, 'w1');
+      assert.equal(listRequests, 2, 'must retry once after initial socket reset');
+
+      // 2. Bridge batch with 3 items coalesces peer_list to a single RPC call
+      listRequests = 0;
+      const batchOut = await execFileAsync(
+        process.execPath,
+        [
+          PEER_CLI,
+          'batch',
+          '--spec-json',
+          JSON.stringify({
+            calls: [
+              { bot: 'Worker One', task: 't1' },
+              { bot: 'Worker One', task: 't2' },
+              { bot: 'Worker One', task: 't3' },
+            ],
+          }),
+          '--json',
+        ],
+        { cwd: tmpDir, env: bridgeEnv, encoding: 'utf8' },
+      );
+      const batchData = JSON.parse(batchOut.stdout) as { summary: { completed: number } };
+      assert.equal(batchData.summary.completed, 3);
+      assert.equal(batchRequests, 1);
+      assert.equal(listRequests, 1, '3 concurrent resolveBotIdViaBridge calls must coalesce into 1 peer_list RPC');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

@@ -166,7 +166,7 @@ export function capMultiModelDispatchResultForMcp(
   return current;
 }
 
-export function jsonToolResult(payload: Record<string, unknown>, isError = false, compact = false) {
+export function jsonToolResult(payload: Record<string, unknown>, isError = false, compact = true) {
   return {
     ...(isError ? { isError: true } : {}),
     content: [{ type: 'text' as const, text: compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2) }],

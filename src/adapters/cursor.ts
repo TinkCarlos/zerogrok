@@ -16,13 +16,16 @@ import type {
   PermissionMode,
 } from '../shared/types.ts';
 import {
+  appendFailureDetail,
   buildCapabilities,
   buildPrompt,
   defaultCommandRunner,
-  formatCommandPreview,
   isBlockedFlagToken,
   isRealCommandRunner,
+  isRecord,
   resolveBinaryPath,
+  resolveExecuteStatus,
+  runAdapterInvocation,
   sanitizeExtraArgs,
   splitJsonLines,
   stripAnsi,
@@ -106,10 +109,6 @@ const CURSOR_CAPABILITIES = buildCapabilities({
   agent: 'cursor-agent -p --sandbox enabled --auto-review (strips --force/--yolo)',
   full: 'cursor-agent -p --force --yolo --approve-mcps --sandbox disabled (strips --auto-review)',
 });
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 const CURSOR_EFFORT_ORDER = ['none', 'minimal', 'low', 'default', 'medium', 'high', 'xhigh', 'max'] as const;
 const CURSOR_EFFORT_SUFFIX_RE = /^(.*)-(none|minimal|low|medium|high|xhigh|max)$/;
@@ -1144,23 +1143,7 @@ export const cursorAdapter: AgentAdapter = {
     req: ExecuteRequest,
     runner = defaultCommandRunner,
   ): Promise<ExecuteResult> {
-    const inv = this.buildInvocation(bot, req);
-    const commandPreview = formatCommandPreview(inv.cmd, inv.args);
-
-    let res;
-    try {
-      res = await runner({
-        cmd: inv.cmd,
-        args: inv.args,
-        cwd: inv.cwd,
-        env: inv.env,
-        stdin: inv.stdin,
-        timeoutMs: bot.timeoutMs,
-        signal: req.signal,
-      });
-    } finally {
-      await inv.cleanup?.();
-    }
+    const { inv, commandPreview, res } = await runAdapterInvocation(this, bot, req, runner);
 
     const { events, nonJsonLines } = splitJsonLines(res.stdout);
     const assistantTexts: string[] = [];
@@ -1233,23 +1216,16 @@ export const cursorAdapter: AgentAdapter = {
         (CURSOR_DENIAL_PATTERN.test(combinedFailureText) ||
           (hasError && /requires? (?:explicit )?(?:user )?approval|approval required/i.test(outputCandidate))));
 
-    let status: ExecuteResult['status'];
-    if (res.timedOut) {
-      status = 'timeout';
-    } else if (req.signal?.aborted) {
-      status = 'cancelled';
-    } else if (isDenied) {
-      status = 'denied';
-    } else if (res.exitCode !== 0 || resultIsError || resultSubtype === 'error' || topErrors.length > 0) {
-      status = 'failed';
-    } else {
-      status = 'completed';
-    }
-
-    let output = outputCandidate;
-    if ((status === 'failed' || status === 'denied') && combinedFailureText && !output.includes(combinedFailureText)) {
-      output = [output, combinedFailureText].filter(Boolean).join('\n\n');
-    }
+    const status = resolveExecuteStatus({
+      timedOut: res.timedOut,
+      aborted: req.signal?.aborted,
+      denied: isDenied,
+      failed: res.exitCode !== 0 || resultIsError || resultSubtype === 'error' || topErrors.length > 0,
+    });
+    const output =
+      status === 'failed' || status === 'denied'
+        ? appendFailureDetail(outputCandidate, combinedFailureText)
+        : outputCandidate;
 
     return {
       status,

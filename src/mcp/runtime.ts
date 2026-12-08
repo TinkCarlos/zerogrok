@@ -356,8 +356,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     'list_bots',
     {
       title: 'List ZeroGrok Bots',
-      description:
-        'List configured external agent bots (id, name, agent, permissionMode, routingPrompt, enabled) for task routing.',
+      description: 'List configured bots (id, name, agent, permissionMode, routingPrompt, enabled).',
       inputSchema: {
         includeDisabled: z.boolean().optional(),
       },
@@ -383,13 +382,51 @@ export function createBotRuntime(options: RuntimeOptions) {
     },
   );
 
+  const executeDispatchTool = async (
+    req: Parameters<BotRouter['dispatchBotMultiModel']>[0],
+    opts: { compactHandoffOutput: boolean; notifyOverview: boolean },
+  ) => {
+    try {
+      if (opts.notifyOverview) ensureCancelSignalWatcher();
+      if (req.multiModel === true || req.models !== undefined) {
+        if (req.multiModel === false) {
+          throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
+        }
+        const { isError, result } = await router.dispatchBotMultiModel(req);
+        const capped = capMultiModelDispatchResultForMcp(result, isError);
+        if (opts.notifyOverview) overviewBridge?.notifyChange();
+        return jsonToolResult(capped as unknown as Record<string, unknown>, isError, true);
+      }
+      const { isError, result } = await router.dispatchBot(req);
+      let outResult = result;
+      if (
+        opts.compactHandoffOutput &&
+        result.status !== 'running' &&
+        result.handoff &&
+        (Buffer.byteLength(result.output, 'utf8') > DEFAULT_SUMMARY_INLINE_BYTES ||
+          result.handoff.source !== 'fallback_excerpt')
+      ) {
+        outResult = {
+          ...result,
+          output: truncateUtf8(`[${result.handoff.status}] ${result.handoff.summary}`, 280),
+        };
+      }
+      const capped = capDispatchResultForMcp(outResult, isError);
+      if (opts.notifyOverview) overviewBridge?.notifyChange();
+      return jsonToolResult(capped as unknown as Record<string, unknown>, isError, true);
+    } catch (err) {
+      if (opts.notifyOverview) overviewBridge?.notifyChange();
+      return errorToolResult(err);
+    }
+  };
+
   registerAppTool(
     server,
     'dispatch_bot',
     {
       title: 'Dispatch Task to Agent Bot',
       description:
-        'Delegate a task to a configured external agent bot (pi, codex, cursor, opencode, antigravity, acp) via zerogrokd TaskSlot + APFS CoW sandbox so the target CLI executes safely and returns a concise HandoffEnvelope summary (plus structured failureReport when non-completed). Normal tasks MUST run single-model (default primary profile). ONLY for important tasks (e.g. high-stakes code review/audit), set multiModel=true (or models=[...]) to fan out multiple configured models of the same bot concurrently on the EXACT SAME task (writable modes skip auto-merge and export isolated .patch files); running different models of the same bot on different tasks is strictly forbidden (multi_model_task_mismatch). For complex or splittable independent subtasks with the primary model, multiple concurrent instances of the same bot may be dispatched in parallel (hard cap: max 5 active instances per bot; default isolationMode="cow" allows sharing the same cwd safely, whereas explicit "shared" requires disjoint subdirectory cwds). Permitted bots receive the ZeroGrok MCP bridge (submit_handoff, peer_list, peer_call, peer_batch, peer_dispatch, peer_wait, peer_read, peer_hot_swap; enforced by allowedPeerIds) or $ZEROGROK_PEER_CLI fallback. timeoutMs defaults to 0 (unlimited wall-clock time); idleTimeoutMs (default 300000ms, 0 disables) guards against silent stalls. Recoverable epoch-1 failures perform at most 1 silent auto-retry with prior progress; subsequent failures settle with failureReport so the coordinator can inspect progress and hot_swap_slot.',
+        'Delegate a task to a configured bot (returns HandoffEnvelope + failureReport on failure). Single-model by default; use multiModel=true/models=[...] ONLY for high-stakes tasks on the exact same task (writable modes export .patch). Up to 5 concurrent primary-model runs/bot (cow shares cwd; shared needs disjoint cwds). timeoutMs=0 unlimited; idleTimeoutMs=300000ms. Epoch-1 recoverable failures auto-retry once.',
       inputSchema: {
         botId: z.string().min(1),
         task: z.string().min(1),
@@ -415,102 +452,8 @@ export function createBotRuntime(options: RuntimeOptions) {
         },
       },
     },
-    async (
-      {
-        botId,
-        task,
-        cwd,
-        conversationId,
-        context,
-        timeoutMs,
-        idleTimeoutMs,
-        waitMs,
-        isolationMode,
-        writeScopeGlobs,
-        forbiddenPatterns,
-        objectiveGates,
-        supervision,
-        dependsOnSlots,
-        requireMcpHandoff,
-        multiModel,
-        models,
-      },
-      extra,
-    ) => {
-      try {
-        ensureCancelSignalWatcher();
-        if (multiModel === true || models !== undefined) {
-          if (multiModel === false) {
-            throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
-          }
-          const { isError, result } = await router.dispatchBotMultiModel({
-            botId,
-            task,
-            cwd,
-            conversationId,
-            context,
-            timeoutMs,
-            idleTimeoutMs,
-            waitMs,
-            isolationMode,
-            writeScopeGlobs,
-            forbiddenPatterns,
-            objectiveGates,
-            supervision,
-            dependsOnSlots,
-            requireMcpHandoff,
-            multiModel,
-            models,
-            signal: extra.signal,
-          });
-          const capped = capMultiModelDispatchResultForMcp(result, isError);
-          overviewBridge?.notifyChange();
-          return jsonToolResult(capped as unknown as Record<string, unknown>, isError, true);
-        }
-        const { isError, result } = await router.dispatchBot({
-          botId,
-          task,
-          cwd,
-          conversationId,
-          context,
-          timeoutMs,
-          idleTimeoutMs,
-          waitMs,
-          isolationMode,
-          writeScopeGlobs,
-          forbiddenPatterns,
-          objectiveGates,
-          supervision,
-          dependsOnSlots,
-          requireMcpHandoff,
-          signal: extra.signal,
-        });
-        let compactResult = result;
-        if (
-          result.status !== 'running' &&
-          result.handoff &&
-          (Buffer.byteLength(result.output, 'utf8') > DEFAULT_SUMMARY_INLINE_BYTES ||
-            result.handoff.source !== 'fallback_excerpt')
-        ) {
-          const frNote = result.failureReport
-            ? `\nFailureReport: [${result.failureReport.category}] steps=${result.failureReport.stepsCompleted} tools=${result.failureReport.toolCallsTotal} recommended=${result.failureReport.recommendedAction}${result.failureReport.touchedFiles.length ? ` files=${result.failureReport.touchedFiles.join(', ')}` : ''}`
-            : '';
-          const ptr = result.outputRef
-            ? `\n(Full output: ${result.outputRef.bytes} bytes; call get_bot_runs({ runId: "${result.runId}", includeFullOutput: true }))`
-            : '';
-          compactResult = {
-            ...result,
-            output: `[${result.handoff.status}] ${result.handoff.summary}${frNote}${ptr}`,
-          };
-        }
-        const capped = capDispatchResultForMcp(compactResult, isError);
-        overviewBridge?.notifyChange();
-        return jsonToolResult(capped as unknown as Record<string, unknown>, isError, true);
-      } catch (err) {
-        overviewBridge?.notifyChange();
-        return errorToolResult(err);
-      }
-    },
+    (args, extra) =>
+      executeDispatchTool({ ...args, signal: extra.signal }, { compactHandoffOutput: true, notifyOverview: true }),
   );
 
   const runQuerySchema = {
@@ -744,7 +687,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     {
       title: 'Get Bot Execution Runs',
       description:
-        'Retrieve execution run records for ZeroGrok bots with live process liveness (pid/alive), idleMs, lastProgress, recentStderr, compact handoff summaries, structured failureReport diagnostics on non-completed runs, and peer-to-peer childRuns + treeSummary when querying a runId. Pass includeFullOutput=true to hydrate full disk output when needed.',
+        'Query bot runs with liveness, handoffs, failureReport, and childRuns/treeSummary for a runId. Pass waitMs to long-poll or includeFullOutput=true for full disk output.',
       inputSchema: runQuerySchema,
     },
     async (args, extra) => {
@@ -762,7 +705,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     {
       title: 'Bypass Hot-Swap TaskSlot',
       description:
-        'Bypass upstream parent and atomically hot-swap a zerogrokd TaskSlot (identified by slotId and/or runId) to epoch+1, carrying over failed-attempt progress summary, CoW sandbox edits, and downstream child run links.',
+        'Atomically hot-swap a TaskSlot (by slotId/runId) to epoch+1, carrying over progress, CoW edits, and child links.',
       inputSchema: {
         slotId: z.string().trim().min(1).optional(),
         runId: z.string().trim().min(1).optional(),
@@ -843,7 +786,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     {
       title: 'Cancel Bot Run',
       description:
-        'Cancel a running bot execution (or its entire rootRunId call tree when cascade=true), or cancel all active runs (all=true, optional projectId) and reap their descendant process trees.',
+        'Cancel a running bot (cascade=true cancels its call tree) or all active runs (all=true, optional projectId).',
       inputSchema: cancelInputSchema,
     },
     async (args) => {
@@ -861,8 +804,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     'open_bot_manager',
     {
       title: 'Open ZeroGrok Manager',
-      description:
-        'Open the visual ZeroGrok manager UI to create, edit, enable/disable, check CLI health, test, or delete external agent bots.',
+      description: 'Open the visual ZeroGrok manager UI (bots, runs, health, live).',
       inputSchema: {
         view: z.enum(['bots', 'runs', 'health', 'live']).optional(),
       },
@@ -1342,43 +1284,11 @@ export function createBotRuntime(options: RuntimeOptions) {
       },
       _meta: appOnlyMeta,
     },
-    async ({ botId, task, cwd, context, timeoutMs, idleTimeoutMs, waitMs, multiModel, models }, extra) => {
-      try {
-        if (multiModel === true || models !== undefined) {
-          if (multiModel === false) {
-            throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
-          }
-          const { isError, result } = await router.dispatchBotMultiModel({
-            botId,
-            task,
-            cwd,
-            context,
-            timeoutMs,
-            idleTimeoutMs,
-            waitMs: waitMs ?? DEFAULT_SYNC_WAIT_MS,
-            multiModel,
-            models,
-            signal: extra.signal,
-          });
-          const capped = capMultiModelDispatchResultForMcp(result, isError);
-          return jsonToolResult(capped as unknown as Record<string, unknown>, isError, true);
-        }
-        const { isError, result } = await router.dispatchBot({
-          botId,
-          task,
-          cwd,
-          context,
-          timeoutMs,
-          idleTimeoutMs,
-          waitMs: waitMs ?? DEFAULT_SYNC_WAIT_MS,
-          signal: extra.signal,
-        });
-        const capped = capDispatchResultForMcp(result, isError);
-        return jsonToolResult(capped as unknown as Record<string, unknown>, isError, true);
-      } catch (err) {
-        return errorToolResult(err);
-      }
-    },
+    (args, extra) =>
+      executeDispatchTool(
+        { ...args, waitMs: args.waitMs ?? DEFAULT_SYNC_WAIT_MS, signal: extra.signal },
+        { compactHandoffOutput: false, notifyOverview: false },
+      ),
   );
 
   server.registerTool(

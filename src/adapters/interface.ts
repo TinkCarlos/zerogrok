@@ -79,8 +79,59 @@ export interface ExecuteRequest {
   signal?: AbortSignal;
 }
 
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 export function isEmptyNativeResponse(message: string): boolean {
   return /^(?:Error:\s*)?\[EMPTY_NATIVE_RESPONSE\]/.test(message.trim());
+}
+
+export async function runAdapterInvocation(
+  adapter: Pick<AgentAdapter, 'buildInvocation' | 'buildResumeInvocation'>,
+  bot: BotConfig,
+  req: ExecuteRequest,
+  runner: CommandRunner,
+  overrides?: { signal?: AbortSignal; onStderr?: (chunk: string) => void },
+): Promise<{ inv: InvocationSpec; commandPreview: string; res: CommandResult }> {
+  const inv =
+    req.resumeSessionId?.trim() && adapter.buildResumeInvocation
+      ? adapter.buildResumeInvocation(bot, { ...req, sessionId: req.resumeSessionId.trim() })
+      : adapter.buildInvocation(bot, req);
+  const commandPreview = formatCommandPreview(inv.cmd, inv.args);
+  try {
+    const res = await runner({
+      cmd: inv.cmd,
+      args: inv.args,
+      cwd: inv.cwd,
+      ...(inv.env ? { env: inv.env } : {}),
+      ...(inv.unsetEnv ? { unsetEnv: inv.unsetEnv } : {}),
+      ...(inv.stdin !== undefined ? { stdin: inv.stdin } : {}),
+      timeoutMs: bot.timeoutMs,
+      signal: overrides?.signal ?? req.signal,
+      ...(overrides?.onStderr ? { onStderr: overrides.onStderr } : {}),
+    });
+    return { inv, commandPreview, res };
+  } finally {
+    await inv.cleanup?.().catch(() => {});
+  }
+}
+
+export function resolveExecuteStatus(opts: {
+  timedOut?: boolean;
+  aborted?: boolean;
+  denied?: boolean;
+  failed?: boolean;
+}): ExecuteResult['status'] {
+  if (opts.timedOut) return 'timeout';
+  if (opts.aborted) return 'cancelled';
+  if (opts.denied) return 'denied';
+  if (opts.failed) return 'failed';
+  return 'completed';
+}
+
+export function appendFailureDetail(output: string, detail: string): string {
+  return detail && !output.includes(detail) ? [output, detail].filter(Boolean).join('\n\n') : output;
 }
 
 export interface ExecuteResult {

@@ -18,6 +18,7 @@ const REQUIRED_DIST_FILES = [
   'dist/adapters/pi-ask-guard.mjs',
   'dist/adapters/pi-bridge.mjs',
   'dist/cli/peer.mjs',
+  'dist/cli/peer-standalone.mjs',
   'dist/cli/acp-runner.mjs',
   'dist/ui/manager.html',
   'dist/ui/inline-card.html',

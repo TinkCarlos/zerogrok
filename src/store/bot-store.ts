@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { link, lstat, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { getDirectoryIdentity, resolveProjectPath } from '../shared/project-path.ts';
 import { deadRunPatch, isProcessAlive, STALE_NO_PID_MS } from '../shared/run-liveness.ts';
@@ -238,6 +238,59 @@ interface RunsFileShape {
   runs: BotRunRecord[];
 }
 
+interface StatSignature {
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+interface IndexedCache<T> {
+  sig: StatSignature;
+  items: T[];
+  byId: Map<string, T>;
+}
+
+function statSigOf(st: { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }): StatSignature {
+  return { ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+}
+
+function sameStatSig(a: StatSignature, b: StatSignature): boolean {
+  return a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+function buildIndexedCache<T>(sig: StatSignature, items: T[], getId: (item: T) => string): IndexedCache<T> {
+  // Round-trip through JSON so cached objects match on-disk JSON.parse (no undefined-valued own properties).
+  const cloned = JSON.parse(JSON.stringify(items)) as T[];
+  const byId = new Map<string, T>();
+  for (const item of cloned) byId.set(getId(item), item);
+  return { sig, items: cloned, byId };
+}
+
+function reconcileActiveRuns(runs: BotRunRecord[], nowMs: number): { active: BotRunRecord[]; reconciled: boolean } {
+  const active: BotRunRecord[] = [];
+  let reconciled = false;
+  for (const [index, run] of runs.entries()) {
+    if (run.status !== 'running') continue;
+    if (isProcessAlive(run.pid ?? run.ownerPid)) {
+      active.push(run);
+      continue;
+    }
+    // A live owner may still save the result of a CLI that has already exited.
+    if (run.pid !== undefined && isProcessAlive(run.ownerPid)) continue;
+    if (
+      run.pid === undefined &&
+      run.ownerPid === undefined &&
+      nowMs - Date.parse(run.startedAt) <= STALE_NO_PID_MS
+    ) {
+      continue;
+    }
+    runs[index] = { ...run, ...deadRunPatch(run, nowMs) };
+    reconciled = true;
+  }
+  return { active, reconciled };
+}
+
 export class BotStore {
   readonly dataDir: string;
   private readonly botsPath: string;
@@ -249,6 +302,8 @@ export class BotStore {
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
   private queue: Promise<unknown> = Promise.resolve();
+  private botsCache: IndexedCache<BotConfig> | null = null;
+  private runsCache: IndexedCache<BotRunRecord> | null = null;
 
   constructor(options: { dataDir?: string; maxRuns?: number; lockTimeoutMs?: number; staleLockMs?: number } = {}) {
     this.dataDir = resolveDataDir(options.dataDir);
@@ -319,14 +374,15 @@ export class BotStore {
     return this.enqueue(() => this.withFileLock(op));
   }
 
-  private async atomicWriteJson(filePath: string, payload: unknown): Promise<void> {
+  private async atomicWriteJson(filePath: string, payload: unknown, compact = false): Promise<void> {
     await mkdir(this.dataDir, { recursive: true });
     const tmpPath = path.join(
       this.dataDir,
       `.${path.basename(filePath)}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`,
     );
     try {
-      await writeFile(tmpPath, JSON.stringify(payload, null, 2) + '\n', {
+      const serialized = compact ? JSON.stringify(payload) : `${JSON.stringify(payload, null, 2)}\n`;
+      await writeFile(tmpPath, serialized, {
         encoding: 'utf8',
         mode: 0o600,
       });
@@ -337,34 +393,98 @@ export class BotStore {
     }
   }
 
-  private async readArrayFile(
-    filePath: string,
-    key: 'bots' | 'runs',
-  ): Promise<unknown[]> {
+  private async readJsonObjectFile(filePath: string, invalidMessage: string): Promise<Record<string, unknown> | null> {
     let rawText: string;
     try {
       rawText = await readFile(filePath, 'utf8');
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw err;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      await this.quarantineCorruptFile(filePath, err);
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      await this.quarantineCorruptFile(filePath, new Error(invalidMessage));
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  private async loadIndexedCollection<T>(
+    filePath: string,
+    key: 'bots' | 'runs',
+    getCache: () => IndexedCache<T> | null,
+    setCache: (next: IndexedCache<T> | null) => void,
+    normalize: (rawList: unknown[]) => T[],
+    getId: (item: T) => string,
+  ): Promise<IndexedCache<T>> {
+    const empty: IndexedCache<T> = { sig: { ino: 0n, size: 0n, mtimeNs: 0n, ctimeNs: 0n }, items: [], byId: new Map() };
+    let currentStat;
+    try {
+      currentStat = await stat(filePath, { bigint: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        setCache(null);
+        return empty;
+      }
+      throw err;
+    }
+    const existing = getCache();
+    if (existing && sameStatSig(existing.sig, statSigOf(currentStat))) {
+      return existing;
+    }
+
+    let rawText: string;
+    let fileSig: StatSignature;
+    let fh;
+    try {
+      fh = await open(filePath, 'r');
+      const [fhStat, text] = await Promise.all([fh.stat({ bigint: true }), fh.readFile({ encoding: 'utf8' })]);
+      fileSig = statSigOf(fhStat);
+      rawText = text;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        setCache(null);
+        return empty;
+      }
+      throw err;
+    } finally {
+      await fh?.close().catch(() => {});
     }
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawText);
     } catch (err) {
+      setCache(null);
       await this.quarantineCorruptFile(filePath, err);
-      return [];
+      return empty;
     }
 
-    if (Array.isArray(parsed)) return parsed;
-    if (parsed && typeof parsed === 'object') {
+    let rawList: unknown[] | undefined;
+    if (Array.isArray(parsed)) {
+      rawList = parsed;
+    } else if (parsed && typeof parsed === 'object') {
       const candidate = (parsed as Record<string, unknown>)[key];
-      if (Array.isArray(candidate)) return candidate;
+      if (Array.isArray(candidate)) rawList = candidate;
+    }
+    if (!rawList) {
+      setCache(null);
+      await this.quarantineCorruptFile(filePath, new Error(`Invalid ${key} file structure`));
+      return empty;
     }
 
-    await this.quarantineCorruptFile(filePath, new Error(`Invalid ${key} file structure`));
-    return [];
+    const items = normalize(rawList);
+    const byId = new Map<string, T>();
+    for (const item of items) byId.set(getId(item), item);
+    const next: IndexedCache<T> = { sig: fileSig, items, byId };
+    setCache(next);
+    return next;
   }
 
   private async quarantineCorruptFile(filePath: string, err: unknown): Promise<void> {
@@ -373,39 +493,67 @@ export class BotStore {
     await rename(filePath, quarantinePath).catch(() => {});
   }
 
+  private loadBotsCache(): Promise<IndexedCache<BotConfig>> {
+    return this.loadIndexedCollection(
+      this.botsPath,
+      'bots',
+      () => this.botsCache,
+      (next) => { this.botsCache = next; },
+      (rawList) => {
+        const seenIds = new Set<string>();
+        const seenNames = new Set<string>();
+        const result: BotConfig[] = [];
+        for (const item of rawList) {
+          const bot = normalizeBotRecord(item);
+          if (!bot) continue;
+          const nameKey = bot.name.toLowerCase();
+          if (seenIds.has(bot.id) || seenNames.has(nameKey)) continue;
+          seenIds.add(bot.id);
+          seenNames.add(nameKey);
+          result.push(bot);
+        }
+        return result;
+      },
+      (b) => b.id,
+    );
+  }
+
   private async loadBotsInternal(): Promise<BotConfig[]> {
-    const rawList = await this.readArrayFile(this.botsPath, 'bots');
-    const seenIds = new Set<string>();
-    const seenNames = new Set<string>();
-    const result: BotConfig[] = [];
-    for (const item of rawList) {
-      const bot = normalizeBotRecord(item);
-      if (!bot) continue;
-      const nameKey = bot.name.toLowerCase();
-      if (seenIds.has(bot.id) || seenNames.has(nameKey)) continue;
-      seenIds.add(bot.id);
-      seenNames.add(nameKey);
-      result.push(bot);
-    }
-    return result;
+    const cache = await this.loadBotsCache();
+    return cache.items.map((b) => structuredClone(b));
   }
 
   private async saveBotsInternal(bots: BotConfig[]): Promise<void> {
     const payload: BotsFileShape = { version: 1, bots };
     await this.atomicWriteJson(this.botsPath, payload);
+    const st = await stat(this.botsPath, { bigint: true }).catch(() => null);
+    this.botsCache = st ? buildIndexedCache(statSigOf(st), bots, (b) => b.id) : null;
+  }
+
+  private loadRunsCache(): Promise<IndexedCache<BotRunRecord>> {
+    return this.loadIndexedCollection(
+      this.runsPath,
+      'runs',
+      () => this.runsCache,
+      (next) => { this.runsCache = next; },
+      (rawList) => {
+        const seenIds = new Set<string>();
+        const result: BotRunRecord[] = [];
+        for (const item of rawList) {
+          const run = normalizeRunRecord(item);
+          if (!run || seenIds.has(run.runId)) continue;
+          seenIds.add(run.runId);
+          result.push(run);
+        }
+        return result;
+      },
+      (r) => r.runId,
+    );
   }
 
   private async loadRunsInternal(): Promise<BotRunRecord[]> {
-    const rawList = await this.readArrayFile(this.runsPath, 'runs');
-    const seenIds = new Set<string>();
-    const result: BotRunRecord[] = [];
-    for (const item of rawList) {
-      const run = normalizeRunRecord(item);
-      if (!run || seenIds.has(run.runId)) continue;
-      seenIds.add(run.runId);
-      result.push(run);
-    }
-    return result;
+    const cache = await this.loadRunsCache();
+    return cache.items.map((r) => structuredClone(r));
   }
 
   private async saveRunsInternal(runs: BotRunRecord[]): Promise<void> {
@@ -428,8 +576,11 @@ export class BotStore {
         retainedCount -= tree.length;
       }
     }
-    const payload: RunsFileShape = { version: 1, runs: runs.filter((run) => !evicted.has(run)) };
-    await this.atomicWriteJson(this.runsPath, payload);
+    const retained = runs.filter((run) => !evicted.has(run));
+    const payload: RunsFileShape = { version: 1, runs: retained };
+    await this.atomicWriteJson(this.runsPath, payload, true);
+    const st = await stat(this.runsPath, { bigint: true }).catch(() => null);
+    this.runsCache = st ? buildIndexedCache(statSigOf(st), retained, (r) => r.runId) : null;
     if (evicted.size > 0) {
       await this.removeEvictedRunFiles(Array.from(evicted, (run) => run.runId));
     }
@@ -469,35 +620,14 @@ export class BotStore {
   }
 
   private async loadPrefsInternal(): Promise<UiPrefs> {
-    let rawText: string;
-    try {
-      rawText = await readFile(this.prefsPath, 'utf8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
-      throw err;
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch (err) {
-      await this.quarantineCorruptFile(this.prefsPath, err);
-      return {};
-    }
-
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      await this.quarantineCorruptFile(this.prefsPath, new Error('Invalid ui-prefs file structure'));
-      return {};
-    }
-
-    const rawLocale = (parsed as { locale?: unknown }).locale;
-    const rawTheme = (parsed as { theme?: unknown }).theme;
+    const parsed = await this.readJsonObjectFile(this.prefsPath, 'Invalid ui-prefs file structure');
+    if (!parsed) return {};
     const prefs: UiPrefs = {};
-    if (typeof rawLocale === 'string' && (UI_LOCALES as readonly string[]).includes(rawLocale)) {
-      prefs.locale = rawLocale as UiLocale;
+    if (typeof parsed.locale === 'string' && (UI_LOCALES as readonly string[]).includes(parsed.locale)) {
+      prefs.locale = parsed.locale as UiLocale;
     }
-    if (typeof rawTheme === 'string' && (UI_THEMES as readonly string[]).includes(rawTheme)) {
-      prefs.theme = rawTheme as UiTheme;
+    if (typeof parsed.theme === 'string' && (UI_THEMES as readonly string[]).includes(parsed.theme)) {
+      prefs.theme = parsed.theme as UiTheme;
     }
     return prefs;
   }
@@ -551,42 +681,17 @@ export class BotStore {
   }
 
   private async loadAgentOptionsCacheInternal(): Promise<Partial<Record<AgentType, AgentOptionsCatalog>>> {
-    let rawText: string;
-    try {
-      rawText = await readFile(this.optionsCachePath, 'utf8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
-      throw err;
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch (err) {
-      await this.quarantineCorruptFile(this.optionsCachePath, err);
-      return {};
-    }
-
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      Array.isArray(parsed) ||
-      (parsed as { version?: unknown }).version !== 1 ||
-      !(parsed as { catalogs?: unknown }).catalogs ||
-      typeof (parsed as { catalogs?: unknown }).catalogs !== 'object' ||
-      Array.isArray((parsed as { catalogs?: unknown }).catalogs)
-    ) {
+    const parsed = await this.readJsonObjectFile(this.optionsCachePath, 'Invalid agent-options-cache file structure');
+    if (!parsed) return {};
+    if (parsed.version !== 1 || !parsed.catalogs || typeof parsed.catalogs !== 'object' || Array.isArray(parsed.catalogs)) {
       await this.quarantineCorruptFile(this.optionsCachePath, new Error('Invalid agent-options-cache file structure'));
       return {};
     }
-
-    const catalogs = (parsed as { catalogs: Record<string, unknown> }).catalogs;
+    const catalogs = parsed.catalogs as Record<string, unknown>;
     const result: Partial<Record<AgentType, AgentOptionsCatalog>> = {};
     for (const agent of AGENT_TYPES) {
       const entry = catalogs[agent];
-      if (isValidCachedCatalog(agent, entry)) {
-        result[agent] = entry;
-      }
+      if (isValidCachedCatalog(agent, entry)) result[agent] = entry;
     }
     return result;
   }
@@ -727,7 +832,10 @@ export class BotStore {
         rows[index] = { ...row, enabled, updatedAt };
         return { ...bot, enabled, updatedAt };
       });
-      if (changedCount > 0) await this.atomicWriteJson(this.botsPath, document);
+      if (changedCount > 0) {
+        await this.atomicWriteJson(this.botsPath, document);
+        this.botsCache = null;
+      }
       return { bots, changedCount, enabledCount: enabled ? bots.length : 0, total: bots.length };
     });
   }
@@ -738,8 +846,8 @@ export class BotStore {
 
   async getBot(id: string): Promise<BotConfig | undefined> {
     return this.enqueue(async () => {
-      const bots = await this.loadBotsInternal();
-      return bots.find((b) => b.id === id);
+      const hit = (await this.loadBotsCache()).byId.get(id);
+      return hit ? structuredClone(hit) : undefined;
     });
   }
 
@@ -822,77 +930,31 @@ export class BotStore {
         updatedAt: new Date().toISOString(),
       };
 
-      if (parsed.model !== undefined) {
-        if (parsed.model === null || parsed.model === '') delete next.model;
-        else next.model = parsed.model;
+      const clearableEmptyStringFields = [
+        'model', 'contextWindow', 'reasoningEffort', 'speedMode', 'systemPrompt', 'cliCommand',
+      ] as const;
+      const clearableEmptyArrayFields = ['extraModels', 'extraArgs', 'fallbackBotIds'] as const;
+      const clearableNullFields = [
+        'timeoutMs', 'idleTimeoutMs', 'allowedPeerIds', 'useAcp',
+        'maxTotalTokens', 'tokenWarningThreshold', 'sessionPersistence', 'warmPool', 'seatbeltProfile',
+      ] as const;
+      const nextMap = next as unknown as Record<string, unknown>;
+      const parsedMap = parsed as unknown as Record<string, unknown>;
+      for (const field of clearableEmptyStringFields) {
+        if (parsedMap[field] === undefined) continue;
+        if (parsedMap[field] === null || parsedMap[field] === '') delete nextMap[field];
+        else nextMap[field] = parsedMap[field];
       }
-      if (parsed.contextWindow !== undefined) {
-        if (parsed.contextWindow === null || parsed.contextWindow === '') delete next.contextWindow;
-        else next.contextWindow = parsed.contextWindow;
+      for (const field of clearableEmptyArrayFields) {
+        if (parsedMap[field] === undefined) continue;
+        if (parsedMap[field] === null || (Array.isArray(parsedMap[field]) && parsedMap[field].length === 0)) {
+          delete nextMap[field];
+        } else nextMap[field] = parsedMap[field];
       }
-      if (parsed.reasoningEffort !== undefined) {
-        if (parsed.reasoningEffort === null || parsed.reasoningEffort === '') delete next.reasoningEffort;
-        else next.reasoningEffort = parsed.reasoningEffort;
-      }
-      if (parsed.speedMode !== undefined) {
-        if (parsed.speedMode === null || parsed.speedMode === '') delete next.speedMode;
-        else next.speedMode = parsed.speedMode;
-      }
-      if (parsed.extraModels !== undefined) {
-        if (parsed.extraModels === null || parsed.extraModels.length === 0) delete next.extraModels;
-        else next.extraModels = parsed.extraModels;
-      }
-      if (parsed.systemPrompt !== undefined) {
-        if (parsed.systemPrompt === null || parsed.systemPrompt === '') delete next.systemPrompt;
-        else next.systemPrompt = parsed.systemPrompt;
-      }
-      if (parsed.timeoutMs !== undefined) {
-        if (parsed.timeoutMs === null) delete next.timeoutMs;
-        else next.timeoutMs = parsed.timeoutMs;
-      }
-      if (parsed.idleTimeoutMs !== undefined) {
-        if (parsed.idleTimeoutMs === null) delete next.idleTimeoutMs;
-        else next.idleTimeoutMs = parsed.idleTimeoutMs;
-      }
-      if (parsed.extraArgs !== undefined) {
-        if (parsed.extraArgs === null || parsed.extraArgs.length === 0) delete next.extraArgs;
-        else next.extraArgs = parsed.extraArgs;
-      }
-      if (parsed.allowedPeerIds !== undefined) {
-        if (parsed.allowedPeerIds === null) delete next.allowedPeerIds;
-        else next.allowedPeerIds = parsed.allowedPeerIds;
-      }
-      if (parsed.fallbackBotIds !== undefined) {
-        if (parsed.fallbackBotIds === null || parsed.fallbackBotIds.length === 0) delete next.fallbackBotIds;
-        else next.fallbackBotIds = parsed.fallbackBotIds;
-      }
-      if (parsed.cliCommand !== undefined) {
-        if (parsed.cliCommand === null || parsed.cliCommand === '') delete next.cliCommand;
-        else next.cliCommand = parsed.cliCommand;
-      }
-      if (parsed.useAcp !== undefined) {
-        if (parsed.useAcp === null) delete next.useAcp;
-        else next.useAcp = parsed.useAcp;
-      }
-      if (parsed.maxTotalTokens !== undefined) {
-        if (parsed.maxTotalTokens === null) delete next.maxTotalTokens;
-        else next.maxTotalTokens = parsed.maxTotalTokens;
-      }
-      if (parsed.tokenWarningThreshold !== undefined) {
-        if (parsed.tokenWarningThreshold === null) delete next.tokenWarningThreshold;
-        else next.tokenWarningThreshold = parsed.tokenWarningThreshold;
-      }
-      if (parsed.sessionPersistence !== undefined) {
-        if (parsed.sessionPersistence === null) delete next.sessionPersistence;
-        else next.sessionPersistence = parsed.sessionPersistence;
-      }
-      if (parsed.warmPool !== undefined) {
-        if (parsed.warmPool === null) delete next.warmPool;
-        else next.warmPool = parsed.warmPool;
-      }
-      if (parsed.seatbeltProfile !== undefined) {
-        if (parsed.seatbeltProfile === null) delete next.seatbeltProfile;
-        else next.seatbeltProfile = parsed.seatbeltProfile;
+      for (const field of clearableNullFields) {
+        if (parsedMap[field] === undefined) continue;
+        if (parsedMap[field] === null) delete nextMap[field];
+        else nextMap[field] = parsedMap[field];
       }
 
       const validated = BotConfigSchema.parse(next);
@@ -914,21 +976,22 @@ export class BotStore {
 
   async listRuns(filter: { botId?: string; runId?: string; limit?: number } = {}): Promise<BotRunRecord[]> {
     return this.enqueue(async () => {
-      const runs = await this.loadRunsInternal();
-      const filtered = runs.filter((r) => {
-        if (filter.botId && r.botId !== filter.botId) return false;
-        if (filter.runId && r.runId !== filter.runId) return false;
-        return true;
-      });
+      const cache = await this.loadRunsCache();
+      if (filter.runId) {
+        const hit = cache.byId.get(filter.runId);
+        if (!hit || (filter.botId && hit.botId !== filter.botId) || filter.limit === 0) return [];
+        return [structuredClone(hit)];
+      }
+      const filtered = filter.botId ? cache.items.filter((r) => r.botId === filter.botId) : cache.items;
       const limit = filter.limit !== undefined ? Math.max(0, filter.limit) : filtered.length;
-      return filtered.slice(0, limit);
+      return filtered.slice(0, limit).map((r) => structuredClone(r));
     });
   }
 
   async getRun(runId: string): Promise<BotRunRecord | undefined> {
     return this.enqueue(async () => {
-      const runs = await this.loadRunsInternal();
-      return runs.find((r) => r.runId === runId);
+      const hit = (await this.loadRunsCache()).byId.get(runId);
+      return hit ? structuredClone(hit) : undefined;
     });
   }
 
@@ -942,27 +1005,7 @@ export class BotStore {
       if (checkAdmission) checkAdmission(await this.loadBotsInternal(), settings);
       if (record.status !== 'running') return;
 
-      const nowMs = Date.now();
-      const active: BotRunRecord[] = [];
-      let reconciled = false;
-      for (const [index, run] of runs.entries()) {
-        if (run.status !== 'running') continue;
-        if (isProcessAlive(run.pid ?? run.ownerPid)) {
-          active.push(run);
-          continue;
-        }
-        if (run.pid !== undefined && isProcessAlive(run.ownerPid)) continue;
-        if (
-          run.pid === undefined &&
-          run.ownerPid === undefined &&
-          nowMs - Date.parse(run.startedAt) <= STALE_NO_PID_MS
-        ) {
-          continue;
-        }
-        runs[index] = { ...run, ...deadRunPatch(run, nowMs) };
-        reconciled = true;
-      }
-
+      const { active, reconciled } = reconcileActiveRuns(runs, Date.now());
       const canonicalCwd = normalizeCwd(record.cwd);
       const attributed = { ...record, canonicalCwd, cwdIdentity: getDirectoryIdentity(canonicalCwd) };
       const reason = busyReason(attributed, active, settings);
@@ -994,27 +1037,7 @@ export class BotStore {
       const settings = this.getPluginSettings();
       if (checkAdmission) checkAdmission(await this.loadBotsInternal(), settings);
 
-      const nowMs = Date.now();
-      const active: BotRunRecord[] = [];
-      let reconciled = false;
-      for (const [index, run] of runs.entries()) {
-        if (run.status !== 'running') continue;
-        if (isProcessAlive(run.pid ?? run.ownerPid)) {
-          active.push(run);
-          continue;
-        }
-        // A live owner may still save the result of a CLI that has already exited.
-        if (run.pid !== undefined && isProcessAlive(run.ownerPid)) continue;
-        if (
-          run.pid === undefined &&
-          run.ownerPid === undefined &&
-          nowMs - Date.parse(run.startedAt) <= STALE_NO_PID_MS
-        ) {
-          continue;
-        }
-        runs[index] = { ...run, ...deadRunPatch(run, nowMs) };
-        reconciled = true;
-      }
+      const { active, reconciled } = reconcileActiveRuns(runs, Date.now());
 
       const admittedActive: BotRunRecord[] = [...active];
       const results: BotRunRecord[] = [];

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync, watch } from 'node:fs';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -285,6 +285,9 @@ export interface DispatchRequest {
   multiModelTaskHash?: string;
   skipMerge?: boolean;
   preAdmittedRecord?: BotRunRecord;
+  _triedFallbackBotIds?: string[];
+  _fallbackCandidateIds?: string[];
+  _fallbackMaxPermissionMode?: PermissionMode;
 }
 
 export interface DispatchResponse {
@@ -569,6 +572,72 @@ export function resolveAllowedPeers(
   return candidates;
 }
 
+function formatPeerRosterLines(peers: readonly BotConfig[]): string[] {
+  return [...peers]
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map((peer) => {
+      const promptSnippet = peer.routingPrompt.replace(/\s+/g, ' ').trim().slice(0, 80);
+      const extraNote = peer.extraModels?.length
+        ? ` | models: ${resolveBotModelProfiles(peer).map(formatModelProfileLabel).join(', ')}`
+        : '';
+      return `- ${peer.id} | ${peer.name} (${peer.agent}:${peer.permissionMode})${extraNote} | ${promptSnippet}`;
+    });
+}
+
+function assertValidSyncWaitMs(waitMs: number): void {
+  if (!Number.isInteger(waitMs) || waitMs < MIN_SYNC_WAIT_MS || waitMs > MAX_SYNC_WAIT_MS) {
+    throw new BotRouterError(
+      'invalid_timeout',
+      `waitMs must be an integer between ${MIN_SYNC_WAIT_MS} and ${MAX_SYNC_WAIT_MS}`,
+    );
+  }
+}
+
+function buildPeerDispatchBase(
+  binding: BridgeRunBinding,
+  peerReq: {
+    botId: string;
+    task: string;
+    cwd?: string;
+    context?: string;
+    fromRunIds?: string[];
+    timeoutMs?: number;
+    idleTimeoutMs?: number;
+    multiModel?: boolean;
+    models?: string[];
+  },
+  opts: { waitMs: number; syncPeerCall?: boolean; signal?: AbortSignal },
+): DispatchRequest {
+  if (peerReq.context && peerReq.context.length > MAX_PEER_CONTEXT_CHARS) {
+    throw new BotRouterError(
+      'context_too_large',
+      `Peer context length ${peerReq.context.length} exceeds ${MAX_PEER_CONTEXT_CHARS} chars`,
+    );
+  }
+  if (peerReq.multiModel === false && peerReq.models !== undefined) {
+    throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
+  }
+  return {
+    botId: peerReq.botId,
+    task: peerReq.task,
+    cwd: peerReq.cwd?.trim() || binding.cwd,
+    context: peerReq.context,
+    fromRunIds: peerReq.fromRunIds,
+    timeoutMs: peerReq.timeoutMs,
+    idleTimeoutMs: peerReq.idleTimeoutMs,
+    waitMs: opts.waitMs,
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.syncPeerCall ? { syncPeerCall: true } : {}),
+    parentRunId: binding.runId,
+    requireActiveBridgeParent: true,
+    rootRunId: binding.rootRunId,
+    ...(binding.conversationId ? { conversationId: binding.conversationId } : {}),
+    callerBotId: binding.botId,
+    callDepth: binding.callDepth + 1,
+    callChain: binding.callChain,
+  };
+}
+
 function buildMcpBridgeContext(
   peers: readonly BotConfig[],
   callerBotId: string,
@@ -576,22 +645,14 @@ function buildMcpBridgeContext(
 ): string {
   const lines = [
     '[ZeroGrok MCP Collaboration]',
-    `Running as "${callerBotId}". ZeroGrok MCP server ("zerogrok") tools: ${allowedToolNames.join(', ')}.`,
+    `Running as "${callerBotId}". ZeroGrok MCP ("zerogrok") tools: ${allowedToolNames.join(', ')}.`,
   ];
   if (allowedToolNames.includes('peer_call')) {
     lines.push(
-      'Use peer_dispatch + peer_wait for non-blocking parallel delegation (continue local work while peers run, then call peer_wait before submit_handoff), peer_call / peer_batch for synchronous calls, peer_read to inspect full logs, and peer_hot_swap to retry/replace a failed child run with failureReport context (after engine 1x silent retry; revise task or swap fallback peer on repeated/non-recoverable failure). For complex or splittable independent subtasks, you may launch multiple concurrent instances of the same permitted bot with its primary model (up to 5 active instances per bot). Multi-model rule: normal tasks MUST run single-model (default); ONLY for important tasks (e.g. high-stakes review/audit) pass multiModel=true (or models=[...]) on ONE call to fan out multiple configured models of the same bot on the EXACT SAME task — never launch different models of the same bot on different tasks. Omit timeoutMs unless a strict deadline is required (0 = unlimited default with 300s idle-stall watchdog).',
+      'Prefer peer_dispatch + peer_wait for parallel delegation (collect via peer_wait before submit_handoff), peer_call/peer_batch for sync calls, peer_read for logs, peer_hot_swap to recover failed children (after 1x engine retry). Up to 5 concurrent primary-model instances/bot; multiModel=true (or models=[...]) ONLY for important tasks on the exact same task. Omit timeoutMs unless a hard deadline is needed (0 = unlimited, 300s idle watchdog).',
     );
     if (peers.length > 0) {
-      lines.push('Permitted peers:');
-      const sorted = [...peers].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      for (const peer of sorted) {
-        const promptSnippet = peer.routingPrompt.replace(/\s+/g, ' ').trim().slice(0, 80);
-        const extraNote = peer.extraModels?.length
-          ? ` | models: ${resolveBotModelProfiles(peer).map(formatModelProfileLabel).join(', ')}`
-          : '';
-        lines.push(`- ${peer.id} | ${peer.name} (${peer.agent}:${peer.permissionMode})${extraNote} | ${promptSnippet}`);
-      }
+      lines.push('Permitted peers:', ...formatPeerRosterLines(peers));
     }
   }
   return lines.join('\n');
@@ -602,29 +663,16 @@ function buildPeerRosterContext(
   callerBotId: string,
   cwd: string,
 ): string {
-  const sorted = [...peers].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const lines = [
+  return [
     '[ZeroGrok Peer Bots]',
-    `Running as "${callerBotId}". Call peers directly via shell instead of re-dispatching through Antigravity:`,
-    '- List: "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" list',
-    `- Call (sync): "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" call --bot <id> --cwd ${JSON.stringify(cwd)} --task "<task>" [--from-run <runId>]`,
-    `- Dispatch (async): "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" dispatch --bot <id> --cwd ${JSON.stringify(cwd)} --task "<task>" [--from-run <runId>]`,
-    '- Wait (async): "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" wait [--run-id <runId>] [--mode all|any] [--wait-ms <ms>]',
-    '- Batch: "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" batch --spec-file <path> [--cwd <dir>]',
-    '- Hot-Swap (recover failed child keeping progress & sandbox): "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" hot-swap --run-id <failedRunId> [--bot <fallbackId>] [--task "<revised>"] --progress-summary "<summary>" [--inherit-sandbox true|false]',
-    '- Detail: "$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI" read --run-id <runId> [--offset 0 --limit 4000]',
-    'If a peer call fails or times out (after the engine 1x silent retry), inspect its failureReport (progress, touchedFiles, reason) and run `hot-swap` with a concise `--progress-summary` (keeping CoW sandbox edits and downstream links) or re-dispatch with `--from-run <failedRunId>` rather than dropping the subtask.',
-    'For complex or splittable independent tasks, you may launch multiple concurrent instances of the same permitted bot with its primary model (up to 5 active instances per bot). Multi-model rule: normal tasks MUST stay single-model; ONLY for important tasks pass --multi-model (or --model <sel>) on ONE call to fan out multiple models of the same bot on the EXACT SAME task — never run different models of the same bot on different tasks.',
+    `Running as "${callerBotId}". Shell peer CLI ("$ZEROGROK_NODE_BIN" "$ZEROGROK_PEER_CLI"):`,
+    '- list | read --run-id <id> [--offset 0 --limit 4000] | wait [--run-id <id>] [--mode all|any] [--wait-ms <ms>]',
+    `- call|dispatch --bot <id> --cwd ${JSON.stringify(cwd)} --task "<task>" [--from-run <id>] | batch --spec-file <path> [--cwd <dir>]`,
+    '- hot-swap --run-id <failedId> [--bot <fallbackId>] [--task "<revised>"] --progress-summary "<summary>" [--inherit-sandbox true|false]',
+    'On failure/timeout (after 1x engine retry), inspect failureReport and run hot-swap with --progress-summary (keeps CoW edits & child links) or re-dispatch with --from-run. Up to 5 concurrent primary-model runs/bot; --multi-model/--model ONLY on the same important task.',
     'Available peers:',
-  ];
-  for (const peer of sorted) {
-    const promptSnippet = peer.routingPrompt.replace(/\s+/g, ' ').trim().slice(0, 80);
-    const extraNote = peer.extraModels?.length
-      ? ` | models: ${resolveBotModelProfiles(peer).map(formatModelProfileLabel).join(', ')}`
-      : '';
-    lines.push(`- ${peer.id} | ${peer.name} (${peer.agent}:${peer.permissionMode})${extraNote} | ${promptSnippet}`);
-  }
-  return lines.join('\n');
+    ...formatPeerRosterLines(peers),
+  ].join('\n');
 }
 
 function resolveCanonicalCwd(cwd: string): string {
@@ -898,7 +946,7 @@ export class BotRouter {
   private readonly autoRetriedSameBotSlots = new Set<string>();
   private readonly slotSwapMeta = new Map<
     string,
-    { baseContext?: string; requireMcpHandoff?: boolean; skipMerge?: boolean }
+    { baseContext?: string; requireMcpHandoff?: boolean; skipMerge?: boolean; callChain?: string[] }
   >();
   private readonly conversationIndex?: ConversationRunIndex;
   private readonly conversationCancelEpochs = new Map<string, number>();
@@ -941,9 +989,9 @@ export class BotRouter {
 
   private recordSlotSwapMeta(
     slotId: string,
-    meta: { baseContext?: string; requireMcpHandoff?: boolean; skipMerge?: boolean },
+    meta: { baseContext?: string; requireMcpHandoff?: boolean; skipMerge?: boolean; callChain?: string[] },
   ): void {
-    if (!meta.baseContext && !meta.requireMcpHandoff && !meta.skipMerge) return;
+    if (!meta.baseContext && !meta.requireMcpHandoff && !meta.skipMerge && !meta.callChain?.length) return;
     if (this.slotSwapMeta.has(slotId)) {
       this.slotSwapMeta.delete(slotId);
     } else if (this.slotSwapMeta.size >= 500) {
@@ -1022,67 +1070,19 @@ export class BotRouter {
         return { bots };
       },
       callPeer: async (binding, peerReq, signal): Promise<PeerCallBridgeResult> => {
-        if (peerReq.context && peerReq.context.length > MAX_PEER_CONTEXT_CHARS) {
-          throw new BotRouterError(
-            'context_too_large',
-            `Peer context length ${peerReq.context.length} exceeds ${MAX_PEER_CONTEXT_CHARS} chars`,
-          );
-        }
-
-        const targetCwd = peerReq.cwd?.trim() || binding.cwd;
-        const nextDepth = binding.callDepth + 1;
-        if (peerReq.multiModel === false && peerReq.models !== undefined) {
-          throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
-        }
+        const baseReq = buildPeerDispatchBase(binding, peerReq, { waitMs: MAX_SYNC_WAIT_MS, syncPeerCall: true, signal });
         if (peerReq.multiModel || peerReq.models !== undefined) {
           const multi = await this.dispatchBotMultiModel({
-            botId: peerReq.botId,
-            task: peerReq.task,
-            cwd: targetCwd,
-            context: peerReq.context,
-            fromRunIds: peerReq.fromRunIds,
-            timeoutMs: peerReq.timeoutMs,
-            idleTimeoutMs: peerReq.idleTimeoutMs,
-            waitMs: MAX_SYNC_WAIT_MS,
-            signal,
-            parentRunId: binding.runId,
-            syncPeerCall: true,
-            requireActiveBridgeParent: true,
-            rootRunId: binding.rootRunId,
-            ...(binding.conversationId ? { conversationId: binding.conversationId } : {}),
-            callerBotId: binding.botId,
-            callDepth: nextDepth,
-            callChain: binding.callChain,
+            ...baseReq,
             multiModel: peerReq.multiModel,
             models: peerReq.models,
           });
           const settledItems = await Promise.all(
             multi.result.runs.map(async (item) => {
-              let finalRec: BotRunRecord | undefined;
-              let trackedRunId = item.runId;
-              if (item.status === 'running') {
-                let current = await this.waitForRun(trackedRunId, MAX_SYNC_WAIT_MS, signal);
-                while (current && !signal.aborted) {
-                  if (current.supersededByRunId) {
-                    const latest = await this.resolveLatestEpochRun(current.runId);
-                    if (latest && latest.runId !== current.runId) {
-                      trackedRunId = latest.runId;
-                      current = await this.enrichRun(latest);
-                      continue;
-                    }
-                  }
-                  if (current.status !== 'running' && !this.activeRuns.get(current.runId)?.hotSwapping) {
-                    break;
-                  }
-                  current = await this.waitForRun(trackedRunId, MAX_SYNC_WAIT_MS, signal);
-                }
-                if (signal.aborted && (!current || current.status === 'running')) {
-                  this.activeRuns.get(trackedRunId)?.cancel('caller');
-                  current = await this.waitForRun(trackedRunId, 2_000).catch(() => current);
-                }
-                finalRec = current;
-              }
-              const r = finalRec;
+              const r =
+                item.status === 'running'
+                  ? await this.waitUntilSettledFollowingEpochs(item.runId, signal)
+                  : undefined;
               const rawError = r?.error ?? item.error;
               return {
                 runId: r?.runId ?? item.runId,
@@ -1136,52 +1136,14 @@ export class BotRouter {
           );
         }
 
-        const dispatchRes = await this.dispatchBot({
-          botId: peerReq.botId,
-          task: peerReq.task,
-          cwd: targetCwd,
-          context: peerReq.context,
-          fromRunIds: peerReq.fromRunIds,
-          timeoutMs: peerReq.timeoutMs,
-          idleTimeoutMs: peerReq.idleTimeoutMs,
-          waitMs: MAX_SYNC_WAIT_MS,
-          signal,
-          parentRunId: binding.runId,
-          syncPeerCall: true,
-          requireActiveBridgeParent: true,
-          rootRunId: binding.rootRunId,
-          ...(binding.conversationId ? { conversationId: binding.conversationId } : {}),
-          callerBotId: binding.botId,
-          callDepth: nextDepth,
-          callChain: binding.callChain,
-        });
+        const dispatchRes = await this.dispatchBot(baseReq);
 
-        let finalRec: BotRunRecord | undefined;
-        let trackedRunId = dispatchRes.result.runId;
-        if (dispatchRes.result.status === 'running') {
-          let current = await this.waitForRun(trackedRunId, MAX_SYNC_WAIT_MS, signal);
-          while (current && !signal.aborted) {
-            if (current.supersededByRunId) {
-              const latest = await this.resolveLatestEpochRun(current.runId);
-              if (latest && latest.runId !== current.runId) {
-                trackedRunId = latest.runId;
-                current = await this.enrichRun(latest);
-                continue;
-              }
-            }
-            if (current.status !== 'running' && !this.activeRuns.get(current.runId)?.hotSwapping) {
-              break;
-            }
-            current = await this.waitForRun(trackedRunId, MAX_SYNC_WAIT_MS, signal);
-          }
-          if (signal.aborted && (!current || current.status === 'running')) {
-            this.activeRuns.get(trackedRunId)?.cancel('caller');
-            current = await this.waitForRun(trackedRunId, 2_000).catch(() => current);
-          }
-          finalRec = current;
-        }
+        const finalRec =
+          dispatchRes.result.status === 'running'
+            ? await this.waitUntilSettledFollowingEpochs(dispatchRes.result.runId, signal)
+            : undefined;
 
-        const resolvedRunId = finalRec?.runId ?? trackedRunId;
+        const resolvedRunId = finalRec?.runId ?? dispatchRes.result.runId;
         const resolvedBotId = finalRec?.botId ?? dispatchRes.result.botId;
         const status = finalRec?.status ?? dispatchRes.result.status;
         const durationMs = finalRec?.durationMs ?? dispatchRes.result.durationMs;
@@ -1208,34 +1170,10 @@ export class BotRouter {
       },
       // Non-blocking peer delegation: spawns the child run with waitMs=0 so single-request HTTP closure never aborts it.
       dispatchPeer: async (binding, peerReq): Promise<PeerDispatchBridgeResult> => {
-        if (peerReq.context && peerReq.context.length > MAX_PEER_CONTEXT_CHARS) {
-          throw new BotRouterError(
-            'context_too_large',
-            `Peer context length ${peerReq.context.length} exceeds ${MAX_PEER_CONTEXT_CHARS} chars`,
-          );
-        }
-        const targetCwd = peerReq.cwd?.trim() || binding.cwd;
-        const nextDepth = binding.callDepth + 1;
-        if (peerReq.multiModel === false && peerReq.models !== undefined) {
-          throw new BotRouterError('invalid_request', 'models cannot be provided when multiModel is false.');
-        }
+        const baseReq = buildPeerDispatchBase(binding, peerReq, { waitMs: 0 });
         if (peerReq.multiModel || peerReq.models !== undefined) {
           const { result: multi } = await this.dispatchBotMultiModel({
-            botId: peerReq.botId,
-            task: peerReq.task,
-            cwd: targetCwd,
-            context: peerReq.context,
-            fromRunIds: peerReq.fromRunIds,
-            timeoutMs: peerReq.timeoutMs,
-            idleTimeoutMs: peerReq.idleTimeoutMs,
-            waitMs: 0,
-            parentRunId: binding.runId,
-            requireActiveBridgeParent: true,
-            rootRunId: binding.rootRunId,
-            ...(binding.conversationId ? { conversationId: binding.conversationId } : {}),
-            callerBotId: binding.botId,
-            callDepth: nextDepth,
-            callChain: binding.callChain,
+            ...baseReq,
             multiModel: peerReq.multiModel,
             models: peerReq.models,
           });
@@ -1260,23 +1198,7 @@ export class BotRouter {
             })),
           };
         }
-        const { result } = await this.dispatchBot({
-          botId: peerReq.botId,
-          task: peerReq.task,
-          cwd: targetCwd,
-          context: peerReq.context,
-          fromRunIds: peerReq.fromRunIds,
-          timeoutMs: peerReq.timeoutMs,
-          idleTimeoutMs: peerReq.idleTimeoutMs,
-          waitMs: 0,
-          parentRunId: binding.runId,
-          requireActiveBridgeParent: true,
-          rootRunId: binding.rootRunId,
-          ...(binding.conversationId ? { conversationId: binding.conversationId } : {}),
-          callerBotId: binding.botId,
-          callDepth: nextDepth,
-          callChain: binding.callChain,
-        });
+        const { result } = await this.dispatchBot(baseReq);
         const active = this.activeRuns.get(result.runId);
         const stored = active ? undefined : await this.store.getRun(result.runId);
         const startedAt = active
@@ -1388,13 +1310,16 @@ export class BotRouter {
           const sliceAc = new AbortController();
           await new Promise<void>((resolve) => {
             let done = false;
+            let t: NodeJS.Timeout | undefined;
             let onAbort: (() => void) | undefined;
             let treeWaiterSet: Set<() => void> | undefined;
+            let stopRunsWatch: (() => void) | undefined;
             const onTreeMilestone = () => finishWait();
             const finishWait = () => {
               if (done) return;
               done = true;
-              clearTimeout(t);
+              if (t) clearTimeout(t);
+              stopRunsWatch?.();
               sliceAc.abort();
               if (treeWaiterSet) {
                 treeWaiterSet.delete(onTreeMilestone);
@@ -1405,14 +1330,21 @@ export class BotRouter {
               if (onAbort && signal) signal.removeEventListener('abort', onAbort);
               resolve();
             };
+            t = setTimeout(finishWait, sliceMs);
+            t.unref();
             treeWaiterSet = this.rootCoordinatorWaiters.get(binding.rootRunId);
             if (!treeWaiterSet) {
               treeWaiterSet = new Set();
               this.rootCoordinatorWaiters.set(binding.rootRunId, treeWaiterSet);
             }
             treeWaiterSet.add(onTreeMilestone);
-            const t = setTimeout(finishWait, sliceMs);
-            t.unref();
+            if (hasCrossProcWithoutDaemon) {
+              stopRunsWatch = this.watchStoreRuns(finishWait);
+              // Close missed-event window between pre-loop collectSnapshots and fs.watch registration.
+              void collectSnapshots().then((fresh) => {
+                if (!done && checkSatisfied(fresh)) finishWait();
+              }, () => {});
+            }
             if (signal) {
               if (signal.aborted) {
                 finishWait();
@@ -1934,6 +1866,62 @@ export class BotRouter {
     return !NON_RECOVERABLE_FAILURE_KEYWORDS.some((kw) => lower.includes(kw));
   }
 
+  private selectEligibleFallbackBot(params: {
+    candidateIds: readonly string[];
+    triedBotIds: ReadonlySet<string>;
+    sourceBot: BotConfig | undefined;
+    bots: BotConfig[];
+    callerBotId: string | undefined;
+    settings: PluginSettings;
+    requireMcpHandoff: boolean;
+    callChain?: readonly string[];
+  }): BotConfig | undefined {
+    const { candidateIds, triedBotIds, sourceBot, bots, callerBotId, settings, requireMcpHandoff, callChain } = params;
+    if (!sourceBot) return undefined;
+    for (const candId of candidateIds) {
+      if (triedBotIds.has(candId)) continue;
+      if (callChain?.includes(candId)) continue;
+      const cand = bots.find((b) => b.id === candId && b.enabled);
+      if (!cand) continue;
+      if (PERMISSION_RANK[cand.permissionMode] > PERMISSION_RANK[sourceBot.permissionMode]) continue;
+      if (requireMcpHandoff && !supportsMcpBridge(this.registry.get(cand.agent), cand)) continue;
+      try {
+        this.requireDispatchAccess(candId, callerBotId, bots, settings);
+      } catch {
+        continue;
+      }
+      return cand;
+    }
+    return undefined;
+  }
+
+  private async waitUntilSettledFollowingEpochs(
+    initialRunId: string,
+    signal: AbortSignal,
+  ): Promise<BotRunRecord | undefined> {
+    let trackedRunId = initialRunId;
+    let current = await this.waitForRun(trackedRunId, MAX_SYNC_WAIT_MS, signal);
+    while (current && !signal.aborted) {
+      if (current.supersededByRunId) {
+        const latest = await this.resolveLatestEpochRun(current.runId);
+        if (latest && latest.runId !== current.runId) {
+          trackedRunId = latest.runId;
+          current = await this.enrichRun(latest);
+          continue;
+        }
+      }
+      if (current.status !== 'running' && !this.activeRuns.get(current.runId)?.hotSwapping) {
+        break;
+      }
+      current = await this.waitForRun(trackedRunId, MAX_SYNC_WAIT_MS, signal);
+    }
+    if (signal.aborted && (!current || current.status === 'running')) {
+      this.activeRuns.get(trackedRunId)?.cancel('caller');
+      current = await this.waitForRun(trackedRunId, 2_000).catch(() => current);
+    }
+    return current;
+  }
+
   private recordAutoRetriedSameBotSlot(slotId: string): void {
     if (this.autoRetriedSameBotSlots.has(slotId)) {
       this.autoRetriedSameBotSlots.delete(slotId);
@@ -2037,31 +2025,21 @@ export class BotRouter {
         new Set([...(sourceBot?.fallbackBotIds ?? []), ...(initialEpochBot?.fallbackBotIds ?? [])]),
       );
 
-      let chosenBot: BotConfig | undefined;
-      let swapReason = 'auto_recover_fallback';
       const settings = this.store.getPluginSettings();
-      const slotRequireMcpHandoff = Boolean(this.slotSwapMeta.get(slotId)?.requireMcpHandoff);
-      for (const candId of candidateIds) {
-        if (triedBotIds.has(candId)) continue;
-        const cand = bots.find((b) => b.id === candId && b.enabled);
-        if (!cand || !sourceBot) continue;
-        if (PERMISSION_RANK[cand.permissionMode] > PERMISSION_RANK[sourceBot.permissionMode]) {
-          continue;
-        }
-        if (slotRequireMcpHandoff) {
-          const candAdapter = this.registry.get(cand.agent);
-          if (!supportsMcpBridge(candAdapter, cand)) {
-            continue;
-          }
-        }
-        try {
-          this.requireDispatchAccess(candId, sourceRun.callerBotId, bots, settings);
-        } catch {
-          continue;
-        }
-        chosenBot = cand;
-        break;
-      }
+      const slotMeta = this.slotSwapMeta.get(slotId);
+      const slotRequireMcpHandoff = Boolean(slotMeta?.requireMcpHandoff);
+      const ancestorChain = slotMeta?.callChain ?? (sourceRun.callerBotId ? [sourceRun.callerBotId] : []);
+      let swapReason = 'auto_recover_fallback';
+      let chosenBot = this.selectEligibleFallbackBot({
+        candidateIds,
+        triedBotIds,
+        sourceBot,
+        bots,
+        callerBotId: sourceRun.callerBotId,
+        settings,
+        requireMcpHandoff: slotRequireMcpHandoff,
+        callChain: ancestorChain,
+      });
 
       // Option B: When no explicit fallbackBotIds were configured, attempt strictly 1x silent same-bot
       // epoch+1 recovery on epoch 1 if the failure category is same-bot recoverable; never override
@@ -2833,92 +2811,30 @@ export class BotRouter {
         .filter((s): s is string => Boolean(s))
         .join('\n\n') || undefined;
 
-    const childScopePrompt = buildChildExecutionScopePrompt();
-    if (bridgeSupported) {
-      const timeoutSec =
+    const childSetup = await this.prepareChildExecutionContext({
+      runId,
+      bot,
+      rootRunId: effectiveRootId,
+      conversationId,
+      callDepth,
+      callChain: nextChain,
+      cwd,
+      bridgeSupported,
+      peerCliEnabled,
+      canCallPeers,
+      allowedPeers,
+      includeTextHandoffFallback: isPeerCall || bot.permissionMode !== 'chat',
+      timeoutSec:
         effectiveTimeoutMs > 0
           ? Math.min(MAX_BRIDGE_TIMEOUT_SEC, Math.max(60, Math.ceil(effectiveTimeoutMs / 1_000) + 30))
-          : MAX_BRIDGE_TIMEOUT_SEC;
-      const binding: BridgeRunBinding = {
-        runId,
-        botId: bot.id,
-        rootRunId: effectiveRootId,
-        ...(conversationId ? { conversationId } : {}),
-        callDepth,
-        callChain: nextChain,
-        cwd,
-        canCallPeers,
-        ...(bot.allowedPeerIds !== undefined ? { allowedPeerIds: bot.allowedPeerIds } : {}),
-        onSubmitHandoff: async (handoff) => {
-          if (!submitHandoff) throw new Error('Run has not started.');
-          await submitHandoff(handoff);
-        },
-      };
-      mcpBridgeSpec = await this.bridge.registerRun(binding, timeoutSec);
-      effectiveContext = assembleExecutionContext(
-        [
-          childScopePrompt,
-          buildHandoffContractPrompt('mcp', canCallPeers),
-          buildMcpBridgeContext(allowedPeers, bot.id, mcpBridgeSpec.allowedToolNames),
-        ],
-        [contractPrompt, multiModelIsolationNote, effectiveContext],
-      );
-    } else if (peerCliEnabled) {
-      const timeoutSec =
-        effectiveTimeoutMs > 0
-          ? Math.min(MAX_BRIDGE_TIMEOUT_SEC, Math.max(60, Math.ceil(effectiveTimeoutMs / 1_000) + 30))
-          : MAX_BRIDGE_TIMEOUT_SEC;
-      const cliBridgeSpec = await this.bridge.registerRun(
-        {
-          runId,
-          botId: bot.id,
-          rootRunId: effectiveRootId,
-          ...(conversationId ? { conversationId } : {}),
-          callDepth,
-          callChain: nextChain,
-          cwd,
-          canCallPeers,
-          ...(bot.allowedPeerIds !== undefined ? { allowedPeerIds: bot.allowedPeerIds } : {}),
-          onSubmitHandoff: async (handoff) => {
-            if (!submitHandoff) throw new Error('Run has not started.');
-            await submitHandoff(handoff);
-          },
-        },
-        timeoutSec,
-      );
-      peerEnv = {
-        AGENT_BOTS_DATA_DIR: this.store.dataDir,
-        ZEROGROK_PEER_CLI: resolvePeerCliPath(),
-        ZEROGROK_NODE_BIN: process.execPath,
-        ZEROGROK_PARENT_RUN_ID: runId,
-        ZEROGROK_ROOT_RUN_ID: effectiveRootId,
-        ...(conversationId ? { ZEROGROK_CONVERSATION_ID: conversationId } : {}),
-        ZEROGROK_CALLER_BOT_ID: bot.id,
-        ZEROGROK_CALL_DEPTH: String(callDepth),
-        ZEROGROK_CALL_CHAIN: nextChain.join(','),
-        ZEROGROK_BRIDGE_URL: cliBridgeSpec.url.replace(/\/mcp$/, '/cli-tool'),
-        ZEROGROK_BRIDGE_TOKEN: cliBridgeSpec.token,
-        ZEROGROK_BRIDGE_TIMEOUT_SEC: String(timeoutSec),
-      };
-      effectiveContext = assembleExecutionContext(
-        [
-          childScopePrompt,
-          buildHandoffContractPrompt('text', allowedPeers.length > 0),
-          allowedPeers.length > 0 ? buildPeerRosterContext(allowedPeers, bot.id, cwd) : undefined,
-        ],
-        [contractPrompt, multiModelIsolationNote, effectiveContext],
-      );
-    } else {
-      effectiveContext = assembleExecutionContext(
-        [
-          childScopePrompt,
-          isPeerCall || bot.permissionMode !== 'chat'
-            ? buildHandoffContractPrompt('text', false)
-            : undefined,
-        ],
-        [contractPrompt, multiModelIsolationNote, effectiveContext],
-      );
-    }
+          : MAX_BRIDGE_TIMEOUT_SEC,
+      uninitializedError: 'Run has not started.',
+      getSubmitHandoff: () => submitHandoff,
+      dynamicBlocks: [contractPrompt, multiModelIsolationNote, effectiveContext],
+    });
+    mcpBridgeSpec = childSetup.mcpBridgeSpec;
+    peerEnv = childSetup.peerEnv;
+    effectiveContext = childSetup.effectiveContext;
 
     let commandPreview: string = bot.agent;
     let previewEnforcementNote = `${bot.agent}:${bot.permissionMode}`;
@@ -3037,6 +2953,7 @@ export class BotRouter {
     let detached = false;
     let finished = false;
     let terminalWriteStarted = false;
+    let cancelledAfterTerminalWrite = false;
     let lastPersistedMs = startedMs;
     let livePersistTimer: NodeJS.Timeout | undefined;
     let timeoutTimer: NodeJS.Timeout | undefined;
@@ -3050,7 +2967,8 @@ export class BotRouter {
     } | undefined;
 
     const cancelRun = (reason: 'caller' | 'shutdown' | 'reload', cascade = false) => {
-      if (terminalWriteStarted) return false;
+      if (terminalWriteStarted && !entry.hotSwapping) return false;
+      if (terminalWriteStarted) cancelledAfterTerminalWrite = true;
       if (reason === 'reload' || !cancelReason) cancelReason = reason;
       if (cascade) cancelCascade = true;
       runController.abort();
@@ -3088,6 +3006,7 @@ export class BotRouter {
         ...(baseContextForSwap ? { baseContext: baseContextForSwap } : {}),
         ...(req.requireMcpHandoff === true ? { requireMcpHandoff: true } : {}),
         ...(req.skipMerge ? { skipMerge: true } : {}),
+        ...(callChain.length > 0 ? { callChain: [...callChain] } : {}),
       });
     }
 
@@ -3906,26 +3825,151 @@ export class BotRouter {
         ...(entry.diffPatchPath ? { diffPatchPath: entry.diffPatchPath } : {}),
         ...(entry.changedFiles?.length ? { changedFiles: entry.changedFiles } : {}),
       };
+      const fallbackCandidateIds = Array.from(
+        new Set([...(bot.fallbackBotIds ?? []), ...(req._fallbackCandidateIds ?? [])]),
+      );
+      const triedFallbacks = new Set(req._triedFallbackBotIds ?? [bot.id]);
+      triedFallbacks.add(bot.id);
+      const isExplicitlyCancelled = () =>
+        cancelReason === 'caller' ||
+        cancelReason === 'shutdown' ||
+        cancelReason === 'reload' ||
+        cancelledAfterTerminalWrite ||
+        Boolean(conversationId && (this.conversationCancelEpochs.get(conversationId) ?? 0) !== cancelEpochAtStart);
+      const isAttachedCallerAborted = () => !detached && Boolean(req.signal?.aborted);
+      const mayAutoFallback = Boolean(
+        !entry.slotId &&
+          !entry.daemonRunId &&
+          (status === 'failed' || status === 'timeout') &&
+          !isExplicitlyCancelled() &&
+          !isAttachedCallerAborted() &&
+          !req.multiModelGroupId &&
+          this.acceptingRuns &&
+          fallbackCandidateIds.some((id) => !triedFallbacks.has(id)) &&
+          failureReport &&
+          failureReport.category !== 'cancelled' &&
+          failureReport.category !== 'scope_violation' &&
+          failureReport.category !== 'forbidden_pattern' &&
+          failureReport.category !== 'permission_denied' &&
+          (!req.requireActiveBridgeParent || !parentRunId || this.activeRuns.has(parentRunId)),
+      );
+      if (mayAutoFallback) {
+        // Hold hotSwapping across terminal persistence so peer_wait/waitForRun won't settle prematurely.
+        entry.hotSwapping = true;
+      }
+
       const terminal = { ...initialRecord, ...patch };
       let updated: BotRunRecord | undefined;
+      let supersededByRunId: string | undefined;
       try {
-        updated = await this.store.updateRun(runId, patch, canRecoverFromChildren ? (current, children) => {
-          if (current.handoff) return undefined;
-          const recovered = recoverEmptyParentHandoff(children);
-          if (recovered) return { status: 'completed', error: undefined, handoff: recovered, output: recovered.summary };
-        } : undefined);
-      } catch (err) {
-        console.error(`[bot-router] Failed to persist terminal run ${runId}:`, err);
-      }
-      if (!updated && cancelReason === 'reload') {
         try {
-          updated = await this.store.appendRun(terminal);
+          updated = await this.store.updateRun(runId, patch, canRecoverFromChildren ? (current, children) => {
+            if (current.handoff) return undefined;
+            const recovered = recoverEmptyParentHandoff(children);
+            if (recovered) return { status: 'completed', error: undefined, handoff: recovered, output: recovered.summary };
+          } : undefined);
         } catch (err) {
-          entry.cancellationWarning = `Run ${runId} was cancelled, but its history could not be saved.`;
-          console.error(`[bot-router] Failed to restore cancelled run ${runId}:`, err);
+          console.error(`[bot-router] Failed to persist terminal run ${runId}:`, err);
         }
+        if (!updated && cancelReason === 'reload') {
+          try {
+            updated = await this.store.appendRun(terminal);
+          } catch (err) {
+            entry.cancellationWarning = `Run ${runId} was cancelled, but its history could not be saved.`;
+            console.error(`[bot-router] Failed to restore cancelled run ${runId}:`, err);
+          }
+        }
+
+        // Non-daemon fallbackBotIds auto-recovery (mirrors zerogrokd tryAutoRecoverSlot security guards).
+        const candidateFinal = updated ?? terminal;
+        if (
+          mayAutoFallback &&
+          (candidateFinal.status === 'failed' || candidateFinal.status === 'timeout') &&
+          this.acceptingRuns &&
+          !isExplicitlyCancelled() &&
+          !isAttachedCallerAborted() &&
+          (!req.requireActiveBridgeParent || !parentRunId || this.activeRuns.has(parentRunId))
+        ) {
+          const maxPermMode = req._fallbackMaxPermissionMode ?? bot.permissionMode;
+          const permCapBot = maxPermMode === bot.permissionMode ? bot : { ...bot, permissionMode: maxPermMode };
+          const allBotsNow = await this.store.listBots().catch(() => [] as BotConfig[]);
+          const fallbackBot =
+            this.acceptingRuns && !isExplicitlyCancelled() && !isAttachedCallerAborted()
+              ? this.selectEligibleFallbackBot({
+                  candidateIds: fallbackCandidateIds,
+                  triedBotIds: triedFallbacks,
+                  sourceBot: permCapBot,
+                  bots: allBotsNow,
+                  callerBotId,
+                  settings: this.store.getPluginSettings(),
+                  requireMcpHandoff: Boolean(req.requireMcpHandoff),
+                  callChain,
+                })
+              : undefined;
+          if (fallbackBot && this.acceptingRuns && !isExplicitlyCancelled() && !isAttachedCallerAborted()) {
+            try {
+              const baseCtx = stripPriorAttemptRecoveryContext(req.context);
+              const recoveryCtx = buildPriorAttemptRecoveryContext({
+                sourceRunId: runId,
+                sourceBotId: bot.id,
+                sourceEpoch: triedFallbacks.size,
+                isolationMode: 'shared',
+                report: failureReport,
+              });
+              const mergedCtx = baseCtx ? `${baseCtx}\n\n${recoveryCtx}` : recoveryCtx;
+              const fallbackRes = await this.dispatchBot({
+                ...req,
+                botId: fallbackBot.id,
+                rootRunId: effectiveRootId,
+                context: mergedCtx,
+                waitMs: 0,
+                signal: undefined,
+                modelProfile: undefined,
+                retriedFromRunId: undefined,
+                preAdmittedRecord: undefined,
+                _triedFallbackBotIds: [...triedFallbacks, fallbackBot.id],
+                _fallbackCandidateIds: fallbackCandidateIds,
+                _fallbackMaxPermissionMode: maxPermMode,
+              });
+              if (!this.acceptingRuns || isExplicitlyCancelled() || isAttachedCallerAborted()) {
+                const spawnedId = fallbackRes.result.runId;
+                const spawnedEntry = this.activeRuns.get(spawnedId);
+                if (spawnedEntry) {
+                  spawnedEntry.cancel(
+                    cancelReason === 'reload' ? 'reload' : !this.acceptingRuns ? 'shutdown' : 'caller',
+                    true,
+                  );
+                  await Promise.race([
+                    spawnedEntry.done.catch(() => {}),
+                    new Promise<void>((resolve) => {
+                      const t = setTimeout(resolve, 3_000);
+                      t.unref();
+                    }),
+                  ]);
+                } else {
+                  await this.cancelRun({ runId: spawnedId, cascade: true }).catch(() => {});
+                }
+              } else {
+                supersededByRunId = fallbackRes.result.runId;
+                entry.supersededByRunId = supersededByRunId;
+                await this.store
+                  .updateRun(runId, { supersededByRunId })
+                  .catch(() => {});
+              }
+            } catch {
+              // Fall through and settle with the original failure if fallback admission fails.
+            }
+          }
+        }
+      } finally {
+        entry.hotSwapping = false;
+        this.activeRuns.delete(runId);
       }
-      this.activeRuns.delete(runId);
+
+      const finalRec = updated ?? terminal;
+      if (mayAutoFallback) {
+        this.notifyCoordinatorWaiters(effectiveRootId);
+      }
       if (parentRunId) {
         const parentEntry = this.activeRuns.get(parentRunId);
         if (parentEntry && parentEntry.childWaitHoldSinceMs !== undefined) {
@@ -3938,7 +3982,7 @@ export class BotRouter {
           }
         }
       }
-      return updated ?? terminal;
+      return supersededByRunId ? { ...finalRec, supersededByRunId } : finalRec;
     })();
 
     entry.done = done;
@@ -4105,7 +4149,7 @@ export class BotRouter {
           const latest = await this.resolveLatestEpochRun(runId);
           if (latest && latest.runId !== runId) {
             const enriched = await this.enrichRun(latest);
-            if (enriched.status !== 'running') {
+            if (enriched.status !== 'running' && !this.activeRuns.get(enriched.runId)?.hotSwapping) {
               return toTerminalResponse(enriched, runId);
             }
             return makeRunningResponse(enriched, runId);
@@ -4121,7 +4165,8 @@ export class BotRouter {
         const latest = await this.resolveLatestEpochRun(finalRecord.runId);
         if (!latest || latest.runId === finalRecord.runId) break;
         const remaining = Math.max(0, waitDeadline - Date.now());
-        if (latest.status === 'running' && remaining > 0 && !req.signal?.aborted) {
+        const latestHotSwapping = Boolean(this.activeRuns.get(latest.runId)?.hotSwapping);
+        if ((latest.status === 'running' || latestHotSwapping) && remaining > 0 && !req.signal?.aborted) {
           const waited = await this.waitForRun(latest.runId, remaining, req.signal).catch(() => undefined);
           finalRecord = waited ?? (await this.enrichRun(latest));
           if (finalRecord.supersededByRunId) continue;
@@ -4143,14 +4188,16 @@ export class BotRouter {
   }
 
   async enrichRun(run: BotRunRecord, reconcile = true): Promise<BotRunRecord> {
-    if (run.status !== 'running') return run;
     const entry = this.activeRuns.get(run.runId);
+    if (run.status !== 'running' && !entry?.hotSwapping) return run;
     if (entry) {
       const nowMs = Date.now();
+      const maskAsRunning = Boolean(entry.hotSwapping && !entry.supersededByRunId);
       return {
         ...run,
+        ...(maskAsRunning ? { status: 'running' as const } : {}),
         ...(entry.pid !== undefined ? { pid: entry.pid } : {}),
-        alive: entry.pid !== undefined ? isProcessAlive(entry.pid) : true,
+        alive: maskAsRunning ? true : (entry.pid !== undefined ? isProcessAlive(entry.pid) : true),
         lastActivityAt: new Date(entry.lastActivityMs).toISOString(),
         idleMs: Math.max(0, nowMs - entry.lastActivityMs),
         durationMs: Math.max(0, nowMs - entry.startedMs),
@@ -4236,12 +4283,7 @@ export class BotRouter {
     waitMs = 0,
     signal?: AbortSignal,
   ): Promise<BotRunRecord | undefined> {
-    if (!Number.isInteger(waitMs) || waitMs < MIN_SYNC_WAIT_MS || waitMs > MAX_SYNC_WAIT_MS) {
-      throw new BotRouterError(
-        'invalid_timeout',
-        `waitMs must be an integer between ${MIN_SYNC_WAIT_MS} and ${MAX_SYNC_WAIT_MS}`,
-      );
-    }
+    assertValidSyncWaitMs(waitMs);
 
     const entry = this.activeRuns.get(runId);
     if (entry) {
@@ -4313,21 +4355,146 @@ export class BotRouter {
 
       const step = Math.min(CROSS_PROCESS_POLL_MS, Math.max(1, remaining));
       await new Promise<void>((resolve) => {
+        let done = false;
+        let t: NodeJS.Timeout | undefined;
         let onAbort: (() => void) | undefined;
-        const t = setTimeout(() => {
+        let stopRunsWatch: (() => void) | undefined;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (t) clearTimeout(t);
+          stopRunsWatch?.();
           if (onAbort && signal) signal.removeEventListener('abort', onAbort);
           resolve();
-        }, step);
+        };
+        t = setTimeout(finish, step);
         t.unref();
         if (signal) {
-          onAbort = () => {
-            clearTimeout(t);
-            resolve();
-          };
+          if (signal.aborted) {
+            finish();
+            return;
+          }
+          onAbort = finish;
           signal.addEventListener('abort', onAbort, { once: true });
         }
+        stopRunsWatch = this.watchStoreRuns(finish);
+        // Close missed-event window between pre-loop store.getRun and fs.watch registration.
+        void this.store.getRun(runId).then((fresh) => {
+          if (!done && (!fresh || fresh.status !== 'running')) finish();
+        }, () => {});
       });
     }
+  }
+
+  private watchStoreRuns(onChange: () => void): () => void {
+    try {
+      const watcher = watch(this.store.dataDir, (_eventType, filename) => {
+        if (!filename || String(filename) === 'runs.json') {
+          onChange();
+        }
+      });
+      watcher.on('error', () => {});
+      watcher.unref();
+      return () => {
+        try {
+          watcher.close();
+        } catch {
+          // ignore close errors
+        }
+      };
+    } catch {
+      return () => {};
+    }
+  }
+
+  private async prepareChildExecutionContext(params: {
+    runId: string;
+    bot: BotConfig;
+    rootRunId: string;
+    conversationId?: string;
+    callDepth: number;
+    callChain: string[];
+    cwd: string;
+    bridgeSupported: boolean;
+    peerCliEnabled: boolean;
+    canCallPeers: boolean;
+    allowedPeers: readonly BotConfig[];
+    includeTextHandoffFallback: boolean;
+    timeoutSec: number;
+    uninitializedError: string;
+    getSubmitHandoff: () => ((handoff: HandoffEnvelope) => Promise<void>) | undefined;
+    dynamicBlocks: ReadonlyArray<string | undefined>;
+  }): Promise<{
+    effectiveContext: string;
+    mcpBridgeSpec?: AdapterMcpBridgeSpec;
+    peerEnv?: Record<string, string>;
+  }> {
+    const childScopePrompt = buildChildExecutionScopePrompt();
+    const makeBinding = (): BridgeRunBinding => ({
+      runId: params.runId,
+      botId: params.bot.id,
+      rootRunId: params.rootRunId,
+      ...(params.conversationId ? { conversationId: params.conversationId } : {}),
+      callDepth: params.callDepth,
+      callChain: params.callChain,
+      cwd: params.cwd,
+      canCallPeers: params.canCallPeers,
+      ...(params.bot.allowedPeerIds !== undefined ? { allowedPeerIds: params.bot.allowedPeerIds } : {}),
+      onSubmitHandoff: async (handoff) => {
+        const submit = params.getSubmitHandoff();
+        if (!submit) throw new Error(params.uninitializedError);
+        await submit(handoff);
+      },
+    });
+
+    if (params.bridgeSupported) {
+      const mcpBridgeSpec = await this.bridge.registerRun(makeBinding(), params.timeoutSec);
+      const effectiveContext = assembleExecutionContext(
+        [
+          childScopePrompt,
+          buildHandoffContractPrompt('mcp', params.canCallPeers),
+          buildMcpBridgeContext(params.allowedPeers, params.bot.id, mcpBridgeSpec.allowedToolNames),
+        ],
+        params.dynamicBlocks,
+      );
+      return { effectiveContext, mcpBridgeSpec };
+    }
+    if (params.peerCliEnabled) {
+      const cliBridgeSpec = await this.bridge.registerRun(makeBinding(), params.timeoutSec);
+      const peerEnv: Record<string, string> = {
+        AGENT_BOTS_DATA_DIR: this.store.dataDir,
+        ZEROGROK_PEER_CLI: resolvePeerCliPath(),
+        ZEROGROK_NODE_BIN: process.execPath,
+        ZEROGROK_PARENT_RUN_ID: params.runId,
+        ZEROGROK_ROOT_RUN_ID: params.rootRunId,
+        ...(params.conversationId ? { ZEROGROK_CONVERSATION_ID: params.conversationId } : {}),
+        ZEROGROK_CALLER_BOT_ID: params.bot.id,
+        ZEROGROK_CALL_DEPTH: String(params.callDepth),
+        ZEROGROK_CALL_CHAIN: params.callChain.join(','),
+        ZEROGROK_BRIDGE_URL: cliBridgeSpec.url.replace(/\/mcp$/, '/cli-tool'),
+        ZEROGROK_BRIDGE_TOKEN: cliBridgeSpec.token,
+        ZEROGROK_BRIDGE_TIMEOUT_SEC: String(params.timeoutSec),
+      };
+      const effectiveContext = assembleExecutionContext(
+        [
+          childScopePrompt,
+          buildHandoffContractPrompt('text', params.allowedPeers.length > 0),
+          params.allowedPeers.length > 0
+            ? buildPeerRosterContext(params.allowedPeers, params.bot.id, params.cwd)
+            : undefined,
+        ],
+        params.dynamicBlocks,
+      );
+      return { effectiveContext, peerEnv };
+    }
+    const effectiveContext = assembleExecutionContext(
+      [
+        childScopePrompt,
+        params.includeTextHandoffFallback ? buildHandoffContractPrompt('text', false) : undefined,
+      ],
+      params.dynamicBlocks,
+    );
+    return { effectiveContext };
   }
 
   async waitForRunTree(
@@ -4335,12 +4502,7 @@ export class BotRouter {
     waitMs = 0,
     options?: { afterEventId?: number; signal?: AbortSignal },
   ): Promise<{ run: BotRunRecord | undefined; recentEvents: CoordinatorTreeEvent[]; lastEventId: number }> {
-    if (!Number.isInteger(waitMs) || waitMs < MIN_SYNC_WAIT_MS || waitMs > MAX_SYNC_WAIT_MS) {
-      throw new BotRouterError(
-        'invalid_timeout',
-        `waitMs must be an integer between ${MIN_SYNC_WAIT_MS} and ${MAX_SYNC_WAIT_MS}`,
-      );
-    }
+    assertValidSyncWaitMs(waitMs);
 
     const active = this.activeRuns.get(runId);
     const storedInitial = active ? undefined : await this.store.getRun(runId);
@@ -4530,7 +4692,7 @@ export class BotRouter {
     if (unique.length === 0) return '';
     const blocks: string[] = ['[Prior Run Handoffs]'];
     for (const id of unique) {
-      const run = await this.store.getRun(id);
+      const run = await this.resolveLatestEpochRun(id);
       if (!run) {
         throw new Error(`Referenced run "${id}" was not found`);
       }
@@ -5454,12 +5616,7 @@ export class BotRouter {
     }
 
     const waitMs = req.waitMs ?? 0;
-    if (!Number.isInteger(waitMs) || waitMs < MIN_SYNC_WAIT_MS || waitMs > MAX_SYNC_WAIT_MS) {
-      throw new BotRouterError(
-        'invalid_timeout',
-        `waitMs must be an integer between ${MIN_SYNC_WAIT_MS} and ${MAX_SYNC_WAIT_MS}`,
-      );
-    }
+    assertValidSyncWaitMs(waitMs);
 
     let sourceRun: BotRunRecord | undefined;
     if (req.runId?.trim()) {
@@ -5508,19 +5665,35 @@ export class BotRouter {
     const revisedTask = req.revisedTask?.trim() || sourceRun.task;
 
     const oldEntry = this.activeRuns.get(sourceRun.runId);
+    const slotMeta = this.slotSwapMeta.get(slotId);
     const callDepth = sourceRun.callDepth ?? 0;
-    const callChain = req.callerCallChain?.length
-      ? [...req.callerCallChain, targetBot.id]
-      : sourceRun.callerBotId
-        ? [sourceRun.callerBotId, targetBot.id]
-        : [targetBot.id];
+    const ancestorChain = Array.from(
+      new Set(
+        (req.callerCallChain?.length
+          ? req.callerCallChain
+          : slotMeta?.callChain?.length
+            ? slotMeta.callChain
+            : sourceRun.callerBotId
+              ? [sourceRun.callerBotId]
+              : []
+        )
+          .map((id) => id.trim())
+          .filter(Boolean),
+      ),
+    );
+    if (ancestorChain.includes(targetBot.id)) {
+      throw new BotRouterError(
+        'peer_cycle_detected',
+        `Peer call cycle detected during hot-swap: ${[...ancestorChain, targetBot.id].join(' -> ')}`,
+      );
+    }
+    const callChain = [...ancestorChain, targetBot.id];
     const allowedPeers = resolveAllowedPeers(targetBot, bots, callChain);
     const canCallPeers =
       callDepth < resolveMaxPeerCallDepth() &&
       (targetBot.permissionMode === 'agent' || targetBot.permissionMode === 'full'
         ? targetBot.allowedPeerIds === undefined || allowedPeers.length > 0
         : allowedPeers.length > 0);
-    const slotMeta = this.slotSwapMeta.get(slotId);
     const bridgeSupported = supportsMcpBridge(targetAdapter, targetBot);
     if (slotMeta?.requireMcpHandoff && !bridgeSupported) {
       throw new BotRouterError(
@@ -5545,11 +5718,12 @@ export class BotRouter {
             sourceRun.multiModelGroupId &&
             (targetBot.permissionMode === 'agent' || targetBot.permissionMode === 'full')),
       );
-    if (cleanBaseContext || slotMeta?.requireMcpHandoff || swapSkipMerge) {
+    if (cleanBaseContext || slotMeta?.requireMcpHandoff || swapSkipMerge || ancestorChain.length > 0) {
       this.recordSlotSwapMeta(slotId, {
         ...(cleanBaseContext ? { baseContext: cleanBaseContext } : {}),
         ...(slotMeta?.requireMcpHandoff ? { requireMcpHandoff: true } : {}),
         ...(swapSkipMerge ? { skipMerge: true } : {}),
+        ...(ancestorChain.length > 0 ? { callChain: ancestorChain } : {}),
       });
     }
     let priorFailureReport = req.priorFailureReport ?? sourceRun.failureReport;
@@ -5637,89 +5811,25 @@ export class BotRouter {
         })
       : undefined;
 
-    let effectiveContext: string;
-    let peerEnv: Record<string, string> | undefined;
-    let mcpBridgeSpec: AdapterMcpBridgeSpec | undefined;
     let submitHandoff: ((handoff: HandoffEnvelope) => Promise<void>) | undefined;
-    const childScopePrompt = buildChildExecutionScopePrompt();
-
-    if (bridgeSupported) {
-      const binding: BridgeRunBinding = {
-        runId: newRunId,
-        botId: targetBot.id,
-        rootRunId,
-        ...(sourceRun.conversationId ? { conversationId: sourceRun.conversationId } : {}),
-        callDepth,
-        callChain,
-        cwd: executionCwd,
-        canCallPeers,
-        ...(targetBot.allowedPeerIds !== undefined ? { allowedPeerIds: targetBot.allowedPeerIds } : {}),
-        onSubmitHandoff: async (handoff) => {
-          if (!submitHandoff) throw new Error('Hot-swapped run has not initialized.');
-          await submitHandoff(handoff);
-        },
-      };
-      mcpBridgeSpec = await this.bridge.registerRun(binding, MAX_BRIDGE_TIMEOUT_SEC);
-      effectiveContext = assembleExecutionContext(
-        [
-          childScopePrompt,
-          buildHandoffContractPrompt('mcp', canCallPeers),
-          buildMcpBridgeContext(allowedPeers, targetBot.id, mcpBridgeSpec.allowedToolNames),
-        ],
-        [cleanBaseContext, recoveryContext],
-      );
-    } else if (peerCliEnabled) {
-      const cliBridgeSpec = await this.bridge.registerRun(
-        {
-          runId: newRunId,
-          botId: targetBot.id,
-          rootRunId,
-          ...(sourceRun.conversationId ? { conversationId: sourceRun.conversationId } : {}),
-          callDepth,
-          callChain,
-          cwd: executionCwd,
-          canCallPeers,
-          ...(targetBot.allowedPeerIds !== undefined ? { allowedPeerIds: targetBot.allowedPeerIds } : {}),
-          onSubmitHandoff: async (handoff) => {
-            if (!submitHandoff) throw new Error('Hot-swapped run has not initialized.');
-            await submitHandoff(handoff);
-          },
-        },
-        MAX_BRIDGE_TIMEOUT_SEC,
-      );
-      peerEnv = {
-        AGENT_BOTS_DATA_DIR: this.store.dataDir,
-        ZEROGROK_PEER_CLI: resolvePeerCliPath(),
-        ZEROGROK_NODE_BIN: process.execPath,
-        ZEROGROK_PARENT_RUN_ID: newRunId,
-        ZEROGROK_ROOT_RUN_ID: rootRunId,
-        ...(sourceRun.conversationId ? { ZEROGROK_CONVERSATION_ID: sourceRun.conversationId } : {}),
-        ZEROGROK_CALLER_BOT_ID: targetBot.id,
-        ZEROGROK_CALL_DEPTH: String(callDepth),
-        ZEROGROK_CALL_CHAIN: callChain.join(','),
-        ZEROGROK_BRIDGE_URL: cliBridgeSpec.url.replace(/\/mcp$/, '/cli-tool'),
-        ZEROGROK_BRIDGE_TOKEN: cliBridgeSpec.token,
-        ZEROGROK_BRIDGE_TIMEOUT_SEC: String(MAX_BRIDGE_TIMEOUT_SEC),
-      };
-      effectiveContext = assembleExecutionContext(
-        [
-          childScopePrompt,
-          buildHandoffContractPrompt('text', allowedPeers.length > 0),
-          allowedPeers.length > 0 ? buildPeerRosterContext(allowedPeers, targetBot.id, executionCwd) : undefined,
-        ],
-        [cleanBaseContext, recoveryContext],
-      );
-    } else {
-      effectiveContext = assembleExecutionContext(
-        [
-          childScopePrompt,
-          isSwapPeerCall || targetBot.permissionMode !== 'chat'
-            ? buildHandoffContractPrompt('text', false)
-            : undefined,
-        ],
-        [cleanBaseContext, recoveryContext],
-      );
-    }
+    const { effectiveContext, mcpBridgeSpec, peerEnv } = await this.prepareChildExecutionContext({
+      runId: newRunId,
+      bot: targetBot,
+      rootRunId,
+      conversationId: sourceRun.conversationId,
+      callDepth,
+      callChain,
+      cwd: executionCwd,
+      bridgeSupported,
+      peerCliEnabled,
+      canCallPeers,
+      allowedPeers,
+      includeTextHandoffFallback: isSwapPeerCall || targetBot.permissionMode !== 'chat',
+      timeoutSec: MAX_BRIDGE_TIMEOUT_SEC,
+      uninitializedError: 'Hot-swapped run has not initialized.',
+      getSubmitHandoff: () => submitHandoff,
+      dynamicBlocks: [cleanBaseContext, recoveryContext],
+    });
 
     const effectiveBot: BotConfig = { ...targetBot };
     delete effectiveBot.timeoutMs;

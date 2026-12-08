@@ -30,9 +30,11 @@ import {
   truncateUtf8,
 } from '../shared/validation.ts';
 
+import { formatHandoffForPeer, PEER_RESULT_MAX_BYTES } from '../shared/text.ts';
+export { formatHandoffForPeer, PEER_RESULT_MAX_BYTES };
+
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9._-]+$/;
 const RUN_OUTPUTS_DIR = 'run-outputs';
-export const PEER_RESULT_MAX_BYTES = 8_192;
 const DEFAULT_READ_LIMIT = 4_000;
 const MAX_READ_LIMIT = 8_000;
 
@@ -122,10 +124,10 @@ function formatObjectiveGateSummary(gate: unknown, index: number): string {
 export function buildChildExecutionScopePrompt(): string {
   return [
     '[ZeroGrok Child Execution]',
-    'Running inside ZeroGrok child session (ZEROGROK_CHILD_RUN=1). Execute only your assigned role and targeted verification; unless [Task] explicitly asks for them, skip global startup Lmemory lookups (lmemory_status / lmemory_ask), develop-closed-loop requirements gating / dual-reader review, and automatic multi-round self /code-review. Batch independent read/search calls to minimize round-trips.',
-    'Peer-capable bots may freely collaborate with permitted specialist bots (via ZeroGrok MCP tools or $ZEROGROK_PEER_CLI) to complete the goal end-to-end, and recover failed downstream peers via peer_hot_swap / `$ZEROGROK_PEER_CLI hot-swap` with a concise progressSummary before escalating.',
-    'Run non-interactively: never invoke user-question tools (such as ask_question); make reversible engineering choices autonomously and state them in summary, and submit status="blocked" with a concrete unblock action only for missing product decisions or unauthorized irreversible operations.',
-    'Report pre-existing unrelated base failures in openIssues in one line without widening scope, and never run git commit, git push, branch switches, or deployments unless explicitly authorized in [Task].',
+    'ZEROGROK_CHILD_RUN=1: execute only your assigned role and targeted verification; skip startup Lmemory lookups, develop-closed-loop gating/dual-review, and automatic /code-review unless [Task] asks. Batch independent reads/searches.',
+    'Peer-capable bots: collaborate with permitted peers (MCP or $ZEROGROK_PEER_CLI) and recover failed children via peer_hot_swap / `$ZEROGROK_PEER_CLI hot-swap` with a concise progressSummary before escalating.',
+    'Non-interactive: never invoke user-question tools (such as ask_question); make reversible choices autonomously, and return status="blocked" with unblock only for missing product decisions or unauthorized irreversible ops.',
+    'Report pre-existing unrelated base failures in openIssues (1 line); never run git commit, git push, branch switches, or deployments unless explicitly authorized in [Task].',
   ].join('\n');
 }
 
@@ -170,19 +172,19 @@ export function buildTaskContractPrompt(input: TaskContractPromptInput): string 
 
 export function buildHandoffContractPrompt(mode: 'mcp' | 'text', hasPeerTools: boolean): string {
   const peerLine = hasPeerTools
-    ? 'Delegate subtasks directly via peer tools without passing full raw logs.'
+    ? 'Delegate subtasks via peer tools; never paste raw logs.'
     : 'Focus only on your assigned task.';
   if (mode === 'mcp') {
     return [
       '[ZeroGrok Handoff Contract]',
       peerLine,
-      'Before your final reply, call submit_handoff with { status: "done"|"partial"|"blocked"|"failed", summary (<=6 KB UTF-8, about 2000 Chinese chars; concise outcomes/decisions, no raw logs; put long deliverables in files and list them as artifacts), artifacts, evidence, openIssues?, unblock? (required when blocked) }. Once submit_handoff returns accepted=true, end your turn immediately with one short sentence without repeating the summary.',
+      'Before finishing, call submit_handoff({ status: "done"|"partial"|"blocked"|"failed", summary (<=6 KB UTF-8, concise outcomes/decisions, put long deliverables in artifacts), artifacts, evidence, openIssues?, unblock? (required when blocked) }). Once submit_handoff returns accepted=true, end in one short sentence without repeating summary.',
     ].join('\n');
   }
   return [
     '[ZeroGrok Handoff Contract]',
     peerLine,
-    'End your final reply with a ```zerogrok-handoff JSON block: {"status":"done"|"partial"|"blocked"|"failed","summary":"<=6 KB UTF-8","artifacts":[{"path":"...","kind":"file|screenshot|report|diff|other"}],"evidence":["..."],"openIssues":[],"unblock":"required when blocked"}.',
+    'End with a ```zerogrok-handoff JSON block: {"status":"done"|"partial"|"blocked"|"failed","summary":"<=6 KB UTF-8","artifacts":[{"path":"...","kind":"file|screenshot|report|diff|other"}],"evidence":["..."],"openIssues":[],"unblock":"when blocked"}.',
   ].join('\n');
 }
 
@@ -314,73 +316,207 @@ function parseThreeLineHandoffText(rawOutput: string): HandoffEnvelope | undefin
   return undefined;
 }
 
-export function parseStructuredHandoffText(rawOutput: string): HandoffEnvelope | undefined {
-  const matches = Array.from(rawOutput.matchAll(/```zerogrok-handoff\s*\r?\n([\s\S]*?)\r?\n```/gi));
-  if (matches.length > 0) {
-    const lastBody = matches[matches.length - 1]?.[1]?.trim();
-    if (lastBody) {
-      let parsedJson: unknown;
-      try {
-        parsedJson = JSON.parse(lastBody);
-      } catch {
-        parsedJson = undefined;
-      }
-      if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
-        const raw = parsedJson as Record<string, unknown>;
-        const rawSummary = typeof raw.summary === 'string' ? raw.summary.trim() : '';
-        if (rawSummary) {
-          const rawArtifacts = Array.isArray(raw.artifacts) ? raw.artifacts : [];
-          const artifacts: HandoffArtifact[] = [];
-          for (const item of rawArtifacts.slice(0, 16)) {
-            if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-            const obj = item as Record<string, unknown>;
-            const p = typeof obj.path === 'string' ? obj.path.trim() : '';
-            const k = typeof obj.kind === 'string' ? obj.kind.trim() : 'other';
-            if (!p) continue;
-            const kind = (HANDOFF_ARTIFACT_KINDS as readonly string[]).includes(k)
-              ? (k as HandoffArtifact['kind'])
-              : 'other';
-            const note = typeof obj.note === 'string' && obj.note.trim() ? clampText(obj.note, 240) : undefined;
-            artifacts.push({ path: clampText(p, 512), kind, ...(note ? { note } : {}) });
-          }
+const HANDOFF_STATUS_ALIASES: Readonly<Record<string, HandoffStatus>> = {
+  done: 'done',
+  completed: 'done',
+  complete: 'done',
+  success: 'done',
+  succeeded: 'done',
+  ok: 'done',
+  partial: 'partial',
+  blocked: 'blocked',
+  failed: 'failed',
+  fail: 'failed',
+  error: 'failed',
+};
 
-          const rawEvidence = Array.isArray(raw.evidence) ? raw.evidence : [];
-          const evidence = rawEvidence
-            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-            .slice(0, MAX_HANDOFF_EVIDENCE_ITEMS)
-            .map((item) => clampText(item, MAX_HANDOFF_EVIDENCE_ITEM_CHARS));
-
-          const rawOpenIssues = Array.isArray(raw.openIssues) ? raw.openIssues : [];
-          const openIssues = rawOpenIssues
-            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-            .slice(0, 8)
-            .map((item) => clampText(item, 240));
-
-          const rawStatus = typeof raw.status === 'string' ? raw.status.trim() : '';
-          const unblockRaw =
-            typeof raw.unblock === 'string' && raw.unblock.trim()
-              ? clampText(raw.unblock, 400)
-              : rawStatus === 'blocked'
-                ? clampText(rawSummary, 400)
-                : undefined;
-
-          const normalized = normalizeSubmittedHandoff(
-            {
-              status: raw.status,
-              summary: truncateUtf8(rawSummary, MAX_HANDOFF_SUMMARY_BYTES, '...'),
-              artifacts,
-              evidence,
-              ...(openIssues.length > 0 ? { openIssues } : {}),
-              ...(unblockRaw ? { unblock: unblockRaw } : {}),
-            },
-            'structured_text',
-          );
-          if (normalized.ok) return normalized.handoff;
+function repairJsonOutsideStrings(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      while (i < raw.length && raw[i] !== '\n') i += 1;
+      if (i < raw.length) out += '\n';
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < raw.length) {
+        if (/\s/.test(raw[j])) {
+          j += 1;
+        } else if (raw[j] === '/' && raw[j + 1] === '/') {
+          while (j < raw.length && raw[j] !== '\n') j += 1;
+        } else {
+          break;
         }
+      }
+      if (raw[j] === '}' || raw[j] === ']') continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function tryParseJsonRelaxed(raw: string): unknown {
+  const cleaned = raw.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return undefined;
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    // Recover common LLM JSON blemishes (// comments, trailing commas) outside string literals.
+    const repaired = repairJsonOutsideStrings(cleaned);
+    try {
+      return JSON.parse(repaired);
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function coerceStringList(val: unknown, maxItems: number, maxChars: number): string[] {
+  const items = Array.isArray(val)
+    ? val.filter((item): item is string => typeof item === 'string')
+    : typeof val === 'string'
+      ? [val]
+      : [];
+  return items
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0 && !/^(?:none|n\/a)$/i.test(item))
+    .slice(0, maxItems)
+    .map((item) => clampText(item, maxChars));
+}
+
+function extractHandoffFromObject(parsedJson: unknown, strict = false): HandoffEnvelope | undefined {
+  if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) return undefined;
+  const raw = parsedJson as Record<string, unknown>;
+  const statusKey = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : '';
+  const mappedStatus = HANDOFF_STATUS_ALIASES[statusKey];
+  if (!mappedStatus) return undefined;
+  const hasHandoffSpecificKey =
+    'artifacts' in raw || 'evidence' in raw || 'openIssues' in raw || 'unblock' in raw;
+  const isCanonicalStatus = (HANDOFF_STATUSES as readonly string[]).includes(statusKey);
+  if (strict && !isCanonicalStatus && !hasHandoffSpecificKey) return undefined;
+  const rawSummary =
+    typeof raw.summary === 'string' && raw.summary.trim()
+      ? raw.summary.trim()
+      : !strict && typeof raw.result === 'string' && raw.result.trim()
+        ? raw.result.trim()
+        : '';
+  if (!rawSummary) return undefined;
+
+  const rawArtifacts = Array.isArray(raw.artifacts) ? raw.artifacts : [];
+  const artifacts: HandoffArtifact[] = [];
+  for (const item of rawArtifacts.slice(0, MAX_HANDOFF_ARTIFACT_ITEMS)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const p = typeof obj.path === 'string' ? obj.path.trim() : '';
+    const k = typeof obj.kind === 'string' ? obj.kind.trim().toLowerCase() : 'other';
+    if (!p) continue;
+    const kind = (HANDOFF_ARTIFACT_KINDS as readonly string[]).includes(k)
+      ? (k as HandoffArtifact['kind'])
+      : 'other';
+    const note = typeof obj.note === 'string' && obj.note.trim() ? clampText(obj.note, 240) : undefined;
+    artifacts.push({ path: clampText(p, 512), kind, ...(note ? { note } : {}) });
+  }
+
+  const evidence = coerceStringList(raw.evidence, MAX_HANDOFF_EVIDENCE_ITEMS, MAX_HANDOFF_EVIDENCE_ITEM_CHARS);
+  const openIssues = coerceStringList(raw.openIssues, 8, 240);
+  const unblockRaw =
+    typeof raw.unblock === 'string' && raw.unblock.trim()
+      ? clampText(raw.unblock, 400)
+      : mappedStatus === 'blocked'
+        ? clampText(rawSummary, 400)
+        : undefined;
+
+  const normalized = normalizeSubmittedHandoff(
+    {
+      status: mappedStatus,
+      summary: truncateUtf8(rawSummary, MAX_HANDOFF_SUMMARY_BYTES, '...'),
+      artifacts,
+      evidence,
+      ...(openIssues.length > 0 ? { openIssues } : {}),
+      ...(unblockRaw ? { unblock: unblockRaw } : {}),
+    },
+    'structured_text',
+  );
+  return normalized.ok ? normalized.handoff : undefined;
+}
+
+function parseTrailingUnfencedJsonHandoff(rawOutput: string): HandoffEnvelope | undefined {
+  const trimmed = rawOutput.trimEnd();
+  if (!trimmed.endsWith('}')) return undefined;
+  const searchStart = Math.max(0, trimmed.length - 12_288);
+  let depth = 0;
+  let inString = false;
+  for (let i = trimmed.length - 1; i >= searchStart; i -= 1) {
+    const ch = trimmed[i];
+    if (ch === '"') {
+      let backslashes = 0;
+      while (i - 1 - backslashes >= searchStart && trimmed[i - 1 - backslashes] === '\\') {
+        backslashes += 1;
+      }
+      if (backslashes % 2 === 0) inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '}') {
+      depth += 1;
+    } else if (ch === '{') {
+      depth -= 1;
+      if (depth === 0) {
+        return extractHandoffFromObject(tryParseJsonRelaxed(trimmed.slice(i)), true);
       }
     }
   }
-  return parseThreeLineHandoffText(rawOutput);
+  return undefined;
+}
+
+export function parseStructuredHandoffText(rawOutput: string): HandoffEnvelope | undefined {
+  const tryFenceMatches = (regex: RegExp, strict: boolean): HandoffEnvelope | undefined => {
+    const matches = Array.from(rawOutput.matchAll(regex));
+    for (let idx = matches.length - 1; idx >= 0; idx -= 1) {
+      const body = matches[idx]?.[2]?.trim();
+      if (!body) continue;
+      const extracted = extractHandoffFromObject(tryParseJsonRelaxed(body), strict);
+      if (extracted) return extracted;
+    }
+    return undefined;
+  };
+
+  // 1. Explicit handoff fences (supports ``` or ~~~, zerogrok-handoff / zerogrok_handoff / handoff).
+  const explicit = tryFenceMatches(
+    /^[ \t]*(`{3,}|~{3,})[ \t]*(?:zerogrok[-_]handoff|handoff)\b[^\r\n]*\r?\n([\s\S]*?)\r?\n[ \t]*\1[ \t]*\r?$/gim,
+    false,
+  );
+  if (explicit) return explicit;
+
+  // 2. OpenBot 3-line text (`Status:` + `Result:` + optional `Evidence:` / `Unblock:`).
+  const threeLine = parseThreeLineHandoffText(rawOutput);
+  if (threeLine) return threeLine;
+
+  // 3. Generic ```json / ~~~json fences strictly matching the handoff shape.
+  const genericJson = tryFenceMatches(
+    /^[ \t]*(`{3,}|~{3,})[ \t]*json\b[^\r\n]*\r?\n([\s\S]*?)\r?\n[ \t]*\1[ \t]*\r?$/gim,
+    true,
+  );
+  if (genericJson) return genericJson;
+
+  // 4. Unfenced trailing JSON object strictly matching the handoff shape.
+  return parseTrailingUnfencedJsonHandoff(rawOutput);
 }
 
 export function mapRunStatusToHandoffStatus(runStatus: BotRunStatus): HandoffStatus {
@@ -443,68 +579,6 @@ export function recoverEmptyParentHandoff(children: readonly BotRunRecord[]): Ha
     evidence: children.flatMap((run) => run.handoff?.evidence ?? []).slice(0, MAX_HANDOFF_EVIDENCE_ITEMS),
     openIssues: ['Parent adapter ended with [EMPTY_NATIVE_RESPONSE]; this partial handoff was recovered from completed direct children.'],
   };
-}
-
-export function formatHandoffForPeer(params: {
-  botId: string;
-  runId: string;
-  status: BotRunStatus;
-  durationMs: number;
-  handoff: HandoffEnvelope;
-  failureReport?: FailureReport;
-  outputRef?: RunOutputRef;
-  readHint: string;
-}): string {
-  const { handoff, runId } = params;
-  const evidence = handoff.evidence;
-  const render = (kept: number): string => {
-    const lines: string[] = [
-      `[ZeroGrok Peer Result] bot=${params.botId} status=${params.status} handoff_status=${handoff.status} runId=${runId} durationMs=${params.durationMs}`,
-      `Summary: ${handoff.summary}`,
-    ];
-    if (handoff.artifacts.length > 0) {
-      lines.push(
-        `Artifacts: ${handoff.artifacts
-          .map((a) => `${a.kind}:${a.path}${a.note ? ` (${a.note})` : ''}`)
-          .join('; ')}`,
-      );
-    }
-    if (kept > 0) {
-      lines.push(`Evidence: ${evidence.slice(0, kept).join(' | ')}`);
-    }
-    if (kept < evidence.length) {
-      lines.push(`EvidenceOmitted: ${evidence.length - kept} trailing item(s); call peer_read with runId=${runId} for details`);
-    }
-    if (handoff.openIssues && handoff.openIssues.length > 0) {
-      lines.push(`OpenIssues: ${handoff.openIssues.join(' | ')}`);
-    }
-    if (handoff.unblock) {
-      lines.push(`Unblock: ${handoff.unblock}`);
-    }
-    if (params.failureReport) {
-      const fr = params.failureReport;
-      lines.push(
-        `FailureReport: [${fr.category}] steps=${fr.stepsCompleted} tools=${fr.toolCallsTotal}${fr.toolSummary ? ` (${fr.toolSummary})` : ''} action=${fr.recommendedAction} | ${fr.reason}`,
-      );
-      if (fr.touchedFiles.length > 0) {
-        lines.push(`TouchedFiles: ${fr.touchedFiles.join(', ')}`);
-      }
-      if (fr.recentActions.length > 0) {
-        lines.push(`RecentActions: ${fr.recentActions.join(' -> ')}`);
-      }
-    }
-    if (params.outputRef) {
-      lines.push(`DetailRef: runId=${runId} bytes=${params.outputRef.bytes} | ${params.readHint}`);
-    }
-    return lines.join('\n');
-  };
-  // Status + summary are kept whole; evidence is dropped from the tail first.
-  let kept = evidence.length;
-  let text = render(kept);
-  while (kept > 0 && Buffer.byteLength(text, 'utf8') > PEER_RESULT_MAX_BYTES) {
-    text = render(--kept);
-  }
-  return truncateUtf8(text, PEER_RESULT_MAX_BYTES, `\n...[truncated; call peer_read with runId=${runId}]`);
 }
 
 export interface PeerWaitResultItemForCap {
@@ -701,46 +775,21 @@ export function capPeerWaitPayload(
   return candidate;
 }
 
+const COMPACT_OUTPUT_PREVIEW_BYTES = 280;
+
 export function compactRunForSummary(run: BotRunRecord): BotRunRecord {
   if (!run.handoff && !run.failureReport) return run;
   const outputBytes = Buffer.byteLength(run.output, 'utf8');
   if (!run.failureReport && run.handoff && outputBytes <= DEFAULT_SUMMARY_INLINE_BYTES && run.handoff.source === 'fallback_excerpt') {
     return run;
   }
-  const parts: string[] = [];
-  if (run.handoff) {
-    parts.push(`[${run.handoff.status}] ${run.handoff.summary}`);
-    if (run.handoff.artifacts.length > 0) {
-      parts.push(
-        `Artifacts: ${run.handoff.artifacts.map((a) => `${a.kind}:${a.path}`).join(', ')}`,
-      );
-    }
-    if (run.handoff.evidence.length > 0) {
-      parts.push(`Evidence: ${run.handoff.evidence.join(' | ')}`);
-    }
-    if (run.handoff.unblock) {
-      parts.push(`Unblock: ${run.handoff.unblock}`);
-    }
-  } else if (run.output.trim()) {
-    parts.push(run.output.trim());
-  }
-  if (run.failureReport) {
-    const fr = run.failureReport;
-    parts.push(
-      `FailureReport: [${fr.category}] epoch=${fr.attemptEpoch ?? run.slotEpoch ?? 1}/${fr.maxEpochs ?? 4} steps=${fr.stepsCompleted} tools=${fr.toolCallsTotal} recommended=${fr.recommendedAction} | ${fr.reason}`,
-    );
-    if (fr.touchedFiles.length > 0) {
-      parts.push(`TouchedFiles: ${fr.touchedFiles.join(', ')}`);
-    }
-  }
-  if (run.outputRef) {
-    parts.push(
-      `(Full output: ${run.outputRef.bytes} bytes; pass includeFullOutput=true or call peer_read/peer read for runId=${run.runId})`,
-    );
-  }
+  // Structured handoff / failureReport / outputRef are already attached on `run`; avoid duplicating them into `output`.
+  const preview = run.handoff
+    ? `[${run.handoff.status}] ${run.handoff.summary}`
+    : run.output.trim() || (run.failureReport ? `[${run.failureReport.category}] ${run.failureReport.reason}` : '');
   return {
     ...run,
-    output: truncateUtf8(parts.join('\n'), DEFAULT_SUMMARY_INLINE_BYTES),
+    output: truncateUtf8(preview, COMPACT_OUTPUT_PREVIEW_BYTES),
   };
 }
 
@@ -748,6 +797,8 @@ const WRITE_TOOL_RE = /(?:write|edit|replace|apply_edits|apply_patch|file_change
 const QUOTA_ERROR_RE = /usage limit|quota|insufficient_quota|billing|rate limit|too many requests|\b429\b/i;
 const AUTH_ERROR_RE = /not logged in|unauthenticated|login required|authentication required|run .*login|invalid api key|\bunauthorized\b|auth failed/i;
 const PERM_DENIAL_RE = /permission check failed|user denied permission|was auto-denied|headless mode cannot prompt|permission denied|approval required|action (?:blocked|denied|rejected)/i;
+const TRANSIENT_TRANSPORT_RE =
+  /\b(?:econnreset|etimedout|eai_again|enotfound|econnrefused|epipe)\b|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s*code)?|error|code|returned|response)\s*[:=]?\s*(?:502|503|504)\b|\b(?:502|503|504)\s+(?:bad gateway|service unavailable|gateway timeout)\b|socket hang up|stream disconnected|connection reset|overloaded_error|service unavailable|bad gateway|gateway timeout|unexpected eof/i;
 
 export function isSameBotRecoverableCategory(category: FailureCategory): boolean {
   return (
@@ -900,6 +951,14 @@ export function classifyFailureCategory(input: {
   if (input.status === 'timeout' || lower.includes('timed out')) {
     return {
       category: 'wall_timeout',
+      reason: rawReason,
+      recoverable: hasEpochsLeft,
+      recommendedAction: hasEpochsLeft ? 'hot_swap_same_bot' : 'escalate_to_user',
+    };
+  }
+  if (TRANSIENT_TRANSPORT_RE.test(combined)) {
+    return {
+      category: 'transport_timeout',
       reason: rawReason,
       recoverable: hasEpochsLeft,
       recommendedAction: hasEpochsLeft ? 'hot_swap_same_bot' : 'escalate_to_user',
@@ -1068,17 +1127,11 @@ export function buildPriorAttemptRecoveryContext(input: {
     }
   }
   if (input.inheritedSandbox) {
-    lines.push(
-      'Note: Your CoW sandbox ALREADY INHERITS uncommitted edits from the failed attempt. Inspect the existing files/diff in cwd and continue directly from that progress instead of rewriting from scratch.',
-    );
+    lines.push('Note: CoW sandbox ALREADY INHERITS uncommitted edits from the prior attempt; inspect cwd diff and continue.');
   } else if (input.isolationMode === 'cow') {
-    lines.push(
-      'Note: The prior attempt ran in an isolated CoW sandbox without carrying edits forward; verify current files in cwd first and continue efficiently without repeating the same failing loop.',
-    );
+    lines.push('Note: Prior CoW edits were not carried over; inspect cwd first and avoid repeating the failing step.');
   } else {
-    lines.push(
-      'Note: Inspect current files in cwd first so you reuse existing progress cleanly and avoid repeating the same failing step.',
-    );
+    lines.push('Note: Inspect cwd first to reuse existing progress and avoid repeating the failing step.');
   }
   lines.push('[/Prior Attempt Recovery Context]');
   return truncateUtf8(lines.join('\n'), 4_000);

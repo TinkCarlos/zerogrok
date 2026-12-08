@@ -504,4 +504,155 @@ describe('Handoff envelope & output spillover', () => {
     assert.match(ctx, /runId=run-test-1 slotId=slot-test-1 bot=bot-d02da751/);
     assert.equal(stripPriorAttemptRecoveryContext(`HEADER\n\n${ctx}`), 'HEADER');
   });
+
+  it('recovers variant handoff fences, trailing commas, comments, unfenced trailing JSON, synonyms, and transient transport classification', async () => {
+    const { classifyFailureCategory } = await import('../../../src/mcp/handoff.ts');
+
+    // 1. Variant fence (```zerogrok_handoff) + trailing comma + // comment + status synonym + string evidence
+    const noisyFence = [
+      'Done working.',
+      '```zerogrok_handoff',
+      '{',
+      '  // LLM comment inside JSON',
+      '  "status": "COMPLETED",',
+      '  "result": "Refactored cache safely.",',
+      '  "artifacts": [{"path": "src/store/bot-store.ts", "kind": "file",}],',
+      '  "evidence": "bot-store.test.ts 20/20 passed",',
+      '  "openIssues": "none",',
+      '}',
+      '```',
+    ].join('\n');
+    const p1 = parseStructuredHandoffText(noisyFence);
+    assert.ok(p1);
+    assert.equal(p1.status, 'done');
+    assert.equal(p1.summary, 'Refactored cache safely.');
+    assert.deepEqual(p1.evidence, ['bot-store.test.ts 20/20 passed']);
+    assert.equal(p1.openIssues, undefined);
+
+    // 2. Malformed last fence falls back to earlier valid fence
+    const brokenLast = [
+      '```handoff',
+      '{"status":"done","summary":"Earlier valid handoff","artifacts":[],"evidence":["ok"]}',
+      '```',
+      '```zerogrok-handoff',
+      '{"status":"done","summary":"truncated...',
+      '```',
+    ].join('\n');
+    const p2 = parseStructuredHandoffText(brokenLast);
+    assert.equal(p2?.summary, 'Earlier valid handoff');
+
+    // 3. Generic ```json fence matching handoff shape
+    const genericJson = 'Summary:\n```json\n{"status":"partial","summary":"2 of 3 modules updated","evidence":["m1 ok"]}\n```';
+    const p3 = parseStructuredHandoffText(genericJson);
+    assert.equal(p3?.status, 'partial');
+    assert.equal(p3?.summary, '2 of 3 modules updated');
+
+    // 4. Unfenced trailing JSON handoff object
+    const unfenced = 'All checks finished.\n{"status":"success","summary":"Unfenced handoff recovered","artifacts":[]}';
+    const p4 = parseStructuredHandoffText(unfenced);
+    assert.equal(p4?.status, 'done');
+    assert.equal(p4?.summary, 'Unfenced handoff recovered');
+
+    // 5. Transient network/gateway failures classify as recoverable transport_timeout
+    for (const msg of ['Error: read ECONNRESET', 'HTTP 503 Service Unavailable', 'upstream socket hang up']) {
+      const c = classifyFailureCategory({ status: 'failed', stderr: msg, attemptEpoch: 1, maxEpochs: 4 });
+      assert.equal(c.category, 'transport_timeout', msg);
+      assert.equal(c.recoverable, true, msg);
+      assert.equal(c.recommendedAction, 'hot_swap_same_bot', msg);
+    }
+
+    // 6. compactRunForSummary avoids duplicating large structured handoff summaries into output
+    const longSummary = 'S'.repeat(2_000);
+    const compacted = compactRunForSummary({
+      runId: 'r-compact',
+      botId: 'b1',
+      botName: 'B1',
+      agent: 'codex',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 't',
+      status: 'completed',
+      exitCode: 0,
+      output: longSummary,
+      commandPreview: 'codex',
+      startedAt: new Date().toISOString(),
+      handoff: {
+        status: 'done',
+        summary: longSummary,
+        artifacts: [{ path: 'a.ts', kind: 'file' }],
+        evidence: ['ev-1'],
+        source: 'mcp_tool',
+      },
+    });
+    assert.ok(Buffer.byteLength(compacted.output, 'utf8') <= 280);
+    assert.equal(compacted.handoff?.summary, longSummary);
+
+    // 7. Trailing comma & comment repair must NOT corrupt string literals containing `, ]`, `, }`, or `//` URLs.
+    const literalFence = [
+      '```zerogrok-handoff',
+      '{',
+      '  "status": "done",',
+      '  "summary": "Fixed [a, ] and {k: v, } at https://example.com/a//b",',
+      '  "artifacts": [],',
+      '}',
+      '```',
+    ].join('\n');
+    const pLiteral = parseStructuredHandoffText(literalFence);
+    assert.equal(pLiteral?.summary, 'Fixed [a, ] and {k: v, } at https://example.com/a//b');
+
+    // 8. Non-handoff generic ```json / trailing API responses must NOT cause false positives or override 3-line handoffs.
+    const apiWithThreeLine = [
+      'Checked health endpoint:',
+      '```json',
+      '{"status":"ok","result":"pong"}',
+      '```',
+      'Status: done',
+      'Result: Real 3-line handoff summary',
+    ].join('\n');
+    assert.equal(parseStructuredHandoffText(apiWithThreeLine)?.summary, 'Real 3-line handoff summary');
+
+    const apiOnlyFence = 'Health:\n```json\n{"status":"ok","result":"pong"}\n```\nAll systems nominal.';
+    assert.equal(parseStructuredHandoffText(apiOnlyFence), undefined);
+
+    const apiOnlyTrailing = 'Health check:\n{"status":"ok","result":"pong"}';
+    assert.equal(parseStructuredHandoffText(apiOnlyTrailing), undefined);
+
+    // 9. Bare numbers 502/503/504 in worker stdout must NOT be misclassified as transport_timeout.
+    const bareNumberCrash = classifyFailureCategory({
+      status: 'failed',
+      errorText: 'Process exited with code 1',
+      rawOutput: 'AssertionError at line 502: 504 tests failed',
+      attemptEpoch: 1,
+      maxEpochs: 4,
+    });
+    assert.equal(bareNumberCrash.category, 'worker_crash');
+
+    // 10. Prose mentioning ```handoff mid-line must NOT eat subsequent real fenced handoff,
+    // and inline ``` inside JSON string values must NOT truncate the fence.
+    const proseBeforeReal = [
+      'Format as ```handoff',
+      'and return:',
+      '```handoff',
+      '{"status":"done","summary":"Real handoff after prose","artifacts":[],"evidence":[]}',
+      '```',
+    ].join('\n');
+    assert.equal(parseStructuredHandoffText(proseBeforeReal)?.summary, 'Real handoff after prose');
+
+    const backticksInsideJson = [
+      '```zerogrok-handoff',
+      '{"status":"done","summary":"Fixed ```ts\\ncode\\n``` block","artifacts":[],"evidence":[]}',
+      '```',
+    ].join('\n');
+    assert.equal(parseStructuredHandoffText(backticksInsideJson)?.summary, 'Fixed ```ts\ncode\n``` block');
+
+    // 11. Words ending in "code"/"error" (e.g. "decode 502") must NOT match TRANSIENT_TRANSPORT_RE.
+    const decodeCrash = classifyFailureCategory({
+      status: 'failed',
+      errorText: 'Process exited with code 1',
+      rawOutput: 'Failed to decode 502 records in batch',
+      attemptEpoch: 1,
+      maxEpochs: 4,
+    });
+    assert.equal(decodeCrash.category, 'worker_crash');
+  });
 });

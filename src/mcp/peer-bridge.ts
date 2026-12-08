@@ -324,14 +324,17 @@ function jsonToolErr(message: string, code?: string): CallToolResult {
   };
 }
 
+function formatZodErr(label: string, err: z.ZodError): string {
+  return `${label}: ${err.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`;
+}
+
 function peerCallError(err: unknown) {
   const error = err instanceof Error ? err.message : String(err);
   const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
   return { error, ...(code ? { code } : {}) };
 }
 
-const TIMEOUT_MS_DESC =
-  'Optional wall-clock cap in ms (0 = unlimited, the default; silent stalls are already guarded by 300000ms idleTimeoutMs and active-child renewal — omit unless a strict hard deadline is required).';
+const TIMEOUT_MS_DESC = 'Wall-clock cap in ms (0 = unlimited default; 300s idle watchdog active).';
 
 const PEER_CALL_INPUT_PROPERTIES = {
   botId: { type: 'string' },
@@ -344,13 +347,12 @@ const PEER_CALL_INPUT_PROPERTIES = {
   idempotencyKey: { type: 'string' },
   multiModel: {
     type: 'boolean',
-    description:
-      'Important tasks only: set true to run multiple configured models of this same bot concurrently on this exact same task (default false = primary model only). Never use different models of the same bot on different tasks.',
+    description: 'Important tasks only: fan out configured models of this bot on the same task (default false).',
   },
   models: {
     type: 'array',
     items: { type: 'string' },
-    description: 'Important tasks only: optional subset (>=2) of configured model selectors/keys to fan out concurrently on this exact same task.',
+    description: 'Important tasks only: >=2 model selectors to run concurrently on the same task.',
   },
 } as const;
 
@@ -359,8 +361,7 @@ const PEER_CALL_INPUT_PROPERTIES = {
 const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   submit_handoff: {
     name: 'submit_handoff',
-    description:
-      'Submit your concise structured summary before finishing. Keep summary <= 6 KB UTF-8 and omit raw logs.',
+    description: 'Submit final structured handoff (summary <= 6 KB UTF-8, no raw logs).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -393,7 +394,7 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   },
   peer_list: {
     name: 'peer_list',
-    description: 'List permitted peer bots available for direct collaboration.',
+    description: 'List permitted peer bots.',
     inputSchema: { type: 'object', properties: {} },
     annotations: {
       readOnlyHint: true,
@@ -404,8 +405,7 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   },
   peer_call: {
     name: 'peer_call',
-    description:
-      'Delegate a task synchronously to a permitted peer bot and receive its concise HandoffEnvelope summary (<= 8 KB). Default uses the bot primary model; set multiModel=true (or models=[...]) ONLY for important tasks to fan out multiple models on the exact same task.',
+    description: 'Synchronously delegate to a permitted peer bot and return its <= 8 KB HandoffEnvelope.',
     inputSchema: {
       type: 'object',
       properties: PEER_CALL_INPUT_PROPERTIES,
@@ -419,8 +419,7 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   },
   peer_batch: {
     name: 'peer_batch',
-    description:
-      'Run 1..5 peer bot calls and receive their compact HandoffEnvelope summaries. By default all items attempt admission immediately. The same permitted bot may be dispatched concurrently with its primary model for independent subtasks up to the hard cap of 5 active instances per bot; different models of the same bot are allowed only on the exact same task (multiModel=true) and strictly forbidden on different tasks.',
+    description: 'Run 1..5 peer calls concurrently (up to 5 primary-model runs per bot; multiModel only on same task).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -444,8 +443,7 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   },
   peer_dispatch: {
     name: 'peer_dispatch',
-    description:
-      'Dispatch a task asynchronously to a permitted peer bot and return its runId (or runIds when multiModel=true) immediately without blocking. Multiple concurrent instances of the same permitted bot with the primary model may be dispatched for independent subtasks up to the hard cap of 5 active instances per bot; different models of the same bot are permitted only via multiModel=true/models=[...] for the exact same task. Collect results via peer_wait before calling submit_handoff(status="done").',
+    description: 'Async dispatch to a permitted peer bot (up to 5 primary-model runs/bot); collect via peer_wait before submit_handoff.',
     inputSchema: {
       type: 'object',
       properties: PEER_CALL_INPUT_PROPERTIES,
@@ -459,8 +457,7 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   },
   peer_wait: {
     name: 'peer_wait',
-    description:
-      'Wait for one or more peer_dispatch runs within the current call tree (default: all direct child runs of this bot) until mode ("all" or "any") settles or waitMs elapses, returning <= 8 KB summaries.',
+    description: 'Wait for peer_dispatch runs (default: direct children) until mode ("all"|"any") settles or waitMs elapses (<= 8 KB).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -468,8 +465,7 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
         mode: { type: 'string', enum: ['all', 'any'] },
         waitMs: {
           type: 'integer',
-          description:
-            '0 (default) waits until mode ("all" or "any") settles; >0 returns a snapshot with settled=false if waitMs elapses without cancelling still-running peers.',
+          description: '0 waits until settled; >0 returns snapshot on timeout without cancelling.',
         },
       },
     },
@@ -482,7 +478,7 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   },
   peer_read: {
     name: 'peer_read',
-    description: 'Read a slice of full output for a run within the current call tree.',
+    description: 'Read an output slice for a run in the current call tree.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -501,8 +497,7 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
   },
   peer_hot_swap: {
     name: 'peer_hot_swap',
-    description:
-      'Replace or retry a failed/timed-out direct child peer run on the same TaskSlot (epoch + 1) after inspecting failureReport, preserving prior progress context, CoW sandbox edits, and downstream child links. Same-bot or fallback peer within allowedPeerIds (no privilege escalation).',
+    description: 'Retry/replace a failed child run on the same TaskSlot (epoch+1), keeping progress, CoW edits, and child links.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -510,19 +505,10 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
         slotId: { type: 'string' },
         newBotId: { type: 'string' },
         revisedTask: { type: 'string' },
-        progressSummary: {
-          type: 'string',
-          description: 'Concise summary of prior progress and remaining work to hand off to the replacement bot.',
-        },
-        inheritPriorSandbox: {
-          type: 'boolean',
-          description: 'Carry over uncommitted CoW sandbox edits from the failed epoch (default true unless scope/forbidden violation).',
-        },
+        progressSummary: { type: 'string', description: 'Concise prior progress and remaining work.' },
+        inheritPriorSandbox: { type: 'boolean', description: 'Carry over CoW edits (default true unless scope/forbidden violation).' },
         reason: { type: 'string' },
-        waitMs: {
-          type: 'integer',
-          description: `0..${MAX_SYNC_WAIT_MS} ms (0 starts asynchronously so you can collect via peer_wait; default waits up to settle/waitMs).`,
-        },
+        waitMs: { type: 'integer', description: `0..${MAX_SYNC_WAIT_MS} ms (default ${MAX_SYNC_WAIT_MS}; 0 = async).` },
       },
     },
     annotations: {
@@ -533,6 +519,14 @@ const BRIDGE_TOOL_DEFINITIONS: Readonly<Record<string, Tool>> = {
     },
   },
 };
+
+function isNonBlockingToolCall(toolName: string, args: unknown): boolean {
+  if (toolName === 'peer_dispatch') return true;
+  if (toolName === 'peer_hot_swap') {
+    return typeof args === 'object' && args !== null && (args as Record<string, unknown>).waitMs === 0;
+  }
+  return false;
+}
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
@@ -752,8 +746,9 @@ export class LocalPeerMcpBridge {
       stored.inFlightCalls.add(callAc);
       const onParentAbort = () => callAc.abort();
       const onClientClose = () => {
-        // Non-blocking tools (peer_dispatch, peer_hot_swap waitMs=0) shouldn't abort spawned children on HTTP close.
-        if (toolName !== 'peer_dispatch') callAc.abort();
+        if (res.writableEnded) return;
+        // Non-blocking tools (peer_dispatch, peer_hot_swap waitMs=0) must not abort spawned children on HTTP close.
+        if (!isNonBlockingToolCall(toolName, args)) callAc.abort();
       };
       if (stored.abortController.signal.aborted) {
         callAc.abort();
@@ -805,14 +800,17 @@ export class LocalPeerMcpBridge {
       }
 
       const callAc = new AbortController();
+      const nonBlocking = isNonBlockingToolCall(toolName, params.arguments);
       stored.inFlightCalls.add(callAc);
       const onParentAbort = () => callAc.abort();
       const onRequestAbort = () => callAc.abort();
-      if (stored.abortController.signal.aborted || extra.signal.aborted) {
+      if (stored.abortController.signal.aborted || (!nonBlocking && extra.signal.aborted)) {
         callAc.abort();
       } else {
         stored.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
-        extra.signal.addEventListener('abort', onRequestAbort, { once: true });
+        if (!nonBlocking) {
+          extra.signal.addEventListener('abort', onRequestAbort, { once: true });
+        }
       }
 
       const progressToken = extra._meta?.progressToken;
@@ -965,11 +963,7 @@ export class LocalPeerMcpBridge {
 
     if (toolName === 'peer_call') {
       const parsed = PeerCallArgsSchema.safeParse(rawArgs);
-      if (!parsed.success) {
-        return jsonToolErr(
-          `Invalid peer_call arguments: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
-        );
-      }
+      if (!parsed.success) return jsonToolErr(formatZodErr('Invalid peer_call arguments', parsed.error));
       try {
         const res = await this.runPeerCallIdempotent(stored, parsed.data, signal);
         return jsonToolOk(res as unknown as Record<string, unknown>);
@@ -981,11 +975,7 @@ export class LocalPeerMcpBridge {
 
     if (toolName === 'peer_batch') {
       const parsed = PeerBatchArgsSchema.safeParse(rawArgs);
-      if (!parsed.success) {
-        return jsonToolErr(
-          `Invalid peer_batch arguments: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
-        );
-      }
+      if (!parsed.success) return jsonToolErr(formatZodErr('Invalid peer_batch arguments', parsed.error));
       const calls = parsed.data.calls;
       const concurrency = Math.min(parsed.data.concurrency ?? calls.length, calls.length);
       const results: PeerCallBridgeResult[] = new Array(calls.length);
@@ -1032,11 +1022,7 @@ export class LocalPeerMcpBridge {
 
     if (toolName === 'peer_dispatch') {
       const parsed = PeerCallArgsSchema.safeParse(rawArgs);
-      if (!parsed.success) {
-        return jsonToolErr(
-          `Invalid peer_dispatch arguments: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
-        );
-      }
+      if (!parsed.success) return jsonToolErr(formatZodErr('Invalid peer_dispatch arguments', parsed.error));
       try {
         const res = await this.runPeerDispatchIdempotent(stored, parsed.data);
         return jsonToolOk(res as unknown as Record<string, unknown>);
@@ -1048,14 +1034,8 @@ export class LocalPeerMcpBridge {
 
     if (toolName === 'peer_wait') {
       const parsed = PeerWaitArgsSchema.safeParse(rawArgs);
-      if (!parsed.success) {
-        return jsonToolErr(
-          `Invalid peer_wait arguments: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
-        );
-      }
-      if (!this.deps.waitPeers) {
-        return jsonToolErr('peer_wait is not configured on this bridge');
-      }
+      if (!parsed.success) return jsonToolErr(formatZodErr('Invalid peer_wait arguments', parsed.error));
+      if (!this.deps.waitPeers) return jsonToolErr('peer_wait is not configured on this bridge');
       try {
         const res = await this.deps.waitPeers(stored.binding, parsed.data, signal);
         return jsonToolOk(res as unknown as Record<string, unknown>);
@@ -1067,11 +1047,7 @@ export class LocalPeerMcpBridge {
 
     if (toolName === 'peer_read') {
       const parsed = PeerReadArgsSchema.safeParse(rawArgs);
-      if (!parsed.success) {
-        return jsonToolErr(
-          `Invalid peer_read arguments: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
-        );
-      }
+      if (!parsed.success) return jsonToolErr(formatZodErr('Invalid peer_read arguments', parsed.error));
       try {
         const slice = await this.deps.readOutput(stored.binding, parsed.data);
         return jsonToolOk(slice);
@@ -1082,14 +1058,8 @@ export class LocalPeerMcpBridge {
 
     if (toolName === 'peer_hot_swap') {
       const parsed = PeerHotSwapArgsSchema.safeParse(rawArgs);
-      if (!parsed.success) {
-        return jsonToolErr(
-          `Invalid peer_hot_swap arguments: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
-        );
-      }
-      if (!this.deps.hotSwapPeer) {
-        return jsonToolErr('peer_hot_swap is not configured on this bridge');
-      }
+      if (!parsed.success) return jsonToolErr(formatZodErr('Invalid peer_hot_swap arguments', parsed.error));
+      if (!this.deps.hotSwapPeer) return jsonToolErr('peer_hot_swap is not configured on this bridge');
       try {
         const res = await this.deps.hotSwapPeer(stored.binding, parsed.data, signal);
         return jsonToolOk(res as unknown as Record<string, unknown>);

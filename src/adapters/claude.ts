@@ -10,12 +10,15 @@ import type {
   HealthStatus,
 } from '../shared/types.ts';
 import {
+  appendFailureDetail,
   buildCapabilities,
   buildPrompt,
   defaultCommandRunner,
-  formatCommandPreview,
   isRealCommandRunner,
+  isRecord,
   resolveBinaryPath,
+  resolveExecuteStatus,
+  runAdapterInvocation,
   sanitizeExtraArgs,
   splitJsonLines,
   stripAnsi,
@@ -101,10 +104,6 @@ const CLAUDE_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 const CLAUDE_DENIAL_PATTERN =
   /permission(?:\s+(?:was\s+)?denied|s?\s+required)|requires?\s+(?:explicit\s+)?(?:user\s+)?approval|not\s+allowed\s+in\s+(?:plan|dontask|read-?only)\s+mode|tool\s+use\s+(?:was\s+)?rejected|blocked\s+by\s+permission/i;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 function extractTextBlocks(content: unknown): string {
   if (typeof content === 'string') return content.trim();
@@ -395,27 +394,7 @@ export const claudeAdapter: AgentAdapter = {
     req: ExecuteRequest,
     runner: CommandRunner = defaultCommandRunner,
   ): Promise<ExecuteResult> {
-    const inv =
-      req.resumeSessionId?.trim() && this.buildResumeInvocation
-        ? this.buildResumeInvocation(bot, { ...req, sessionId: req.resumeSessionId.trim() })
-        : this.buildInvocation(bot, req);
-    const commandPreview = formatCommandPreview(inv.cmd, inv.args);
-
-    let res;
-    try {
-      res = await runner({
-        cmd: inv.cmd,
-        args: inv.args,
-        cwd: inv.cwd,
-        env: inv.env,
-        unsetEnv: inv.unsetEnv,
-        stdin: inv.stdin,
-        timeoutMs: bot.timeoutMs,
-        signal: req.signal,
-      });
-    } finally {
-      await inv.cleanup?.().catch(() => {});
-    }
+    const { inv, commandPreview, res } = await runAdapterInvocation(this, bot, req, runner);
 
     const { events, nonJsonLines } = splitJsonLines(res.stdout);
     const assistantTexts: string[] = [];
@@ -472,23 +451,16 @@ export const claudeAdapter: AgentAdapter = {
       (isGuardedMode && hasPermissionDenials) ||
       (isGuardedMode && hasError && CLAUDE_DENIAL_PATTERN.test(combinedFailureText));
 
-    let status: ExecuteResult['status'];
-    if (res.timedOut) {
-      status = 'timeout';
-    } else if (req.signal?.aborted) {
-      status = 'cancelled';
-    } else if (isDenied) {
-      status = 'denied';
-    } else if (hasError) {
-      status = 'failed';
-    } else {
-      status = 'completed';
-    }
-
-    let output = outputCandidate;
-    if ((status === 'failed' || status === 'denied') && combinedFailureText && !output.includes(combinedFailureText)) {
-      output = [output, combinedFailureText].filter(Boolean).join('\n\n');
-    }
+    const status = resolveExecuteStatus({
+      timedOut: res.timedOut,
+      aborted: req.signal?.aborted,
+      denied: isDenied,
+      failed: hasError,
+    });
+    const output =
+      status === 'failed' || status === 'denied'
+        ? appendFailureDetail(outputCandidate, combinedFailureText)
+        : outputCandidate;
 
     return {
       status,

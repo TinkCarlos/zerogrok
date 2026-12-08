@@ -11,12 +11,15 @@ import type {
   PermissionMode,
 } from '../shared/types.ts';
 import {
+  appendFailureDetail,
   buildCapabilities,
   buildPrompt,
   defaultCommandRunner,
-  formatCommandPreview,
   isRealCommandRunner,
+  isRecord,
   resolveBinaryPath,
+  resolveExecuteStatus,
+  runAdapterInvocation,
   sanitizeExtraArgs,
   splitJsonLines,
   stripAnsi,
@@ -115,10 +118,6 @@ const CODEX_CAPABILITIES = buildCapabilities({
   agent: 'codex exec --approve-for-me (implies workspace-write sandbox)',
   full: 'codex exec --dangerously-bypass-approvals-and-sandbox',
 });
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 const CODEX_DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const CODEX_ADDITIONAL_SPEED_MAP: Record<string, AgentOptionChoice> = {
@@ -705,26 +704,7 @@ export const codexAdapter: AgentAdapter = {
     req: ExecuteRequest,
     runner = defaultCommandRunner,
   ): Promise<ExecuteResult> {
-    const inv =
-      req.resumeSessionId?.trim() && this.buildResumeInvocation
-        ? this.buildResumeInvocation(bot, { ...req, sessionId: req.resumeSessionId.trim() })
-        : this.buildInvocation(bot, req);
-    const commandPreview = formatCommandPreview(inv.cmd, inv.args);
-
-    let res;
-    try {
-      res = await runner({
-        cmd: inv.cmd,
-        args: inv.args,
-        cwd: inv.cwd,
-        env: inv.env,
-        stdin: inv.stdin,
-        timeoutMs: bot.timeoutMs,
-        signal: req.signal,
-      });
-    } finally {
-      await inv.cleanup?.();
-    }
+    const { inv, commandPreview, res } = await runAdapterInvocation(this, bot, req, runner);
 
     const { events, nonJsonLines } = splitJsonLines(res.stdout);
     const agentMessages: string[] = [];
@@ -812,25 +792,17 @@ export const codexAdapter: AgentAdapter = {
       (bot.permissionMode === 'ask' && CODEX_DENIAL_PATTERN.test(failureText)) ||
       messageRefusalInAsk;
 
-    let status: ExecuteResult['status'];
-    if (res.timedOut) {
-      status = 'timeout';
-    } else if (req.signal?.aborted) {
-      status = 'cancelled';
-    } else if (isDenied) {
-      status = 'denied';
-    } else if (hasProcessOrTurnError) {
-      status = 'failed';
-    } else {
-      status = 'completed';
-    }
-
-    let output = agentMessages.join('\n\n') || nonJsonLines.join('\n');
-    if (status === 'denied' && failureText && !output.includes(failureText)) {
-      output = [output, failureText].filter(Boolean).join('\n\n');
-    } else if (status === 'failed' && failureText && !output.includes(failureText)) {
-      output = [output, failureText].filter(Boolean).join('\n\n');
-    }
+    const status = resolveExecuteStatus({
+      timedOut: res.timedOut,
+      aborted: req.signal?.aborted,
+      denied: isDenied,
+      failed: hasProcessOrTurnError,
+    });
+    const baseOutput = agentMessages.join('\n\n') || nonJsonLines.join('\n');
+    const output =
+      status === 'denied' || status === 'failed'
+        ? appendFailureDetail(baseOutput, failureText)
+        : baseOutput;
 
     return {
       status,

@@ -25,7 +25,7 @@ async function writeArtifact(outRel, bytes) {
   }
 }
 
-async function compileNode(entryRel, cjsInterop = false, define = undefined) {
+async function compileNode(entryRel, cjsInterop = false, define = undefined, external = undefined) {
   const result = await build({
     entryPoints: [path.join(rootDir, entryRel)],
     bundle: true,
@@ -33,6 +33,7 @@ async function compileNode(entryRel, cjsInterop = false, define = undefined) {
     format: 'esm',
     platform: 'node',
     target: 'node24',
+    ...(external ? { external } : {}),
     ...(define ? { define } : {}),
     ...(cjsInterop ? {
       // Bundled CommonJS dependencies need require() inside ESM.
@@ -92,7 +93,8 @@ const nodeEntries = [
   ['src/hooks/stop.ts', 'hooks/stop.mjs'],
   ['src/adapters/pi-ask-guard.ts', 'adapters/pi-ask-guard.mjs'],
   ['src/adapters/pi-bridge.ts', 'adapters/pi-bridge.mjs'],
-  ['src/cli/peer.ts', 'cli/peer.mjs', true],
+  ['src/cli/peer.ts', 'cli/peer.mjs', false, ['./peer-standalone.mjs', './peer-standalone.ts']],
+  ['src/cli/peer-standalone.ts', 'cli/peer-standalone.mjs', true],
   ['src/cli/acp-runner.ts', 'cli/acp-runner.mjs'],
 ];
 const overviewWidgetJs = await compileOverviewWidget();
@@ -102,7 +104,7 @@ const [runtime, manager, inlineCard, entries] = await Promise.all([
   }),
   compileUi('src/ui/app.ts', 'src/ui/styles.css', 'src/ui/manager.html'),
   compileUi('src/ui/inline-card.ts', 'src/ui/inline-card.css', 'src/ui/inline-card.html'),
-  Promise.all(nodeEntries.map(async ([entry, output, cjs]) => [output, await compileNode(entry, cjs)])),
+  Promise.all(nodeEntries.map(async ([entry, output, cjs, external]) => [output, await compileNode(entry, cjs, undefined, external)])),
 ]);
 const uiBuildId = fingerprintUi({ manager, inlineCard });
 const managerHtml = withUiBuildId(manager, uiBuildId);

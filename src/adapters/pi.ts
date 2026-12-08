@@ -12,12 +12,15 @@ import type {
   PermissionMode,
 } from '../shared/types.ts';
 import {
+  appendFailureDetail,
   buildCapabilities,
   buildPrompt,
   defaultCommandRunner,
-  formatCommandPreview,
   isRealCommandRunner,
+  isRecord,
   resolveBinaryPath,
+  resolveExecuteStatus,
+  runAdapterInvocation,
   sanitizeExtraArgs,
   splitJsonLines,
   stripAnsi,
@@ -270,10 +273,6 @@ export function parsePiListModels(stdout: string): AgentModelOption[] {
   }
 
   return models;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function extractTextBlocks(content: unknown): string {
@@ -711,26 +710,7 @@ export const piAdapter: AgentAdapter = {
     req: ExecuteRequest,
     runner = defaultCommandRunner,
   ): Promise<ExecuteResult> {
-    const inv =
-      req.resumeSessionId?.trim() && this.buildResumeInvocation
-        ? this.buildResumeInvocation(bot, { ...req, sessionId: req.resumeSessionId.trim() })
-        : this.buildInvocation(bot, req);
-    const commandPreview = formatCommandPreview(inv.cmd, inv.args);
-
-    let res;
-    try {
-      res = await runner({
-        cmd: inv.cmd,
-        args: inv.args,
-        cwd: inv.cwd,
-        env: inv.env,
-        stdin: inv.stdin,
-        timeoutMs: bot.timeoutMs,
-        signal: req.signal,
-      });
-    } finally {
-      await inv.cleanup?.();
-    }
+    const { inv, commandPreview, res } = await runAdapterInvocation(this, bot, req, runner);
 
     const { events, nonJsonLines } = splitJsonLines(res.stdout);
     const assistantMessages: string[] = [];
@@ -779,18 +759,12 @@ export const piAdapter: AgentAdapter = {
       }
     }
 
-    let status: ExecuteResult['status'];
-    if (res.timedOut) {
-      status = 'timeout';
-    } else if (req.signal?.aborted) {
-      status = 'cancelled';
-    } else if (deniedReason) {
-      status = 'denied';
-    } else if (res.exitCode !== 0 || stopErrorReason !== undefined || settledAborted) {
-      status = 'failed';
-    } else {
-      status = 'completed';
-    }
+    const status = resolveExecuteStatus({
+      timedOut: res.timedOut,
+      aborted: req.signal?.aborted,
+      denied: Boolean(deniedReason),
+      failed: res.exitCode !== 0 || stopErrorReason !== undefined || settledAborted,
+    });
 
     const messageText =
       assistantMessages.length > 0
@@ -800,17 +774,15 @@ export const piAdapter: AgentAdapter = {
           : textEndChunks.join('\n');
 
     let output = messageText || nonJsonLines.join('\n');
-    if (status === 'denied' && deniedReason && !output.includes(deniedReason)) {
-      output = [output, deniedReason].filter(Boolean).join('\n\n');
+    if (status === 'denied' && deniedReason) {
+      output = appendFailureDetail(output, deniedReason);
     } else if (status === 'failed') {
       const failureDetail =
         errorMessage ||
         (stopErrorReason ? `pi ended with stopReason="${stopErrorReason}"` : '') ||
         (settledAborted ? 'pi agent execution aborted' : '') ||
         res.stderr.trim();
-      if (failureDetail && !output.includes(failureDetail)) {
-        output = [output, failureDetail].filter(Boolean).join('\n\n');
-      }
+      output = appendFailureDetail(output, failureDetail);
     }
 
     return {

@@ -8,13 +8,16 @@ import type {
   HealthStatus,
 } from '../shared/types.ts';
 import {
+  appendFailureDetail,
   buildCapabilities,
   buildPrompt,
   defaultCommandRunner,
-  formatCommandPreview,
   isBlockedFlagToken,
   isRealCommandRunner,
+  isRecord,
   resolveBinaryPath,
+  resolveExecuteStatus,
+  runAdapterInvocation,
   sanitizeExtraArgs,
   splitJsonLines,
   stripAnsi,
@@ -119,10 +122,6 @@ const OPENCODE_CAPABILITIES = buildCapabilities({
   agent: 'opencode run --standalone --agent build --auto + external_directory/browser deny',
   full: 'opencode run --standalone --agent build --auto + OPENCODE_CONFIG_CONTENT {"*":"allow"}',
 });
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 const OPENCODE_MODEL_LINE_RE = /^([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._:/#@-]+)$/;
 const OPENCODE_VARIANT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$/;
@@ -609,9 +608,6 @@ export const opencodeAdapter: AgentAdapter = {
     req: ExecuteRequest,
     runner = defaultCommandRunner,
   ): Promise<ExecuteResult> {
-    const inv = this.buildInvocation(bot, req);
-    const commandPreview = formatCommandPreview(inv.cmd, inv.args);
-
     const hangAbortController = new AbortController();
     const combinedSignal = req.signal
       ? AbortSignal.any([req.signal, hangAbortController.signal])
@@ -620,16 +616,11 @@ export const opencodeAdapter: AgentAdapter = {
     let hangAbortTimer: NodeJS.Timeout | undefined;
     let hangAborted = false;
 
+    let inv: InvocationSpec;
+    let commandPreview: string;
     let res;
     try {
-      res = await runner({
-        cmd: inv.cmd,
-        args: inv.args,
-        cwd: inv.cwd,
-        env: inv.env,
-        unsetEnv: inv.unsetEnv,
-        stdin: inv.stdin,
-        timeoutMs: bot.timeoutMs,
+      ({ inv, commandPreview, res } = await runAdapterInvocation(this, bot, req, runner, {
         signal: combinedSignal,
         onStderr: (chunk) => {
           stderrTail = (stderrTail + chunk).slice(-16_384);
@@ -643,10 +634,9 @@ export const opencodeAdapter: AgentAdapter = {
             hangAbortTimer.unref();
           }
         },
-      });
+      }));
     } finally {
       if (hangAbortTimer) clearTimeout(hangAbortTimer);
-      await inv.cleanup?.();
     }
 
     const { events, nonJsonLines } = splitJsonLines(res.stdout);
@@ -707,18 +697,12 @@ export const opencodeAdapter: AgentAdapter = {
     const denialCorpus = [res.stderr, ...toolErrors, ...errors].filter(Boolean).join('\n');
     const isDenied = denialPattern !== null && denialPattern.test(denialCorpus);
 
-    let status: ExecuteResult['status'];
-    if (res.timedOut) {
-      status = 'timeout';
-    } else if (req.signal?.aborted) {
-      status = 'cancelled';
-    } else if (isDenied) {
-      status = 'denied';
-    } else if (hangAborted || res.exitCode !== 0 || errors.length > 0) {
-      status = 'failed';
-    } else {
-      status = 'completed';
-    }
+    const status = resolveExecuteStatus({
+      timedOut: res.timedOut,
+      aborted: req.signal?.aborted,
+      denied: isDenied,
+      failed: hangAborted || res.exitCode !== 0 || errors.length > 0,
+    });
 
     let output = textOutput || nonJsonLines.join('\n');
     if (status === 'denied') {
@@ -726,17 +710,12 @@ export const opencodeAdapter: AgentAdapter = {
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => (denialPattern ?? OPENCODE_DENIAL_PATTERN).test(line));
-      const denialSummary = denialLines.join('\n') || denialCorpus.trim();
-      if (denialSummary && !output.includes(denialSummary)) {
-        output = [output, denialSummary].filter(Boolean).join('\n\n');
-      }
+      output = appendFailureDetail(output, denialLines.join('\n') || denialCorpus.trim());
     } else if (status === 'failed' || status === 'timeout' || status === 'cancelled') {
-      const failureSummary = [...errors, ...toolErrors, summarizeOpencodeStderr(res.stderr)]
-        .filter(Boolean)
-        .join('\n');
-      if (failureSummary && !output.includes(failureSummary)) {
-        output = [output, failureSummary].filter(Boolean).join('\n\n');
-      }
+      output = appendFailureDetail(
+        output,
+        [...errors, ...toolErrors, summarizeOpencodeStderr(res.stderr)].filter(Boolean).join('\n'),
+      );
     }
 
     return {

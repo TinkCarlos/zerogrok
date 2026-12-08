@@ -4154,4 +4154,372 @@ describe('BotRouter & AdapterRegistry', () => {
       await client.close();
     }
   });
+
+  it('wakes cross-process waitForRun via fs.watch well below the 500ms fallback poll interval', async (t) => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    registry.register(createMockAdapter('pi'));
+    const router = new BotRouter({ store, registry, zerogrokd: false });
+    t.after(() => router.shutdownAsync());
+
+    const runId = 'cross-proc-fast-wakeup';
+    await store.appendRun({
+      runId,
+      rootRunId: runId,
+      botId: 'worker-ext',
+      botName: 'Worker Ext',
+      agent: 'pi',
+      permissionMode: 'full',
+      cwd: tmpDir,
+      task: 'External run',
+      status: 'running',
+      ownerPid: process.pid,
+      exitCode: null,
+      output: '',
+      commandPreview: 'pi',
+      startedAt: new Date().toISOString(),
+    });
+
+    const writer = new BotStore({ dataDir: tmpDir });
+    let writeDoneAt = 0;
+    const writeTimer = setTimeout(() => {
+      void writer
+        .updateRun(runId, {
+          status: 'completed',
+          exitCode: 0,
+          output: 'done',
+          finishedAt: new Date().toISOString(),
+        })
+        .then(() => {
+          writeDoneAt = Date.now();
+        });
+    }, 40);
+
+    const record = await router.waitForRun(runId, 2_000);
+    const wokeAt = Date.now();
+    clearTimeout(writeTimer);
+
+    assert.equal(record?.status, 'completed');
+    assert.ok(writeDoneAt > 0, 'external store write should have completed');
+    const wakeupLagMs = wokeAt - writeDoneAt;
+    assert.ok(
+      wakeupLagMs < 250,
+      `expected fs.watch wakeup well below 500ms fallback poll, got ${wakeupLagMs}ms`,
+    );
+  });
+
+  it('auto-recovers failed non-daemon runs via fallbackBotIds (enforcing permission guards) and resolves superseded epochs in fromRunIds', async (t) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-nondaemon-fallback-'));
+    t.after(async () => rm(tmpDir, { recursive: true, force: true }));
+
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    let seenRecoveryCtx = '';
+    let downstreamCtx = '';
+
+    registry.register({
+      agent: 'pi',
+      mcpBridgeModes: ['plan', 'full'],
+      async checkHealth() { throw new Error('unused'); },
+      buildInvocation(_b, req) { return { cmd: 'pi', args: [], cwd: req.cwd, enforcementNote: 'pi' }; },
+      async execute(bot, req) {
+        if (bot.id === 'primary-bot') {
+          return {
+            status: 'failed',
+            output: '',
+            stderr: 'HTTP 429 rate limit exceeded',
+            exitCode: 1,
+            commandPreview: 'pi',
+            enforcementNote: 'pi:plan',
+          };
+        }
+        if (bot.id === 'backup-plan') {
+          seenRecoveryCtx = req.context ?? '';
+          return {
+            status: 'completed',
+            output: '```zerogrok-handoff\n{"status":"done","summary":"Recovered by backup-plan","artifacts":[],"evidence":["fallback ok"]}\n```',
+            stderr: '',
+            exitCode: 0,
+            commandPreview: 'pi',
+            enforcementNote: 'pi:plan',
+          };
+        }
+        downstreamCtx = req.context ?? '';
+        return {
+          status: 'completed',
+          output: 'downstream ok',
+          stderr: '',
+          exitCode: 0,
+          commandPreview: 'pi',
+          enforcementNote: 'pi:plan',
+        };
+      },
+    });
+
+    // fallbackBotIds lists a higher-privilege bot first (must be skipped!) then a matching-privilege backup.
+    await store.createBot({
+      id: 'backup-full',
+      name: 'Backup Full',
+      agent: 'pi',
+      permissionMode: 'full',
+      routingPrompt: 'full backup',
+    });
+    await store.createBot({
+      id: 'backup-plan',
+      name: 'Backup Plan',
+      agent: 'pi',
+      permissionMode: 'plan',
+      routingPrompt: 'plan backup',
+    });
+    await store.createBot({
+      id: 'primary-bot',
+      name: 'Primary Bot',
+      agent: 'pi',
+      permissionMode: 'plan',
+      fallbackBotIds: ['backup-full', 'backup-plan'],
+      routingPrompt: 'primary',
+    });
+    await store.createBot({
+      id: 'downstream-bot',
+      name: 'Downstream Bot',
+      agent: 'pi',
+      permissionMode: 'plan',
+      routingPrompt: 'downstream',
+    });
+
+    const router = new BotRouter({ store, registry });
+    t.after(async () => router.shutdownAsync());
+
+    const res = await router.dispatchBot({
+      botId: 'primary-bot',
+      task: 'Analyze code',
+      cwd: tmpDir,
+      waitMs: 5_000,
+    });
+    assert.equal(res.isError, false);
+    assert.equal(res.result.status, 'completed');
+    assert.equal(res.result.botId, 'backup-plan', 'must skip higher-privilege backup-full and pick backup-plan');
+    assert.ok(res.result.recoveredFromRunId, 'must record recoveredFromRunId pointing to failed epoch 1');
+    assert.equal(res.result.handoff?.summary, 'Recovered by backup-plan');
+    assert.match(seenRecoveryCtx, /\[Prior Attempt Recovery Context\]/);
+    assert.match(seenRecoveryCtx, /quota_or_rate_limit/);
+
+    // Passing the original (superseded) runId in fromRunIds must resolve to the recovered epoch's handoff.
+    const nextRes = await router.dispatchBot({
+      botId: 'downstream-bot',
+      task: 'Continue from prior',
+      cwd: tmpDir,
+      fromRunIds: [res.result.recoveredFromRunId!],
+      waitMs: 5_000,
+    });
+    assert.equal(nextRes.result.status, 'completed');
+    assert.match(downstreamCtx, /Recovered by backup-plan/);
+
+    // Verify top-level fallback preserves rootRunId linkage so tree-scoped fromRunIds works.
+    const treeScoped = await router.buildFromRunsContext([res.result.recoveredFromRunId!], res.result.recoveredFromRunId!);
+    assert.match(treeScoped, /Recovered by backup-plan/);
+  });
+
+  it('chains multi-hop non-daemon fallbackBotIds (b1 -> b2 -> b3) and keeps rootRunId linked', async (t) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-nondaemon-chain-'));
+    t.after(async () => rm(tmpDir, { recursive: true, force: true }));
+
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    const calledBots: string[] = [];
+
+    registry.register({
+      agent: 'pi',
+      mcpBridgeModes: ['plan'],
+      async checkHealth() { throw new Error('unused'); },
+      buildInvocation(_b, req) { return { cmd: 'pi', args: [], cwd: req.cwd, enforcementNote: 'pi' }; },
+      async execute(bot) {
+        calledBots.push(bot.id);
+        if (bot.id === 'b1' || bot.id === 'b2') {
+          return {
+            status: 'failed',
+            output: '',
+            stderr: `transient fail on ${bot.id}`,
+            exitCode: 1,
+            commandPreview: 'pi',
+            enforcementNote: 'pi:plan',
+          };
+        }
+        return {
+          status: 'completed',
+          output: '```zerogrok-handoff\n{"status":"done","summary":"Recovered on hop 3 (b3)","artifacts":[],"evidence":[]}\n```',
+          stderr: '',
+          exitCode: 0,
+          commandPreview: 'pi',
+          enforcementNote: 'pi:plan',
+        };
+      },
+    });
+
+    await store.createBot({ id: 'b3', name: 'B3', agent: 'pi', permissionMode: 'plan', routingPrompt: 'b3' });
+    await store.createBot({ id: 'b2', name: 'B2', agent: 'pi', permissionMode: 'plan', routingPrompt: 'b2' });
+    await store.createBot({
+      id: 'b1',
+      name: 'B1',
+      agent: 'pi',
+      permissionMode: 'plan',
+      fallbackBotIds: ['b2', 'b3'],
+      routingPrompt: 'b1',
+    });
+
+    const router = new BotRouter({ store, registry });
+    t.after(async () => router.shutdownAsync());
+
+    const res = await router.dispatchBot({ botId: 'b1', task: 'Run chain', cwd: tmpDir, waitMs: 5_000 });
+    assert.deepEqual(calledBots, ['b1', 'b2', 'b3']);
+    assert.equal(res.isError, false);
+    assert.equal(res.result.status, 'completed');
+    assert.equal(res.result.botId, 'b3');
+    assert.ok(res.result.recoveredFromRunId);
+    assert.equal(res.result.rootRunId, res.result.recoveredFromRunId, 'chained fallback must stay under original rootRunId');
+    assert.equal(res.result.handoff?.summary, 'Recovered on hop 3 (b3)');
+  });
+
+  it('prevents non-daemon fallbackBotIds cancel resurrection, modelProfile leak, timeout/detached skips, hotSwapping exposure, and peer cycle', async (t) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-nondaemon-guards-'));
+    t.after(async () => rm(tmpDir, { recursive: true, force: true }));
+
+    const store = new BotStore({ dataDir: tmpDir });
+    const registry = new AdapterRegistry();
+    let seenFallbackModel: string | undefined;
+    let seenFallbackAgent: string | undefined;
+    let b1Attempts = 0;
+
+    registry.register({
+      agent: 'codex',
+      mcpBridgeModes: ['plan'],
+      async checkHealth() { throw new Error('unused'); },
+      buildInvocation(_b, req) { return { cmd: 'codex', args: [], cwd: req.cwd, enforcementNote: 'codex' }; },
+      async execute(bot, req) {
+        if (bot.id === 'b-primary') {
+          b1Attempts += 1;
+          // Hang on signal when testing timeout/cancel, else fail fast.
+          if (req.task.includes('WAIT_TIMEOUT')) {
+            await new Promise((_r, reject) => {
+              req.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+            }).catch(() => {});
+          }
+          return {
+            status: 'failed',
+            output: '',
+            stderr: 'transient transport 502 error',
+            exitCode: 1,
+            commandPreview: 'codex',
+            enforcementNote: 'codex:plan',
+          };
+        }
+        return { status: 'failed', output: '', stderr: 'unexpected codex fallback', exitCode: 1, commandPreview: 'codex', enforcementNote: 'codex' };
+      },
+    });
+    registry.register({
+      agent: 'claude',
+      mcpBridgeModes: ['plan'],
+      async checkHealth() { throw new Error('unused'); },
+      buildInvocation(_b, req) { return { cmd: 'claude', args: [], cwd: req.cwd, enforcementNote: 'claude' }; },
+      async execute(bot) {
+        seenFallbackAgent = bot.agent;
+        seenFallbackModel = bot.model;
+        return {
+          status: 'completed',
+          output: '```zerogrok-handoff\n{"status":"done","summary":"Claude fallback succeeded","artifacts":[],"evidence":[]}\n```',
+          stderr: '',
+          exitCode: 0,
+          commandPreview: 'claude',
+          enforcementNote: 'claude:plan',
+        };
+      },
+    });
+
+    await store.createBot({
+      id: 'upstream-caller',
+      name: 'Upstream',
+      agent: 'claude',
+      permissionMode: 'plan',
+      allowedPeerIds: ['b-primary', 'b-backup', 'upstream-caller'],
+      routingPrompt: 'up',
+    });
+    await store.createBot({ id: 'b-backup', name: 'Backup', agent: 'claude', model: 'claude-sonnet', permissionMode: 'plan', routingPrompt: 'backup' });
+    await store.createBot({
+      id: 'b-primary',
+      name: 'Primary',
+      agent: 'codex',
+      model: 'gpt-5',
+      permissionMode: 'plan',
+      timeoutMs: 1000,
+      fallbackBotIds: ['upstream-caller', 'b-backup'],
+      routingPrompt: 'primary',
+    });
+
+    const router = new BotRouter({ store, registry });
+    t.after(async () => router.shutdownAsync());
+
+    // 1. modelProfile clearing + router-enforced timeout + detached caller signal abort + callChain cycle skip (`upstream-caller` skipped -> picks `b-backup`)
+    const reqAc = new AbortController();
+    const res1 = await router.dispatchBot({
+      botId: 'b-primary',
+      callerBotId: 'upstream-caller',
+      callChain: ['upstream-caller'],
+      task: 'WAIT_TIMEOUT',
+      cwd: tmpDir,
+      modelProfile: { agent: 'codex', model: 'gpt-5-override' },
+      waitMs: 5,
+      signal: reqAc.signal,
+    });
+    assert.equal(res1.result.status, 'running');
+    reqAc.abort(); // Detached initial MCP signal aborts; background fallback must still run!
+    const settled1 = await router.waitForRun(res1.result.runId, 5_000);
+    assert.equal(settled1?.status, 'timeout');
+    assert.ok(settled1?.supersededByRunId, 'router-enforced timeout + detached run must trigger fallback');
+    const settled2 = await router.waitForRun(settled1.supersededByRunId, 5_000);
+    assert.equal(settled2?.status, 'completed');
+    assert.equal(settled2?.botId, 'b-backup');
+    assert.equal(seenFallbackAgent, 'claude');
+    assert.equal(seenFallbackModel, 'claude-sonnet', 'fallback must NOT inherit failing primary modelProfile');
+
+    // 2. enrichRun masks hotSwapping status as running & cancelConversationRuns during terminal updateRun prevents fallback resurrection.
+    let sawRunningDuringHotSwap = false;
+    const origUpdateRun = store.updateRun.bind(store);
+    let releaseUpdate!: () => void;
+    let enteredUpdate!: () => void;
+    const updateEntered = new Promise<void>((r) => { enteredUpdate = r; });
+    const updateGate = new Promise<void>((r) => { releaseUpdate = r; });
+    let holdFirstTerminalUpdate = true;
+    t.mock.method(store, 'updateRun', async (id: string, patch: Partial<import('../../../src/shared/types.ts').BotRunRecord>, updater?: unknown) => {
+      if (holdFirstTerminalUpdate && patch.status === 'failed') {
+        holdFirstTerminalUpdate = false;
+        const storedRunning = await store.getRun(id);
+        if (storedRunning) {
+          const masked = await router.enrichRun({ ...storedRunning, status: 'failed' });
+          sawRunningDuringHotSwap = masked.status === 'running';
+        }
+        enteredUpdate();
+        await updateGate;
+      }
+      return origUpdateRun(id, patch, updater as never);
+    });
+
+    const bBefore = b1Attempts;
+    seenFallbackAgent = undefined;
+    const convId = 'conv-cancel-race-test';
+    const res2 = await router.dispatchBot({
+      botId: 'b-primary',
+      task: 'FAST_FAIL',
+      cwd: tmpDir,
+      conversationId: convId,
+      waitMs: 0,
+    });
+    await updateEntered;
+    assert.equal(sawRunningDuringHotSwap, true, 'enrichRun must mask hotSwapping run as running before supersededByRunId');
+    await router.cancelConversationRuns(convId);
+    releaseUpdate();
+    await router.waitForRun(res2.result.runId, 5_000);
+    await delay(50);
+    assert.equal(b1Attempts, bBefore + 1);
+    assert.equal(seenFallbackAgent, undefined, 'cancelled conversation must NOT resurrect non-daemon fallback');
+  });
 });

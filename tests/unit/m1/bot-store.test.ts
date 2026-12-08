@@ -772,4 +772,57 @@ describe('BotStore', () => {
     assert.equal(await store.getRun('bad-batch-1'), undefined);
     assert.equal(await store.getRun('bad-batch-2'), undefined);
   });
+
+  it('stat-validates cached reads against caller mutation, external writes, and file removal', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    const bot = await store.createBot({
+      id: 'cache-bot',
+      name: 'Cache Bot',
+      agent: 'codex',
+      routingPrompt: 'initial',
+      permissionMode: 'plan',
+    });
+    const run = await store.appendRun({
+      runId: 'cache-run-1',
+      botId: bot.id,
+      botName: bot.name,
+      agent: 'codex',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 'check cache',
+      status: 'running',
+      exitCode: null,
+      output: 'initial-output',
+      commandPreview: 'codex',
+      startedAt: new Date().toISOString(),
+    });
+
+    // 1. Caller mutation of returned records must not poison subsequent cached reads.
+    const r1 = await store.getRun(run.runId);
+    assert.ok(r1);
+    r1.output = 'mutated-by-caller';
+    const r2 = await store.getRun(run.runId);
+    assert.equal(r2?.output, 'initial-output');
+
+    const b1 = await store.getBot(bot.id);
+    assert.ok(b1);
+    b1.routingPrompt = 'mutated-prompt';
+    assert.equal((await store.getBot(bot.id))?.routingPrompt, 'initial');
+
+    // 2. External cross-process write via another BotStore instance invalidates cache immediately.
+    const externalStore = new BotStore({ dataDir: tmpDir });
+    await externalStore.updateRun(run.runId, { status: 'completed', output: 'external-done' });
+    const afterExternal = await store.getRun(run.runId);
+    assert.equal(afterExternal?.status, 'completed');
+    assert.equal(afterExternal?.output, 'external-done');
+
+    await externalStore.updateBot({ id: bot.id, routingPrompt: 'external-prompt' });
+    assert.equal((await store.getBot(bot.id))?.routingPrompt, 'external-prompt');
+
+    // 3. Direct removal of runs.json invalidates cache cleanly.
+    const { unlink } = await import('node:fs/promises');
+    await unlink(path.join(tmpDir, 'runs.json'));
+    assert.equal(await store.getRun(run.runId), undefined);
+    assert.deepEqual(await store.listRuns(), []);
+  });
 });

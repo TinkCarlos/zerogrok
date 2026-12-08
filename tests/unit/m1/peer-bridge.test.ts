@@ -817,4 +817,139 @@ describe('LocalPeerMcpBridge', () => {
       await bridge.close();
     }
   });
+
+  it('does not abort non-blocking peer_hot_swap (waitMs=0) when /cli-tool or /mcp closes early, while aborting omitted waitMs', async () => {
+    let mode: 'cli-async' | 'cli-omitted' | 'mcp-async' | 'mcp-omitted' = 'cli-async';
+    let hotSwapSignalAborted = false;
+    let omittedCliAborted = false;
+    let mcpAsyncAborted = false;
+    let mcpOmittedAborted = false;
+    let releaseHotSwap!: () => void;
+    const hotSwapStarted = new Promise<void>((resolve) => {
+      releaseHotSwap = resolve;
+    });
+    let resolveDone!: () => void;
+    const hotSwapFinished = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    let releaseOmittedCli!: () => void;
+    const omittedCliStarted = new Promise<void>((r) => { releaseOmittedCli = r; });
+    let releaseMcpAsync!: () => void;
+    const mcpAsyncStarted = new Promise<void>((r) => { releaseMcpAsync = r; });
+    let releaseMcpOmitted!: () => void;
+    const mcpOmittedStarted = new Promise<void>((r) => { releaseMcpOmitted = r; });
+
+    const bridge = new LocalPeerMcpBridge({
+      listPeers: async () => [],
+      callPeer: async () => assert.fail('unexpected callPeer'),
+      readOutput: async () => assert.fail('unexpected readOutput'),
+      hotSwapPeer: async (_binding, _req, signal) => {
+        if (mode === 'cli-async') {
+          signal.addEventListener('abort', () => {
+            hotSwapSignalAborted = true;
+          });
+          releaseHotSwap();
+          await new Promise((r) => setTimeout(r, 40));
+          resolveDone();
+        } else if (mode === 'cli-omitted') {
+          signal.addEventListener('abort', () => { omittedCliAborted = true; });
+          releaseOmittedCli();
+          await new Promise((r) => setTimeout(r, 40));
+        } else if (mode === 'mcp-async') {
+          signal.addEventListener('abort', () => { mcpAsyncAborted = true; });
+          releaseMcpAsync();
+          await new Promise((r) => setTimeout(r, 120));
+        } else if (mode === 'mcp-omitted') {
+          signal.addEventListener('abort', () => { mcpOmittedAborted = true; });
+          releaseMcpOmitted();
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        return {
+          slotId: 'slot-1',
+          epoch: 2,
+          oldRunId: 'old-1',
+          newRunId: 'new-2',
+          botId: 'b1',
+          botName: 'B1',
+          status: 'running',
+        };
+      },
+    });
+    try {
+      const spec = await bridge.registerRun({
+        runId: 'parent-hs',
+        botId: 'lead',
+        rootRunId: 'parent-hs',
+        callDepth: 0,
+        callChain: ['lead'],
+        cwd: tmpDir,
+        canCallPeers: true,
+        onSubmitHandoff: async () => {},
+      });
+      const cliUrl = spec.url.replace(/\/mcp$/, '/cli-tool');
+      const ac = new AbortController();
+      const reqPromise = fetch(cliUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${spec.token}` },
+        body: JSON.stringify({ tool: 'peer_hot_swap', args: { runId: 'old-1', waitMs: 0 } }),
+        signal: ac.signal,
+      }).catch(() => null);
+      await hotSwapStarted;
+      ac.abort();
+      await reqPromise;
+      await hotSwapFinished;
+      assert.equal(hotSwapSignalAborted, false, 'non-blocking peer_hot_swap (waitMs=0) must not abort on /cli-tool disconnect');
+
+      // Omitted waitMs on /cli-tool MUST abort on early client disconnect (matches router MAX_SYNC_WAIT_MS default).
+      mode = 'cli-omitted';
+      const ac2 = new AbortController();
+      const req2 = fetch(cliUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${spec.token}` },
+        body: JSON.stringify({ tool: 'peer_hot_swap', args: { runId: 'old-1' } }),
+        signal: ac2.signal,
+      }).catch(() => null);
+      await omittedCliStarted;
+      ac2.abort();
+      await req2;
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(omittedCliAborted, true, 'blocking peer_hot_swap (omitted waitMs) must abort on /cli-tool disconnect');
+
+      // /mcp with waitMs=0 must NOT abort when request signal aborts; omitted waitMs MUST abort.
+      const connectMcp = async () => {
+        const client = new Client({ name: 'test-hs', version: '1.0.0' });
+        const transport = new StreamableHTTPClientTransport(new URL(spec.url), {
+          requestInit: { headers: { authorization: `Bearer ${spec.token}` } },
+        });
+        await client.connect(transport);
+        return { client, transport };
+      };
+      {
+        mode = 'mcp-async';
+        const { client, transport } = await connectMcp();
+        const ac3 = new AbortController();
+        const callP = client.callTool({ name: 'peer_hot_swap', arguments: { runId: 'old-1', waitMs: 0 } }, undefined, { signal: ac3.signal }).catch(() => null);
+        await mcpAsyncStarted;
+        ac3.abort();
+        await transport.close().catch(() => {});
+        await callP;
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(mcpAsyncAborted, false, '/mcp peer_hot_swap (waitMs=0) must not abort on request signal');
+      }
+      {
+        mode = 'mcp-omitted';
+        const { client, transport } = await connectMcp();
+        const ac4 = new AbortController();
+        const callP = client.callTool({ name: 'peer_hot_swap', arguments: { runId: 'old-1' } }, undefined, { signal: ac4.signal }).catch(() => null);
+        await mcpOmittedStarted;
+        ac4.abort();
+        await transport.close().catch(() => {});
+        await callP;
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(mcpOmittedAborted, true, '/mcp peer_hot_swap (omitted waitMs) must abort on request signal');
+      }
+    } finally {
+      await bridge.close();
+    }
+  });
 });

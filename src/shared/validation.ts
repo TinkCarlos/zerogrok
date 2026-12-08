@@ -38,7 +38,8 @@ export const MIN_SYNC_WAIT_MS = 0;
 export const MAX_SYNC_WAIT_MS = 150_000;
 export const DEFAULT_MAX_PEER_CALL_DEPTH = 3;
 export const MAX_ALLOWED_PEER_CALL_DEPTH = 5;
-export const MAX_PEER_CONTEXT_CHARS = 8_000;
+import { MAX_PEER_CONTEXT_CHARS, truncateUtf8 } from './text.ts';
+export { MAX_PEER_CONTEXT_CHARS, truncateUtf8 };
 export const MAX_HANDOFF_SUMMARY_BYTES = 6_144;
 export const MAX_HANDOFF_ARTIFACT_ITEMS = 16;
 export const MAX_HANDOFF_EVIDENCE_ITEMS = 8;
@@ -68,23 +69,6 @@ export function slugifyBotId(name: string): string {
     .slice(0, 64)
     .replace(/-+$/g, '');
   return base || `bot-${crypto.randomUUID().slice(0, 8)}`;
-}
-
-export function truncateUtf8(
-  text: string,
-  maxBytes: number,
-  suffix = '\n...[truncated]',
-): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
-  const budget = Math.max(0, maxBytes - suffixBytes);
-  const buf = Buffer.from(text, 'utf8').subarray(0, budget);
-  let sliced = buf.toString('utf8');
-  // Strip any incomplete trailing replacement char caused by slicing mid-codepoint.
-  while (sliced.endsWith('\uFFFD')) {
-    sliced = sliced.slice(0, -1);
-  }
-  return budget === 0 ? suffix.slice(0, maxBytes) : sliced + suffix;
 }
 
 const AgentTypeSchema = z.enum(AGENT_TYPES);

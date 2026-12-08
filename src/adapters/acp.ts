@@ -13,8 +13,8 @@ import {
   buildCapabilities,
   buildPrompt,
   defaultCommandRunner,
-  formatCommandPreview,
   resolveBinaryPath,
+  runAdapterInvocation,
   sanitizeExtraArgs,
   splitJsonLines,
   stripAnsi,
@@ -295,55 +295,26 @@ export const acpAdapter: AgentAdapter = {
     req: ExecuteRequest,
     runner: CommandRunner = defaultCommandRunner,
   ): Promise<ExecuteResult> {
-    const inv =
-      req.resumeSessionId?.trim() && this.buildResumeInvocation
-        ? this.buildResumeInvocation(bot, { ...req, sessionId: req.resumeSessionId.trim() })
-        : this.buildInvocation(bot, req);
-    try {
-      const res = await runner({
-        cmd: inv.cmd,
-        args: inv.args,
-        cwd: inv.cwd,
-        ...(inv.env ? { env: inv.env } : {}),
-        ...(inv.unsetEnv ? { unsetEnv: inv.unsetEnv } : {}),
-        ...(inv.stdin !== undefined ? { stdin: inv.stdin } : {}),
-        timeoutMs: bot.timeoutMs,
-        signal: req.signal,
-      });
-
-      const commandPreview = formatCommandPreview(inv.cmd, inv.args);
-      const cleanStderr = stripAnsi(res.stderr).trim();
-      if (req.signal?.aborted) {
-        return {
-          status: 'cancelled',
-          output: stripAnsi(res.stdout).trim(),
-          stderr: cleanStderr || 'ACP execution cancelled.',
-          exitCode: res.exitCode,
-          commandPreview,
-          enforcementNote: inv.enforcementNote,
-        };
-      }
-      if (res.timedOut) {
-        return {
-          status: 'timeout',
-          output: stripAnsi(res.stdout).trim(),
-          stderr: cleanStderr || 'ACP execution timed out.',
-          exitCode: res.exitCode,
-          commandPreview,
-          enforcementNote: inv.enforcementNote,
-        };
-      }
-      const parsed = parseAcpRunnerOutput(res.stdout, res.stderr, res.exitCode);
+    const { inv, commandPreview, res } = await runAdapterInvocation(this, bot, req, runner);
+    const cleanStderr = stripAnsi(res.stderr).trim();
+    if (req.signal?.aborted || res.timedOut) {
       return {
-        status: parsed.status,
-        output: parsed.output,
-        stderr: parsed.error ? (cleanStderr ? `${parsed.error}\n${cleanStderr}` : parsed.error) : cleanStderr,
+        status: req.signal?.aborted ? 'cancelled' : 'timeout',
+        output: stripAnsi(res.stdout).trim(),
+        stderr: cleanStderr || (req.signal?.aborted ? 'ACP execution cancelled.' : 'ACP execution timed out.'),
         exitCode: res.exitCode,
         commandPreview,
         enforcementNote: inv.enforcementNote,
       };
-    } finally {
-      await inv.cleanup?.().catch(() => {});
     }
+    const parsed = parseAcpRunnerOutput(res.stdout, res.stderr, res.exitCode);
+    return {
+      status: parsed.status,
+      output: parsed.output,
+      stderr: parsed.error ? (cleanStderr ? `${parsed.error}\n${cleanStderr}` : parsed.error) : cleanStderr,
+      exitCode: res.exitCode,
+      commandPreview,
+      enforcementNote: inv.enforcementNote,
+    };
   },
 };
