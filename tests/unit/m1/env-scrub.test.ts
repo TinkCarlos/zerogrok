@@ -75,6 +75,47 @@ describe('Cross-provider credential env scrubbing & P0 isolation', () => {
     assert.ok(!nativeClaude.includes('ANTHROPIC_API_KEY'));
     assert.ok(nativeClaude.includes('OPENAI_API_KEY'));
     assert.ok(nativeClaude.includes('GEMINI_API_KEY'));
+
+    const acpWithArgs = collectCrossProviderScrubEnvKeys({
+      agent: 'acp',
+      cliCommand: 'agy --stdio',
+      sourceEnv: {
+        GEMINI_API_KEY: 'gm-key',
+        ANTHROPIC_API_KEY: 'sk-ant',
+        OPENAI_API_KEY: 'sk-openai',
+        CURSOR_API_KEY: 'cur-key',
+      },
+    });
+    assert.ok(!acpWithArgs.includes('GEMINI_API_KEY'));
+    assert.ok(acpWithArgs.includes('ANTHROPIC_API_KEY'));
+    assert.ok(acpWithArgs.includes('OPENAI_API_KEY'));
+    assert.ok(acpWithArgs.includes('CURSOR_API_KEY'));
+
+    const acpGemini = collectCrossProviderScrubEnvKeys({
+      agent: 'acp',
+      cliCommand: 'gemini --experimental-acp',
+      sourceEnv: {
+        GEMINI_API_KEY: 'gm-key',
+        ANTHROPIC_API_KEY: 'sk-ant',
+      },
+    });
+    assert.ok(!acpGemini.includes('GEMINI_API_KEY'));
+    assert.ok(acpGemini.includes('ANTHROPIC_API_KEY'));
+
+    const piBareCursorSlug = collectCrossProviderScrubEnvKeys({
+      agent: 'pi',
+      model: 'claude-4.5-sonnet',
+      sourceEnv: {
+        CURSOR_API_KEY: 'cur-key',
+        CURSOR_AUTH_TOKEN: 'cur-tok',
+        ANTHROPIC_API_KEY: 'sk-ant',
+        OPENAI_API_KEY: 'sk-openai',
+      },
+    });
+    assert.ok(!piBareCursorSlug.includes('CURSOR_API_KEY'));
+    assert.ok(!piBareCursorSlug.includes('CURSOR_AUTH_TOKEN'));
+    assert.ok(piBareCursorSlug.includes('ANTHROPIC_API_KEY'));
+    assert.ok(piBareCursorSlug.includes('OPENAI_API_KEY'));
   });
 
   it('never scrubs explicit env keys supplied by the adapter/caller', () => {

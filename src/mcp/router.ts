@@ -4387,10 +4387,18 @@ export class BotRouter {
           if (onAbort && signal) signal.removeEventListener('abort', onAbort);
         }
         const latest = await this.store.getRun(runId);
-        return latest ? await this.enrichRun(latest) : enriched;
+        const latestEnriched = latest ? await this.enrichRun(latest) : enriched;
+        if (latestEnriched.status !== 'running' || signal?.aborted || Date.now() >= deadline) {
+          return latestEnriched;
+        }
       }
 
-      const step = Math.min(CROSS_PROCESS_POLL_MS, Math.max(1, remaining));
+      const stepRemaining = deadline - Date.now();
+      if (stepRemaining <= 0) {
+        const latest = await this.store.getRun(runId);
+        return latest ? await this.enrichRun(latest) : enriched;
+      }
+      const step = Math.min(CROSS_PROCESS_POLL_MS, Math.max(1, stepRemaining));
       await new Promise<void>((resolve) => {
         let done = false;
         let t: NodeJS.Timeout | undefined;
@@ -6119,13 +6127,30 @@ export class BotRouter {
     ]);
 
     submitHandoff = async (handoff) => {
+      if (swapTerminalStarted) throw new Error('Run has already exited.');
+      newEntry.lastActivityMs = Date.now();
+      const saved = await this.store.updateRun(
+        newRunId,
+        {
+          handoff,
+          lastActivityAt: new Date(newEntry.lastActivityMs).toISOString(),
+        },
+        handoff.status === 'done'
+          ? (_current, children) => {
+              const active = children.filter((child) => child.status === 'running').map((child) => child.runId);
+              if (active.length) {
+                throw new BotRouterError(
+                  'active_children_pending',
+                  `Cannot submit status="done" while direct peer run(s) are still running (${active.join(', ')}); call peer_wait first, or submit "partial", "blocked", or "failed".`,
+                );
+              }
+              return undefined;
+            }
+          : undefined,
+      );
+      if (saved?.status !== 'running') throw new Error('Run is no longer active.');
       submittedHandoff = handoff;
       newEntry.submittedHandoff = handoff;
-      newEntry.lastActivityMs = Date.now();
-      await this.store.updateRun(newRunId, {
-        handoff,
-        lastActivityAt: new Date(newEntry.lastActivityMs).toISOString(),
-      });
       queueEvents([runTelemetry.recordHandoff(handoff)]);
     };
 
@@ -6225,7 +6250,12 @@ export class BotRouter {
         if (daemonRow?.error && finalStatus !== 'completed' && errorText && !errorText.includes(daemonRow.error)) {
           errorText = `${errorText.trimEnd()}\n${daemonRow.error}`;
         }
-        if (daemonRow?.status === 'failed' && finalStatus === 'completed') {
+        const isExplicitSwapCancel =
+          swapCancelReason === 'caller' || swapCancelReason === 'reload' || swapCancelReason === 'shutdown';
+        if (isExplicitSwapCancel) {
+          finalStatus = 'cancelled';
+          errorText = daemonRow?.error ?? (swapCancelReason === 'reload' ? RELOAD_CANCEL_REASON : 'Execution cancelled');
+        } else if (daemonRow?.status === 'failed' && finalStatus === 'completed') {
           finalStatus = 'failed';
           errorText = daemonRow.error ?? 'zerogrokd slot attempt failed';
         } else if (
@@ -6233,9 +6263,14 @@ export class BotRouter {
           !submittedHandoff
         ) {
           finalStatus = 'cancelled';
-          errorText = daemonRow?.error ?? (swapCancelReason === 'reload' ? RELOAD_CANCEL_REASON : 'Execution cancelled');
+          errorText = daemonRow?.error ?? 'Execution cancelled';
         }
-        if (submittedHandoff?.source === 'mcp_tool' && submittedHandoff.status === 'done' && finalStatus === 'cancelled') {
+        if (
+          !isExplicitSwapCancel &&
+          submittedHandoff?.source === 'mcp_tool' &&
+          submittedHandoff.status === 'done' &&
+          finalStatus === 'cancelled'
+        ) {
           finalStatus = 'completed';
           errorText = undefined;
         }

@@ -434,21 +434,72 @@ async function handleHotSwap(store: BotStore, router: BotRouter, flags: Map<stri
   const reason = flags.get('--reason')?.trim() || undefined;
   const waitMsRaw = flags.get('--wait-ms');
   const waitMs = waitMsRaw !== undefined ? parseIntArg(waitMsRaw, '--wait-ms') : undefined;
-  const { callChain } = readCallerLineage();
-
-  const result = await router.hotSwapSlot({
-    slotId, runId, newBotId, revisedTask, progressSummary, inheritPriorSandbox, reason,
-    ...(callChain.length > 0 ? { callerCallChain: callChain } : {}),
-    waitMs: waitMs ?? 0,
-  });
-  if (asJson) {
-    writeJson(result);
-  } else {
-    process.stdout.write(
-      `[ZeroGrok Peer HotSwap] slot=${result.slotId} epoch=${result.epoch} oldRunId=${result.oldRunId} newRunId=${result.newRunId} bot=${result.botId} status=${result.status} inheritedSandbox=${Boolean(result.inheritedPriorSandbox)}\n`,
+  if (waitMs !== undefined) {
+    const flagLabel = waitMs <= 0 ? '--wait-ms 0' : '--wait-ms';
+    throw new Error(
+      `Standalone peer hot-swap cannot detach with ${flagLabel} because CLI exit shuts down its local router; omit --wait-ms or run via ZEROGROK_BRIDGE_URL.`,
     );
   }
-  return result.status === 'completed' || result.status === 'running' ? 0 : 1;
+  const { callChain } = readCallerLineage();
+
+  const ac = new AbortController();
+  const onSignal = () => { ac.abort(); router.shutdown(); };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+
+  try {
+    const initial = await router.hotSwapSlot({
+      slotId, runId, newBotId, revisedTask, progressSummary, inheritPriorSandbox, reason,
+      ...(callChain.length > 0 ? { callerCallChain: callChain } : {}),
+      waitMs: 0,
+      signal: ac.signal,
+    });
+    const settled =
+      initial.status === 'running'
+        ? await waitFollowingEpochs(router, initial.newRunId, ac.signal)
+        : undefined;
+    const finalStatus = settled?.status ?? initial.status;
+    const outputResult = settled
+      ? {
+          ...initial,
+          ...(settled.slotEpoch !== undefined ? { epoch: settled.slotEpoch } : {}),
+          newRunId: settled.runId,
+          botId: settled.botId,
+          botName: settled.botName,
+          status: settled.status,
+          ...(settled.durationMs !== undefined ? { durationMs: settled.durationMs } : {}),
+          ...(settled.error ? { error: settled.error } : {}),
+          ...(settled.handoff ? { handoff: settled.handoff } : {}),
+          ...(settled.failureReport ? { failureReport: settled.failureReport } : {}),
+          ...(settled.outputRef ? { outputRef: settled.outputRef } : {}),
+        }
+      : initial;
+
+    if (asJson) {
+      writeJson(outputResult);
+    } else {
+      process.stdout.write(
+        `[ZeroGrok Peer HotSwap] slot=${outputResult.slotId} epoch=${outputResult.epoch} oldRunId=${outputResult.oldRunId} newRunId=${outputResult.newRunId} bot=${outputResult.botId} status=${outputResult.status} inheritedSandbox=${Boolean(outputResult.inheritedPriorSandbox)}\n`,
+      );
+      if (settled?.handoff) {
+        process.stdout.write(
+          `${renderPeerHandoff({
+            botId: settled.botId,
+            runId: settled.runId,
+            status: settled.status,
+            durationMs: settled.durationMs,
+            handoff: settled.handoff,
+            failureReport: settled.failureReport,
+            outputRef: settled.outputRef,
+          })}\n`,
+        );
+      }
+    }
+    return statusExitCode(finalStatus);
+  } finally {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+  }
 }
 
 async function handleRead(router: BotRouter, flags: Map<string, string>, asJson: boolean): Promise<number> {

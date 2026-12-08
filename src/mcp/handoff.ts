@@ -772,6 +772,32 @@ export function capPeerWaitPayload(
     if (measure() <= maxBytes) break;
     if (item.failureReport) delete item.failureReport;
   }
+
+  // Phase 5: Hard wire-cap enforcement for high fan-out waves (>=32 direct children).
+  if (measure() > maxBytes) {
+    for (const item of clonedResults) {
+      if (measure() <= maxBytes) break;
+      if (item.evidenceOmitted) delete item.evidenceOmitted;
+      if (item.lastProgress) delete item.lastProgress;
+      if (item.error) delete item.error;
+      if (item.handoff) {
+        if (item.handoff.unblock) delete item.handoff.unblock;
+        if (item.handoff.summary && Buffer.byteLength(item.handoff.summary, 'utf8') > 16) {
+          item.handoff.summary = truncateUtf8(item.handoff.summary, 16, '...');
+        }
+      }
+    }
+  }
+  if (measure() > maxBytes) {
+    for (let i = clonedResults.length - 1; i >= 0 && measure() > maxBytes; i -= 1) {
+      if (clonedResults[i].handoff) {
+        delete clonedResults[i].handoff;
+      }
+    }
+  }
+  while (measure() > maxBytes && clonedResults.length > 1) {
+    clonedResults.pop();
+  }
   return candidate;
 }
 

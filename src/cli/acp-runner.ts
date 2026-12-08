@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import type { PermissionMode } from '../shared/types.ts';
 
@@ -99,7 +100,8 @@ export function decidePermissionOutcome(
   const camelSplitTitle = rawTitle.replace(/([a-z0-9])([A-Z])/g, '$1_$2');
   const isBlockedKind = MUTATING_KINDS.has(rawKind) || MUTATING_NAME_RE.test(camelSplitTitle);
   const isReadKind =
-    isBridgeAllowed || (!isDisallowedBridgeTool && !isBlockedKind && READONLY_KINDS.has(rawKind));
+    (isBridgeAllowed && !MUTATING_KINDS.has(rawKind)) ||
+    (!isDisallowedBridgeTool && !isBlockedKind && READONLY_KINDS.has(rawKind));
 
   if (isReadKind) {
     return allowOpt
@@ -200,6 +202,7 @@ export async function runAcpSession(config: AcpRunnerConfig, promptText: string)
     { resolve: (val: unknown) => void; reject: (err: Error) => void; method: string }
   >();
   let buf = '';
+  const stdoutDecoder = new StringDecoder('utf8');
   let sessionId: string | undefined;
   let activeModel: string | undefined;
   let denied = false;
@@ -321,8 +324,55 @@ export async function runAcpSession(config: AcpRunnerConfig, promptText: string)
     process.stderr.write(chunk);
   });
 
+  const processStdoutLine = (rawLine: string): void => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg: unknown;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (!isRecord(msg)) return;
+    if (typeof msg.method === 'string' && msg.id !== undefined) {
+      handleServerRequest(msg.id, msg.method, isRecord(msg.params) ? msg.params : {});
+      return;
+    }
+    if (typeof msg.method === 'string') {
+      handleNotification(msg.method, isRecord(msg.params) ? msg.params : {});
+      return;
+    }
+    if (typeof msg.id === 'number' && pending.has(msg.id)) {
+      const entry = pending.get(msg.id)!;
+      pending.delete(msg.id);
+      if (isRecord(msg.error)) {
+        const errMsg = typeof msg.error.message === 'string' ? msg.error.message : JSON.stringify(msg.error);
+        entry.reject(new Error(`${entry.method}: ${errMsg}`));
+      } else {
+        entry.resolve(msg.result);
+      }
+    }
+  };
+
+  const drainStdout = (chunkText: string, flushTrailing = false): void => {
+    buf += chunkText;
+    // Split strictly on LF; avoid Node readline U+2028/U+2029 corruption.
+    const lines = buf.split('\n');
+    buf = lines.pop() ?? '';
+    for (const rawLine of lines) {
+      processStdoutLine(rawLine);
+    }
+    if (flushTrailing && buf) {
+      const trailing = buf;
+      buf = '';
+      processStdoutLine(trailing);
+    }
+  };
+
   const childClosePromise = new Promise<number | null>((resolve) => {
     child.on('close', (code) => {
+      drainStdout(stdoutDecoder.end(), true);
       settled = true;
       for (const p of pending.values()) {
         p.reject(new Error(`ACP server exited before completing ${p.method} (exit=${code})`));
@@ -340,40 +390,7 @@ export async function runAcpSession(config: AcpRunnerConfig, promptText: string)
   });
 
   child.stdout.on('data', (chunk: Buffer) => {
-    buf += chunk.toString('utf8');
-    // Split strictly on LF; avoid Node readline U+2028/U+2029 corruption.
-    const lines = buf.split('\n');
-    buf = lines.pop() ?? '';
-    for (const rawLine of lines) {
-      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let msg: unknown;
-      try {
-        msg = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-      if (!isRecord(msg)) continue;
-      if (typeof msg.method === 'string' && msg.id !== undefined) {
-        handleServerRequest(msg.id, msg.method, isRecord(msg.params) ? msg.params : {});
-        continue;
-      }
-      if (typeof msg.method === 'string') {
-        handleNotification(msg.method, isRecord(msg.params) ? msg.params : {});
-        continue;
-      }
-      if (typeof msg.id === 'number' && pending.has(msg.id)) {
-        const entry = pending.get(msg.id)!;
-        pending.delete(msg.id);
-        if (isRecord(msg.error)) {
-          const errMsg = typeof msg.error.message === 'string' ? msg.error.message : JSON.stringify(msg.error);
-          entry.reject(new Error(`${entry.method}: ${errMsg}`));
-        } else {
-          entry.resolve(msg.result);
-        }
-      }
-    }
+    drainStdout(stdoutDecoder.write(chunk), false);
   });
 
   const onSignal = (): void => {

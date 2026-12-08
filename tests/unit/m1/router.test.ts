@@ -4589,4 +4589,151 @@ describe('BotRouter & AdapterRegistry', () => {
     assert.equal(persisted.length, 2);
     assert.ok(persisted.every((r) => r.status === 'cancelled'), 'pre-admitted runs must be marked cancelled');
   });
+
+  it('waitForRun continues after transient waitSlot error and hotSwapSlot enforces active_children_pending + explicit cancel', async (t) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-p2-slot-'));
+    t.after(async () => rm(tmpDir, { recursive: true, force: true }));
+
+    const store = new BotStore({ dataDir: tmpDir });
+    await store.createBot({ id: 'hs-bot', name: 'HS', agent: 'pi', permissionMode: 'plan', routingPrompt: 'hs' });
+
+    // 1. Cross-process waitForRun with transient waitSlot failure must NOT return running prematurely.
+    const runCross = 'cross-wait-run-1';
+    await store.appendRun({
+      runId: runCross,
+      botId: 'hs-bot',
+      botName: 'HS',
+      agent: 'pi',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 'cross',
+      status: 'running',
+      pid: process.pid,
+      exitCode: null,
+      output: '',
+      commandPreview: 'pi',
+      startedAt: new Date().toISOString(),
+      slotId: 'slot-cross-1',
+      slotEpoch: 1,
+    });
+
+    let waitSlotCalls = 0;
+    let releaseHotSwapWait!: () => void;
+    const waitGate = new Promise<void>((r) => { releaseHotSwapWait = r; });
+    const fakeDaemon = Object.create((await import('../../../src/mcp/zerogrokd-client.ts')).ZerogrokdClient.prototype) as {
+      waitSlot: (slotId: string, sig: AbortSignal) => Promise<unknown>;
+      hotSwapSlot: () => Promise<unknown>;
+      cancelRun: () => Promise<void>;
+      waitForEvents: (_o?: unknown, sig?: AbortSignal) => Promise<unknown>;
+      inspectDag: () => Promise<{ runs: Array<{ runId: string; status: string; exitCode?: number }> }>;
+      shutdown: () => Promise<void>;
+    };
+    fakeDaemon.waitSlot = async (slotId: string, sig: AbortSignal) => {
+      if (slotId === 'slot-cross-1') {
+        waitSlotCalls += 1;
+        if (waitSlotCalls === 1) {
+          throw new Error('transient waitSlot error');
+        }
+        await store.updateRun(runCross, { status: 'completed', exitCode: 0, output: 'done-cross', finishedAt: new Date().toISOString() });
+        return { state: 'completed' };
+      }
+      await waitGate;
+      if (sig.aborted) return undefined;
+      return { state: 'cancelled' };
+    };
+    fakeDaemon.hotSwapSlot = async () => ({ newRunId: 'daemon-hs-ep2', fencing: { epoch: 2 } });
+    fakeDaemon.cancelRun = async () => { releaseHotSwapWait(); };
+    fakeDaemon.waitForEvents = (_o, sig) =>
+      new Promise((resolve) => {
+        if (sig?.aborted) return resolve(undefined);
+        sig?.addEventListener('abort', () => resolve(undefined), { once: true });
+      });
+    fakeDaemon.inspectDag = async () => ({ runs: [{ runId: 'daemon-hs-ep2', status: 'cancelled' }] });
+    fakeDaemon.shutdown = async () => {};
+
+    const registry = new AdapterRegistry();
+    registry.register({
+      agent: 'pi',
+      mcpBridgeModes: ['plan'],
+      async checkHealth() { throw new Error('unused'); },
+      buildInvocation(_b, req) { return { cmd: 'pi', args: [], cwd: req.cwd, enforcementNote: 'pi:plan' }; },
+      async execute(_b, _r, runner) {
+        const res = await runner?.({ cmd: 'pi', args: [], cwd: tmpDir });
+        return {
+          status: res?.exitCode === 0 ? 'completed' : 'cancelled',
+          output: res?.stdout ?? '',
+          stderr: res?.stderr ?? '',
+          exitCode: res?.exitCode ?? null,
+          commandPreview: 'pi',
+          enforcementNote: 'pi:plan',
+        };
+      },
+    });
+    const router = new BotRouter({ store, registry, zerogrokd: fakeDaemon as never });
+    t.after(async () => router.shutdownAsync());
+
+    const waitedCross = await router.waitForRun(runCross, 2_000);
+    assert.equal(waitedCross?.status, 'completed', 'waitForRun must retry after transient waitSlot error');
+
+    // 2. hotSwapSlot must reject submit_handoff(done) while a direct child is running, and keep cancelled status on explicit cancel.
+    await store.appendRun({
+      runId: 'src-hs-ep1',
+      botId: 'hs-bot',
+      botName: 'HS',
+      agent: 'pi',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 'swap task',
+      status: 'failed',
+      exitCode: 1,
+      output: '',
+      commandPreview: 'pi',
+      startedAt: new Date().toISOString(),
+      slotId: 'slot-hs-guard',
+      slotEpoch: 1,
+    });
+    const bridgeRegisterSpy = t.mock.method(router['bridge'], 'registerRun');
+    const swapAsync = await router.hotSwapSlot({ runId: 'src-hs-ep1', reason: 'test', waitMs: 0 });
+    const regOpts = bridgeRegisterSpy.mock.calls[0]?.arguments[0] as {
+      onSubmitHandoff: (h: import('../../../src/shared/types.ts').HandoffEnvelope) => Promise<void>;
+    };
+    await store.appendRun({
+      runId: 'running-child-1',
+      botId: 'hs-bot',
+      botName: 'HS',
+      agent: 'pi',
+      permissionMode: 'plan',
+      cwd: tmpDir,
+      task: 'child',
+      status: 'running',
+      exitCode: null,
+      output: '',
+      parentRunId: swapAsync.newRunId,
+      rootRunId: 'src-hs-ep1',
+      commandPreview: 'pi',
+      startedAt: new Date().toISOString(),
+    });
+    await assert.rejects(
+      () =>
+        regOpts.onSubmitHandoff({
+          status: 'done',
+          summary: 'premature done',
+          artifacts: [],
+          evidence: [],
+          source: 'mcp_tool',
+        }),
+      (err: unknown) => err instanceof BotRouterError && err.code === 'active_children_pending',
+    );
+    await store.updateRun('running-child-1', { status: 'completed', exitCode: 0, finishedAt: new Date().toISOString() });
+    await regOpts.onSubmitHandoff({
+      status: 'done',
+      summary: 'all children finished',
+      artifacts: [],
+      evidence: [],
+      source: 'mcp_tool',
+    });
+    await router.cancelRun({ runId: swapAsync.newRunId, cascade: false });
+    const cancelledEp2 = await store.getRun(swapAsync.newRunId);
+    assert.equal(cancelledEp2?.status, 'cancelled', 'explicit cancel must not be overwritten to completed');
+  });
 });

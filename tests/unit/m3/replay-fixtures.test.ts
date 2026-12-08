@@ -319,5 +319,85 @@ process.stdin.on('data', (chunk) => {
       { task: 'Explore', cwd: '/tmp/work' },
     );
     assert.ok(agyAcpInv.env?.ZEROGROK_ACP_CONFIG?.includes('"acp"'));
+
+    // Mutating kinds (execute/edit) must NOT be bypassed even when title matches an allowed bridge tool.
+    const mutExecuteBridge = decidePermissionOutcome(
+      'plan',
+      {
+        toolCall: { title: 'peer_list', kind: 'execute' },
+        options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }],
+      },
+      ['peer_list'],
+    );
+    assert.equal(mutExecuteBridge.allow, false);
+    const mutEditBridge = decidePermissionOutcome(
+      'ask',
+      {
+        toolCall: { title: 'submit_handoff', kind: 'edit' },
+        options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }],
+      },
+      ['submit_handoff'],
+    );
+    assert.equal(mutEditBridge.allow, false);
+
+    // Multi-byte UTF-8 JSON-RPC lines split across raw stdout Buffer chunks must decode cleanly without U+FFFD.
+    const tmpSplitDir = await mkdtemp(path.join(os.tmpdir(), 'zg-acp-utf8-split-'));
+    try {
+      const splitScript = path.join(tmpSplitDir, 'split-utf8-acp.cjs');
+      await writeFile(
+        splitScript,
+        `#!/usr/bin/env node
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-utf8' } }) + '\\n');
+  } else if (msg.method === 'session/prompt') {
+    const chunkLine = Buffer.from(
+      JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '中文分片测试OK' } } } }) + '\\n',
+      'utf8',
+    );
+    const splitAt = chunkLine.indexOf(Buffer.from('分')) + 1; // split right inside 3-byte UTF-8 character!
+    process.stdout.write(chunkLine.subarray(0, splitAt));
+    setTimeout(() => {
+      process.stdout.write(chunkLine.subarray(splitAt));
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+    }, 15);
+  }
+});
+`,
+        { mode: 0o755 },
+      );
+      const events: Array<{ type?: string; text?: string }> = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      let captured = '';
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        captured += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await runAcpSession(
+          {
+            cmd: process.execPath,
+            args: [splitScript],
+            permissionMode: 'plan',
+          },
+          'hi',
+        );
+        assert.equal(code, 0);
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      for (const l of captured.split('\n').filter(Boolean)) {
+        events.push(JSON.parse(l) as { type?: string; text?: string });
+      }
+      const resEvt = events.find((e) => e.type === 'acp_result');
+      assert.equal(resEvt?.text, '中文分片测试OK', 'split UTF-8 chunk must reassemble without U+FFFD');
+    } finally {
+      await rm(tmpSplitDir, { recursive: true, force: true });
+    }
   });
 });

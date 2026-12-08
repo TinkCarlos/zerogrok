@@ -785,4 +785,198 @@ describe('ZeroGrok Peer CLI (dist/cli/peer.mjs)', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('rejects standalone peer hot-swap --wait-ms and waits to settlement when --wait-ms is omitted', async (t) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agb-standalone-hs-'));
+    try {
+      const store = new BotStore({ dataDir: tmpDir });
+      await store.setPluginEnabled(true);
+      await store.createBot({
+        id: 'hs-worker',
+        name: 'HS Worker',
+        agent: 'pi',
+        permissionMode: 'plan',
+        routingPrompt: 'work',
+      });
+      await store.appendRun({
+        runId: 'old-hs-run',
+        botId: 'hs-worker',
+        botName: 'HS Worker',
+        agent: 'pi',
+        permissionMode: 'plan',
+        cwd: tmpDir,
+        task: 'task',
+        status: 'failed',
+        exitCode: 1,
+        output: '',
+        commandPreview: 'pi',
+        startedAt: new Date().toISOString(),
+        slotId: 'slot-hs-1',
+        slotEpoch: 1,
+      });
+
+      const env: NodeJS.ProcessEnv = { ...process.env, AGENT_BOTS_DATA_DIR: tmpDir };
+      delete env.ZEROGROK_BRIDGE_URL;
+      delete env.ZEROGROK_BRIDGE_TOKEN;
+      for (const waitArg of ['0', '500']) {
+        await assert.rejects(
+          () =>
+            execFileAsync(
+              process.execPath,
+              [PEER_CLI, 'hot-swap', '--run-id', 'old-hs-run', '--wait-ms', waitArg, '--json'],
+              { cwd: tmpDir, env, encoding: 'utf8' },
+            ),
+          (err: unknown) => {
+            const msg = err && typeof err === 'object' ? `${(err as { stdout?: string; stderr?: string; message?: string }).stdout ?? ''}${(err as { stderr?: string }).stderr ?? ''}` : String(err);
+            return msg.includes('--wait-ms');
+          },
+        );
+      }
+
+      // Omitting --wait-ms in standalone mode waits via waitFollowingEpochs, renders handoff, and returns statusExitCode.
+      const { BotRouter } = await import('../../../src/mcp/router.ts');
+      const { runStandalonePeerCommand } = await import('../../../src/cli/peer-standalone.ts');
+      t.mock.method(BotRouter.prototype, 'hotSwapSlot', async () => ({
+        slotId: 'slot-hs-1',
+        epoch: 2,
+        oldRunId: 'old-hs-run',
+        newRunId: 'new-hs-ep2',
+        botId: 'hs-worker',
+        botName: 'HS Worker',
+        status: 'running',
+      }));
+      t.mock.method(BotRouter.prototype, 'waitForRun', async () => ({
+        runId: 'new-hs-ep2',
+        botId: 'hs-worker',
+        botName: 'HS Worker',
+        agent: 'pi',
+        permissionMode: 'plan',
+        cwd: tmpDir,
+        task: 'task',
+        status: 'completed',
+        exitCode: 0,
+        output: 'settled',
+        durationMs: 42,
+        commandPreview: 'pi',
+        startedAt: new Date().toISOString(),
+        handoff: {
+          status: 'done',
+          summary: 'Standalone hot-swap settled cleanly',
+          artifacts: [],
+          evidence: [],
+          source: 'mcp_tool',
+        },
+      }));
+      const prevWrite = process.stdout.write.bind(process.stdout);
+      let stdoutText = '';
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        stdoutText += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        return true;
+      }) as typeof process.stdout.write;
+      let exitCode: number;
+      try {
+        const parsed = {
+          flags: new Map([
+            ['--run-id', 'old-hs-run'],
+            ['--data-dir', tmpDir],
+          ]),
+          multiFlags: new Map<string, string[]>(),
+          bools: new Set<string>(),
+        };
+        exitCode = await runStandalonePeerCommand('hot-swap', parsed, false);
+      } finally {
+        process.stdout.write = prevWrite;
+      }
+      assert.equal(exitCode, 0);
+      assert.match(stdoutText, /status=completed/);
+      assert.match(stdoutText, /Standalone hot-swap settled cleanly/);
+
+      // Also verify --json merges updated epoch, outputRef, error, and returns statusExitCode on multi-epoch failure.
+      let waitCall = 0;
+      t.mock.method(BotRouter.prototype, 'waitForRun', async () => {
+        waitCall += 1;
+        if (waitCall === 1) {
+          return {
+            runId: 'new-hs-ep2',
+            botId: 'hs-worker',
+            botName: 'HS Worker',
+            agent: 'pi',
+            permissionMode: 'plan',
+            cwd: tmpDir,
+            task: 'task',
+            status: 'failed',
+            exitCode: 1,
+            output: '',
+            supersededByRunId: 'new-hs-ep3',
+            slotEpoch: 2,
+            commandPreview: 'pi',
+            startedAt: new Date().toISOString(),
+          };
+        }
+        return {
+          runId: 'new-hs-ep3',
+          botId: 'hs-worker',
+          botName: 'HS Worker',
+          agent: 'pi',
+          permissionMode: 'plan',
+          cwd: tmpDir,
+          task: 'task',
+          status: 'denied',
+          exitCode: 1,
+          output: '',
+          error: 'permission denied in ep3',
+          outputRef: { runId: 'new-hs-ep3', path: '/tmp/ep3.txt', bytes: 120, truncated: false },
+          slotEpoch: 3,
+          commandPreview: 'pi',
+          startedAt: new Date().toISOString(),
+        };
+      });
+      t.mock.method(BotRouter.prototype, 'resolveLatestEpochRun', async () => ({
+        runId: 'new-hs-ep3',
+        botId: 'hs-worker',
+        botName: 'HS Worker',
+        agent: 'pi',
+        permissionMode: 'plan',
+        cwd: tmpDir,
+        task: 'task',
+        status: 'denied',
+        exitCode: 1,
+        output: '',
+        error: 'permission denied in ep3',
+        outputRef: { runId: 'new-hs-ep3', path: '/tmp/ep3.txt', bytes: 120, truncated: false },
+        slotEpoch: 3,
+        commandPreview: 'pi',
+        startedAt: new Date().toISOString(),
+      }));
+      t.mock.method(BotRouter.prototype, 'enrichRun', async (r: import('../../../src/shared/types.ts').BotRunRecord) => r);
+      const prevWrite2 = process.stdout.write.bind(process.stdout);
+      let jsonOut = '';
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        jsonOut += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        return true;
+      }) as typeof process.stdout.write;
+      let exitDenied: number;
+      try {
+        const parsed2 = {
+          flags: new Map([
+            ['--run-id', 'old-hs-run'],
+            ['--data-dir', tmpDir],
+          ]),
+          multiFlags: new Map<string, string[]>(),
+          bools: new Set<string>(['--json']),
+        };
+        exitDenied = await runStandalonePeerCommand('hot-swap', parsed2, true);
+      } finally {
+        process.stdout.write = prevWrite2;
+      }
+      assert.equal(exitDenied, 2, 'denied status must return statusExitCode 2');
+      const parsedOut = JSON.parse(jsonOut) as { epoch: number; newRunId: string; error?: string; outputRef?: { runId: string } };
+      assert.equal(parsedOut.epoch, 3);
+      assert.equal(parsedOut.newRunId, 'new-hs-ep3');
+      assert.equal(parsedOut.error, 'permission denied in ep3');
+      assert.equal(parsedOut.outputRef?.runId, 'new-hs-ep3');
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

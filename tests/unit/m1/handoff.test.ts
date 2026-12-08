@@ -654,5 +654,29 @@ describe('Handoff envelope & output spillover', () => {
       maxEpochs: 4,
     });
     assert.equal(decodeCrash.category, 'worker_crash');
+
+    // 12. High fan-out (40 children with >=60-byte handoff summaries) must strictly cap <= 8192 bytes.
+    const fortyResults = Array.from({ length: 40 }, (_, idx) => ({
+      runId: `run-wave-${idx}-0000-0000-000000000000`,
+      botId: `worker-${idx}`,
+      status: 'completed' as const,
+      durationMs: 100 + idx,
+      handoff: {
+        status: 'done' as const,
+        summary: `Detailed verification summary for worker wave item #${idx} exceeding 48 bytes threshold.`,
+        artifacts: [],
+        evidence: [],
+        source: 'mcp_tool' as const,
+      },
+    }));
+    const cappedWave = capPeerWaitPayload({
+      settled: true,
+      summary: { total: 40, running: 0, completed: 40, failed: 0, blocked: 0 },
+      results: fortyResults,
+    });
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(cappedWave), 'utf8') <= 8_192,
+      `capPeerWaitPayload exceeded 8192B: ${Buffer.byteLength(JSON.stringify(cappedWave), 'utf8')}`,
+    );
   });
 });

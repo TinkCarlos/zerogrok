@@ -79,8 +79,19 @@ function resolveAllowedProviderKeys(
   if (agent === 'claude') return new Set(PROVIDER_ENV_GROUPS.anthropic);
 
   if (agent === 'acp') {
-    const cmdName = (cliCommand ?? '').trim().toLowerCase().split(/[\\/]/).pop() ?? '';
-    if (!cmdName || cmdName === 'agy' || cmdName.startsWith('antigravity')) {
+    const rawCmd = (cliCommand ?? '').trim();
+    const firstToken =
+      (rawCmd.startsWith('"') || rawCmd.startsWith("'")) && rawCmd.indexOf(rawCmd[0], 1) > 0
+        ? rawCmd.slice(1, rawCmd.indexOf(rawCmd[0], 1))
+        : (rawCmd.split(/\s+/)[0] ?? '');
+    const cmdName = firstToken.toLowerCase().split(/[\\/]/).pop() ?? '';
+    if (
+      !cmdName ||
+      cmdName === 'agy' ||
+      cmdName.startsWith('antigravity') ||
+      cmdName === 'gemini' ||
+      cmdName.startsWith('gemini-')
+    ) {
       return new Set(PROVIDER_ENV_GROUPS.google);
     }
     if (cmdName.includes('claude')) return new Set(PROVIDER_ENV_GROUPS.anthropic);
@@ -94,6 +105,11 @@ function resolveAllowedProviderKeys(
     // keep its configured env intact except explicitly unrelated cursor/codex/claude tokens?
     // Conservative: return undefined when provider cannot be inferred to avoid breaking default configs.
     return undefined;
+  }
+
+  // Bare slugs on `pi` (without `provider/` prefix) route through Cursor-backed models (`PI_CURSOR_CONTEXT`).
+  if (agent === 'pi' && !trimmedModel.includes('/')) {
+    return new Set(PROVIDER_ENV_GROUPS.cursor);
   }
 
   for (const [pattern, keys] of MODEL_PREFIX_TO_KEYS) {
