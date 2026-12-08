@@ -2731,21 +2731,26 @@ export async function mountManagerApp(
     await executePluginToggle(targetEnabled, false);
   }
 
+  async function refreshActiveRunsView(): Promise<void> {
+    if (state.view === 'live') await refreshLive().catch(() => {});
+    else await loadRuns().catch(() => {});
+  }
+
+  function applyCancelResult(cancelledRunIds: readonly string[], alreadyTerminal: boolean): void {
+    clearCancelledLocalRuns(alreadyTerminal ? [] : cancelledRunIds, true);
+    state.banner = alreadyTerminal && cancelledRunIds.length === 0
+      ? { kind: 'info', text: (t) => t.cancelRunAlreadyEndedBanner }
+      : { kind: 'info', text: (t) => t.cancelRunSuccessBanner(cancelledRunIds.length || 1) };
+  }
+
   async function handleCancelAllRuns(): Promise<void> {
     if (!state.connected || cancelAllPending) return;
     cancelAllPending = true;
     render();
     try {
       const res = await callTool<CancelRunResult>('bots_cancel_run', { all: true });
-      if (res.alreadyTerminal) {
-        clearCancelledLocalRuns([], true);
-        state.banner = { kind: 'info', text: (t) => t.cancelRunAlreadyEndedBanner };
-      } else {
-        clearCancelledLocalRuns(res.cancelledRunIds, true);
-        state.banner = { kind: 'info', text: (t) => t.cancelRunSuccessBanner(res.cancelledRunIds.length || 1) };
-      }
-      if (state.view === 'live') await refreshLive().catch(() => {});
-      else await loadRuns().catch(() => {});
+      applyCancelResult(res.cancelledRunIds, Boolean(res.alreadyTerminal));
+      await refreshActiveRunsView();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       state.banner = { kind: 'error', text: (t) => t.cancelRunFailedBanner(msg) };
@@ -2921,15 +2926,8 @@ export async function mountManagerApp(
     render();
     try {
       const res = await callTool<CancelRunResult>('bots_cancel_run', { runId, cascade });
-      if (res.alreadyTerminal) {
-        clearCancelledLocalRuns([], true);
-        state.banner = { kind: 'info', text: (t) => t.cancelRunAlreadyEndedBanner };
-      } else {
-        clearCancelledLocalRuns(res.cancelledRunIds, true);
-        state.banner = { kind: 'info', text: (t) => t.cancelRunSuccessBanner(res.cancelledRunIds.length || 1) };
-      }
-      if (state.view === 'live') await refreshLive().catch(() => {});
-      else await loadRuns().catch(() => {});
+      applyCancelResult(res.cancelledRunIds, Boolean(res.alreadyTerminal));
+      await refreshActiveRunsView();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       state.banner = { kind: 'error', text: (t) => t.cancelRunFailedBanner(msg) };
@@ -2964,12 +2962,8 @@ export async function mountManagerApp(
         if (!res.alreadyTerminal) allAlreadyTerminal = false;
         for (const id of res.cancelledRunIds) cancelledIds.add(id);
       }
-      clearCancelledLocalRuns(Array.from(cancelledIds), true);
-      state.banner = allAlreadyTerminal && cancelledIds.size === 0
-        ? { kind: 'info', text: (t) => t.cancelRunAlreadyEndedBanner }
-        : { kind: 'info', text: (t) => t.cancelRunSuccessBanner(cancelledIds.size || 1) };
-      if (state.view === 'live') await refreshLive().catch(() => {});
-      else await loadRuns().catch(() => {});
+      applyCancelResult(Array.from(cancelledIds), allAlreadyTerminal);
+      await refreshActiveRunsView();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       state.banner = { kind: 'error', text: (t) => t.cancelRunFailedBanner(msg) };
@@ -7871,6 +7865,28 @@ export async function mountManagerApp(
         if (h.artifacts.length > 4) items.push(el('li', {}, [`+${h.artifacts.length - 4}`]));
         handoffChildren.push(el('ul', { className: 'flow-popover-list' }, items));
       }
+      if (state.fullOutputByRun[run.runId] !== undefined) {
+        handoffChildren.push(el('pre', { className: 'flow-popover-pre' }, [state.fullOutputByRun[run.runId]]));
+      }
+      if (
+        run.outputRef &&
+        (run.outputRef.truncated || Boolean(run.handoff) || Boolean(run.failureReport)) &&
+        state.fullOutputByRun[run.runId] === undefined
+      ) {
+        const kbLabel = `${Math.max(1, Math.round(run.outputRef.bytes / 1024))} KB`;
+        const fullBtn = el('button', {
+          type: 'button',
+          className: 'btn btn-xs btn-ghost',
+          'data-action': 'load-full-output',
+          'data-run-id': run.runId,
+          disabled: !state.connected || Boolean(state.fullOutputLoading[run.runId]),
+        }, [state.fullOutputLoading[run.runId] ? t.loadingFullOutputButton : t.loadFullOutputButton(kbLabel)]);
+        fullBtn.addEventListener('click', (ev) => {
+          (ev as { stopPropagation?: () => void }).stopPropagation?.();
+          void handleLoadFullOutput(run.runId);
+        });
+        handoffChildren.push(fullBtn);
+      }
       body.push(el('div', { className: 'flow-popover-section flow-popover-result' }, handoffChildren));
     } else if (run.error || run.output) {
       const hydratedOutput = state.fullOutputByRun[run.runId] ?? run.output;
@@ -7887,7 +7903,7 @@ export async function mountManagerApp(
           ]),
         );
       }
-      if (run.outputRef?.truncated && state.fullOutputByRun[run.runId] === undefined) {
+      if (run.outputRef && (run.outputRef.truncated || Boolean(run.failureReport)) && state.fullOutputByRun[run.runId] === undefined) {
         const kbLabel = `${Math.max(1, Math.round(run.outputRef.bytes / 1024))} KB`;
         const fullBtn = el('button', {
           type: 'button',
@@ -9876,14 +9892,20 @@ export async function mountManagerApp(
       }
       card.appendChild(el('code', { className: 'cmd-preview' }, [run.commandPreview]));
 
-      const displayOutput = state.fullOutputByRun[run.runId] ?? run.output;
+      const displayOutput =
+        state.fullOutputByRun[run.runId] ??
+        (run.handoff ? `[${run.handoff.status}] ${run.handoff.summary}` : run.output);
       const bodyText = run.error ? `${displayOutput ? `${displayOutput}\n\n` : ''}${t.runsErrorPrefix}${run.error}` : displayOutput;
       if (bodyText) {
         card.appendChild(el('pre', { className: 'output-pre' }, [bodyText]));
       }
 
       const pendingRunAct = state.runActionPending[run.runId];
-      const canLoadFull = Boolean(run.outputRef?.truncated && state.fullOutputByRun[run.runId] === undefined);
+      const canLoadFull = Boolean(
+        run.outputRef &&
+          (run.outputRef.truncated || Boolean(run.handoff) || Boolean(run.failureReport)) &&
+          state.fullOutputByRun[run.runId] === undefined,
+      );
       if (run.status === 'running' || run.task.trim() || canLoadFull) {
         const runActions = el('div', { className: 'run-actions-row' });
         if (run.status === 'running') {
@@ -9982,36 +10004,41 @@ export async function mountManagerApp(
       }
     });
 
-    const canNativeClosedBy = typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
-    if (!canNativeClosedBy && typeof dialog.getBoundingClientRect === 'function') {
-      const outside = (e: PointerEvent): boolean => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      dialog.addEventListener('pointerdown', (e) => {
-        pressedOutside = outside(e as PointerEvent);
-      });
-      dialog.addEventListener('pointerup', (e) => {
-        const wasPressedOutside = pressedOutside;
-        pressedOutside = false;
-        if (!wasPressedOutside || !outside(e as PointerEvent) || tornDown || !state.form || state.form.submitting) return;
-        if (dropdownRegistry.hasOpen()) {
-          dropdownRegistry.close(false);
-          return;
-        }
-        if (state.form.modelPickerOpen) {
-          state.form.modelPickerOpen = false;
-          state.form.modelSearchQuery = '';
-          modelSearchComposing = false;
-          render();
-          return;
-        }
-        closeBotForm();
-      });
-    }
+    attachDialogOutsideDismiss(dialog, () => {
+      if (tornDown || !state.form || state.form.submitting) return;
+      if (dropdownRegistry.hasOpen()) {
+        dropdownRegistry.close(false);
+        return;
+      }
+      if (state.form.modelPickerOpen) {
+        state.form.modelPickerOpen = false;
+        state.form.modelSearchQuery = '';
+        modelSearchComposing = false;
+        render();
+        return;
+      }
+      closeBotForm();
+    });
 
     return dialog;
+  }
+
+  function attachDialogOutsideDismiss(dialog: HTMLDialogElement, onOutsideClick: () => void): void {
+    const canNativeClosedBy = typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
+    if (canNativeClosedBy || typeof dialog.getBoundingClientRect !== 'function') return;
+    const outside = (e: PointerEvent): boolean => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    dialog.addEventListener('pointerdown', (e) => {
+      pressedOutside = outside(e as PointerEvent);
+    });
+    dialog.addEventListener('pointerup', (e) => {
+      const wasPressedOutside = pressedOutside;
+      pressedOutside = false;
+      if (wasPressedOutside && outside(e as PointerEvent)) onOutsideClick();
+    });
   }
 
   function findFocusSelectorInDialog(dialog: HTMLDialogElement): string | null {
@@ -10227,22 +10254,9 @@ export async function mountManagerApp(
       }
     });
 
-    const canNativeClosedBy = typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
-    if (!canNativeClosedBy && typeof dialog.getBoundingClientRect === 'function') {
-      const outside = (e: PointerEvent): boolean => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      dialog.addEventListener('pointerdown', (e) => {
-        pressedOutside = outside(e as PointerEvent);
-      });
-      dialog.addEventListener('pointerup', (e) => {
-        if (pressedOutside && outside(e as PointerEvent) && !tornDown && state.settingsOpen) {
-          closeSettingsDrawer();
-        }
-      });
-    }
+    attachDialogOutsideDismiss(dialog, () => {
+      if (!tornDown && state.settingsOpen) closeSettingsDrawer();
+    });
 
     return dialog;
   }

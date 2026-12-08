@@ -4813,12 +4813,28 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     assert.equal(createdPayload?.idleTimeoutMs, 45_000);
     assert.deepEqual(createdPayload?.allowedPeerIds, ['peer-target']);
 
-    // Runs view includeFullOutput button hydrates full output
+    // Runs view includeFullOutput button hydrates full output (including <=8KiB runs compacted by handoff)
+    truncatedRun.handoff = {
+      status: 'done',
+      summary: 'Compact handoff summary',
+      artifacts: [],
+      evidence: [],
+      source: 'mcp_tool',
+    };
+    truncatedRun.outputRef = { runId: 'run-trunc-1', path: '/tmp/run-trunc-1.txt', bytes: 512, truncated: false };
     root.findOne((e) => e.getAttribute('data-tab') === 'runs')?.click();
     await waitFor(() => Boolean(root.findOne((e) => e.getAttribute('data-action') === 'load-full-output')), 'full output button shown');
     root.findOne((e) => e.getAttribute('data-action') === 'load-full-output')?.click();
     await waitFor(() => loadedFull && root.textContent.includes('FULL_DISK_OUTPUT_LINE_999'), 'full output hydrated');
 
+    // Also verify Live node popover shows hydrated output and load-full-output button even when run.handoff is present.
+    root.findOne((e) => e.getAttribute('data-tab') === 'live')?.click();
+    await waitFor(() => Boolean(root.findOne((e) => e.getAttribute('data-node-id') === 'run-trunc-1')), 'live node rendered');
+    root.findOne((e) => e.getAttribute('data-node-id') === 'run-trunc-1')?.querySelector('.flow-node-card')?.click();
+    await waitFor(
+      () => (root.querySelector('.flow-node-popover')?.textContent ?? '').includes('FULL_DISK_OUTPUT_LINE_999'),
+      'live popover renders hydrated full output alongside handoff',
+    );
     bridge.onteardown?.({} as never, {} as never);
   });
 
