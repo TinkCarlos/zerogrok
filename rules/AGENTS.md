@@ -16,7 +16,7 @@ Pause delegation if ZeroGrok is disabled/unavailable, no enabled bot matches, or
    - **Important/high-stakes or explicit request**: pass `multiModel: true` (or `models: [...]`) on ONE call to compare models on the **exact same task**. Never run different models of the same bot on different subtasks (`multi_model_task_mismatch`).
    - **Parallel fan-out**: up to 5 concurrent primary-model runs/bot. Writable parallel runs in the same `cwd` require `zerogrokd` CoW mode; otherwise use disjoint subdirs or run sequentially.
 5. **Monitor, Recover, Cancel & Manage**:
-   - While `status === "running"` and `alive !== false`, never re-dispatch duplicates; poll `get_bot_runs({ runId, waitMs: 30000 })`.
+   - While `status === "running"` and `alive !== false`, never re-dispatch duplicates; poll `get_bot_runs({ runId, waitMs: 120000 })`.
    - Call `open_bot_manager({ view: "live" })` once per task after dispatching running/collaborating bots.
    - On `failed`/`timeout`, inspect `failureReport` and recover via `hot_swap_slot({ runId, slotId, newBotId?, revisedTask?, progressSummary, inheritPriorSandbox?, reason })` (max 1–2 retries).
    - Stop active bots via `cancel_bot_run({ runId, cascade: true })` or `{ all: true, projectId }`; manage config via `open_bot_manager({ view: "bots" })`.

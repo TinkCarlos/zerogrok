@@ -3,8 +3,8 @@
 
 use crate::contract::evaluate_objective_gates_with_excluded;
 use crate::sandbox::{
-    capture_manifest_fixed, cleanup_sandbox, clone_directory_with_excluded, strip_lock_artifacts,
-    FileSnapshotMeta, SandboxHandle,
+    capture_manifest_fixed, cleanup_sandbox_async, clone_directory_with_excluded,
+    strip_lock_artifacts, FileSnapshotMeta, SandboxHandle,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -56,6 +56,7 @@ struct MergeJob {
     base_snapshot_dir: PathBuf,
     post_merge_gates: Vec<ObjectiveGate>,
     forbidden_patterns: Vec<String>,
+    precomputed_sandbox_manifest: Option<BTreeMap<PathBuf, FileSnapshotMeta>>,
     fencing_valid: Box<dyn Fn() -> bool + Send + Sync>,
     reply: oneshot::Sender<MergeOutcome>,
 }
@@ -69,6 +70,7 @@ pub struct SerialMergeQueue {
     drain_notify: Arc<Notify>,
     conflict_dir: PathBuf,
     staging_root: PathBuf,
+    trash_root: PathBuf,
 }
 
 struct InFlightGuard {
@@ -93,6 +95,7 @@ impl SerialMergeQueue {
             drain_notify: Arc::new(Notify::new()),
             conflict_dir: sandbox_root.join("conflicts"),
             staging_root: sandbox_root.join("staging"),
+            trash_root: sandbox_root.join(".trash"),
         }
     }
 
@@ -121,7 +124,18 @@ impl SerialMergeQueue {
         sandbox: SandboxHandle,
         base_snapshot_dir: PathBuf,
     ) -> MergeOutcome {
+        self.export_sandbox_diff_without_merge_with_manifest(sandbox, base_snapshot_dir, None)
+            .await
+    }
+
+    pub async fn export_sandbox_diff_without_merge_with_manifest(
+        &self,
+        sandbox: SandboxHandle,
+        base_snapshot_dir: PathBuf,
+        precomputed_sandbox_manifest: Option<BTreeMap<PathBuf, FileSnapshotMeta>>,
+    ) -> MergeOutcome {
         let conflict_dir = self.conflict_dir.clone();
+        let trash_root = self.trash_root.clone();
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let guard = InFlightGuard {
             in_flight: self.in_flight.clone(),
@@ -129,27 +143,30 @@ impl SerialMergeQueue {
         };
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let sandbox_manifest = match capture_manifest_fixed(
-                &sandbox.sandbox_dir,
-                &sandbox.skipped_cachedir_targets,
-            ) {
-                Ok(manifest) => manifest,
-                Err(err) => {
-                    return MergeOutcome {
-                        status: MergeStatus::GateFailed,
-                        write_set: WriteSet {
-                            added: vec![],
-                            modified: vec![],
-                            deleted: vec![],
-                        },
-                        conflict_files: vec![],
-                        conflict_patch_path: None,
-                        detail: format!(
-                            "skip_merge export failed: capture_manifest error: {err} (sandbox preserved at {})",
-                            sandbox.sandbox_dir.display()
-                        ),
-                    };
-                }
+            let sandbox_manifest = match precomputed_sandbox_manifest {
+                Some(manifest) => manifest,
+                None => match capture_manifest_fixed(
+                    &sandbox.sandbox_dir,
+                    &sandbox.skipped_cachedir_targets,
+                ) {
+                    Ok(manifest) => manifest,
+                    Err(err) => {
+                        return MergeOutcome {
+                            status: MergeStatus::GateFailed,
+                            write_set: WriteSet {
+                                added: vec![],
+                                modified: vec![],
+                                deleted: vec![],
+                            },
+                            conflict_files: vec![],
+                            conflict_patch_path: None,
+                            detail: format!(
+                                "skip_merge export failed: capture_manifest error: {err} (sandbox preserved at {})",
+                                sandbox.sandbox_dir.display()
+                            ),
+                        };
+                    }
+                },
             };
             let write_set = compute_write_set(&sandbox.base_manifest, &sandbox_manifest);
             let mut patch_sections = Vec::new();
@@ -202,7 +219,7 @@ impl SerialMergeQueue {
                     }
                 }
             };
-            cleanup_sandbox(&sandbox.sandbox_dir);
+            cleanup_sandbox_async(&sandbox.sandbox_dir, &trash_root);
             MergeOutcome {
                 status: MergeStatus::Skipped,
                 write_set,
@@ -266,6 +283,29 @@ impl SerialMergeQueue {
     where
         F: Fn() -> bool + Send + Sync + 'static,
     {
+        self.enqueue_merge_with_manifest(
+            sandbox,
+            base_snapshot_dir,
+            post_merge_gates,
+            forbidden_patterns,
+            None,
+            fencing_valid,
+        )
+        .await
+    }
+
+    pub async fn enqueue_merge_with_manifest<F>(
+        &self,
+        sandbox: SandboxHandle,
+        base_snapshot_dir: PathBuf,
+        post_merge_gates: Vec<ObjectiveGate>,
+        forbidden_patterns: Vec<String>,
+        precomputed_sandbox_manifest: Option<BTreeMap<PathBuf, FileSnapshotMeta>>,
+        fencing_valid: F,
+    ) -> MergeOutcome
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let cwd_lk = self.cwd_lock(&sandbox.cwd_identity);
         let sender = {
@@ -275,6 +315,7 @@ impl SerialMergeQueue {
                     let (tx, mut rx) = mpsc::channel::<MergeJob>(64);
                     let conflict_dir = self.conflict_dir.clone();
                     let staging_root = self.staging_root.clone();
+                    let trash_root = self.trash_root.clone();
                     let in_flight = self.in_flight.clone();
                     let drain_notify = self.drain_notify.clone();
                     let dir_lock = cwd_lk.clone();
@@ -283,15 +324,18 @@ impl SerialMergeQueue {
                             let _guard = dir_lock.lock().await;
                             let c_dir = conflict_dir.clone();
                             let s_root = staging_root.clone();
+                            let t_root = trash_root.clone();
                             let outcome = tokio::task::spawn_blocking(move || {
                                 execute_merge_job(
                                     &job.sandbox,
                                     &job.base_snapshot_dir,
                                     &job.post_merge_gates,
                                     &job.forbidden_patterns,
+                                    job.precomputed_sandbox_manifest.as_ref(),
                                     &*job.fencing_valid,
                                     &c_dir,
                                     &s_root,
+                                    &t_root,
                                 )
                             })
                             .await
@@ -324,6 +368,7 @@ impl SerialMergeQueue {
                 base_snapshot_dir,
                 post_merge_gates,
                 forbidden_patterns,
+                precomputed_sandbox_manifest,
                 fencing_valid: Box::new(fencing_valid),
                 reply: reply_tx,
             })
@@ -550,12 +595,14 @@ fn execute_merge_job(
     base_snapshot_dir: &Path,
     post_merge_gates: &[ObjectiveGate],
     forbidden_patterns: &[String],
+    precomputed_sandbox_manifest: Option<&BTreeMap<PathBuf, FileSnapshotMeta>>,
     fencing_valid: &(dyn Fn() -> bool + Send + Sync),
     conflict_dir: &Path,
     staging_root: &Path,
+    trash_root: &Path,
 ) -> MergeOutcome {
     if !fencing_valid() {
-        cleanup_sandbox(&sandbox.sandbox_dir);
+        cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
         return MergeOutcome {
             status: MergeStatus::Skipped,
             write_set: WriteSet {
@@ -569,27 +616,35 @@ fn execute_merge_job(
         };
     }
 
-    let Ok(sandbox_manifest) = capture_manifest_fixed(
-        &sandbox.sandbox_dir,
-        &sandbox.skipped_cachedir_targets,
-    ) else {
-        cleanup_sandbox(&sandbox.sandbox_dir);
-        return MergeOutcome {
-            status: MergeStatus::Conflict,
-            write_set: WriteSet {
-                added: vec![],
-                modified: vec![],
-                deleted: vec![],
-            },
-            conflict_files: vec![],
-            conflict_patch_path: None,
-            detail: "failed to capture sandbox manifest".to_string(),
-        };
+    let computed_manifest;
+    let sandbox_manifest = match precomputed_sandbox_manifest {
+        Some(manifest) => manifest,
+        None => {
+            let Ok(manifest) = capture_manifest_fixed(
+                &sandbox.sandbox_dir,
+                &sandbox.skipped_cachedir_targets,
+            ) else {
+                cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
+                return MergeOutcome {
+                    status: MergeStatus::Conflict,
+                    write_set: WriteSet {
+                        added: vec![],
+                        modified: vec![],
+                        deleted: vec![],
+                    },
+                    conflict_files: vec![],
+                    conflict_patch_path: None,
+                    detail: "failed to capture sandbox manifest".to_string(),
+                };
+            };
+            computed_manifest = manifest;
+            &computed_manifest
+        }
     };
 
-    let write_set = compute_write_set(&sandbox.base_manifest, &sandbox_manifest);
+    let write_set = compute_write_set(&sandbox.base_manifest, sandbox_manifest);
     if write_set.is_empty() {
-        cleanup_sandbox(&sandbox.sandbox_dir);
+        cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
         return MergeOutcome {
             status: MergeStatus::Skipped,
             write_set,
@@ -603,7 +658,7 @@ fn execute_merge_job(
         &sandbox.real_cwd,
         &sandbox.skipped_cachedir_targets,
     ) else {
-        cleanup_sandbox(&sandbox.sandbox_dir);
+        cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
         return MergeOutcome {
             status: MergeStatus::Conflict,
             write_set,
@@ -614,7 +669,7 @@ fn execute_merge_job(
     };
 
     if let Err(e) = fs::create_dir_all(staging_root) {
-        cleanup_sandbox(&sandbox.sandbox_dir);
+        cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
         return MergeOutcome {
             status: MergeStatus::Conflict,
             write_set,
@@ -626,10 +681,10 @@ fn execute_merge_job(
 
     let integration_dir = staging_root.join(format!("int-{}", sandbox.run_id));
     if integration_dir.exists() {
-        let _ = fs::remove_dir_all(&integration_dir);
+        cleanup_sandbox_async(&integration_dir, trash_root);
     }
     if let Err(e) = clone_directory_with_excluded(&sandbox.real_cwd, &integration_dir, &sandbox.skipped_cachedir_targets) {
-        cleanup_sandbox(&sandbox.sandbox_dir);
+        cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
         return MergeOutcome {
             status: MergeStatus::Conflict,
             write_set,
@@ -755,8 +810,8 @@ fn execute_merge_job(
 
     if !conflict_files.is_empty() {
         let patch_path = write_conflict_patch(conflict_dir, &sandbox.run_id, &patch_sections);
-        cleanup_sandbox(&integration_dir);
-        cleanup_sandbox(&sandbox.sandbox_dir);
+        cleanup_sandbox_async(&integration_dir, trash_root);
+        cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
         return MergeOutcome {
             status: MergeStatus::Conflict,
             write_set,
@@ -776,8 +831,8 @@ fn execute_merge_job(
             Some(&sandbox.skipped_cachedir_targets),
         );
         if !report.passed {
-            cleanup_sandbox(&integration_dir);
-            cleanup_sandbox(&sandbox.sandbox_dir);
+            cleanup_sandbox_async(&integration_dir, trash_root);
+            cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
             return MergeOutcome {
                 status: MergeStatus::GateFailed,
                 write_set,
@@ -797,8 +852,8 @@ fn execute_merge_job(
 
     // Re-check FencingToken right before touching `real_cwd` so superseded/cancelled runs never mutate host workspace!
     if !fencing_valid() {
-        cleanup_sandbox(&integration_dir);
-        cleanup_sandbox(&sandbox.sandbox_dir);
+        cleanup_sandbox_async(&integration_dir, trash_root);
+        cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
         return MergeOutcome {
             status: MergeStatus::Skipped,
             write_set,
@@ -817,9 +872,9 @@ fn execute_merge_job(
     for rel in &deleted_paths {
         if let Err(e) = ensure_safe_rel_and_no_symlink_ancestors(&sandbox.real_cwd, rel) {
             rollback_entries(&sandbox.real_cwd, &backed_up);
-            cleanup_sandbox(&backup_dir);
-            cleanup_sandbox(&integration_dir);
-            cleanup_sandbox(&sandbox.sandbox_dir);
+            cleanup_sandbox_async(&backup_dir, trash_root);
+            cleanup_sandbox_async(&integration_dir, trash_root);
+            cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
             return MergeOutcome {
                 status: MergeStatus::Conflict,
                 write_set,
@@ -832,9 +887,9 @@ fn execute_merge_job(
             Ok(bak_entry) => backed_up.push(bak_entry),
             Err(e) => {
                 rollback_entries(&sandbox.real_cwd, &backed_up);
-                cleanup_sandbox(&backup_dir);
-                cleanup_sandbox(&integration_dir);
-                cleanup_sandbox(&sandbox.sandbox_dir);
+                cleanup_sandbox_async(&backup_dir, trash_root);
+                cleanup_sandbox_async(&integration_dir, trash_root);
+                cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
                 return MergeOutcome {
                     status: MergeStatus::Conflict,
                     write_set,
@@ -848,9 +903,9 @@ fn execute_merge_job(
         if fs::symlink_metadata(&target).is_ok() {
             if let Err(e) = fs::remove_file(&target) {
                 rollback_entries(&sandbox.real_cwd, &backed_up);
-                cleanup_sandbox(&backup_dir);
-                cleanup_sandbox(&integration_dir);
-                cleanup_sandbox(&sandbox.sandbox_dir);
+                cleanup_sandbox_async(&backup_dir, trash_root);
+                cleanup_sandbox_async(&integration_dir, trash_root);
+                cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
                 return MergeOutcome {
                     status: MergeStatus::Conflict,
                     write_set,
@@ -872,9 +927,9 @@ fn execute_merge_job(
     for rel in &apply_paths {
         if let Err(e) = ensure_safe_rel_and_no_symlink_ancestors(&sandbox.real_cwd, rel) {
             rollback_entries(&sandbox.real_cwd, &backed_up);
-            cleanup_sandbox(&backup_dir);
-            cleanup_sandbox(&integration_dir);
-            cleanup_sandbox(&sandbox.sandbox_dir);
+            cleanup_sandbox_async(&backup_dir, trash_root);
+            cleanup_sandbox_async(&integration_dir, trash_root);
+            cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
             return MergeOutcome {
                 status: MergeStatus::Conflict,
                 write_set,
@@ -887,9 +942,9 @@ fn execute_merge_job(
             Ok(bak_entry) => backed_up.push(bak_entry),
             Err(e) => {
                 rollback_entries(&sandbox.real_cwd, &backed_up);
-                cleanup_sandbox(&backup_dir);
-                cleanup_sandbox(&integration_dir);
-                cleanup_sandbox(&sandbox.sandbox_dir);
+                cleanup_sandbox_async(&backup_dir, trash_root);
+                cleanup_sandbox_async(&integration_dir, trash_root);
+                cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
                 return MergeOutcome {
                     status: MergeStatus::Conflict,
                     write_set,
@@ -903,9 +958,9 @@ fn execute_merge_job(
         let target = sandbox.real_cwd.join(rel);
         if let Err(e) = atomic_install_entry(&staged, &target, &sandbox.run_id) {
             rollback_entries(&sandbox.real_cwd, &backed_up);
-            cleanup_sandbox(&backup_dir);
-            cleanup_sandbox(&integration_dir);
-            cleanup_sandbox(&sandbox.sandbox_dir);
+            cleanup_sandbox_async(&backup_dir, trash_root);
+            cleanup_sandbox_async(&integration_dir, trash_root);
+            cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
             return MergeOutcome {
                 status: MergeStatus::Conflict,
                 write_set,
@@ -916,9 +971,9 @@ fn execute_merge_job(
         }
     }
 
-    cleanup_sandbox(&backup_dir);
-    cleanup_sandbox(&integration_dir);
-    cleanup_sandbox(&sandbox.sandbox_dir);
+    cleanup_sandbox_async(&backup_dir, trash_root);
+    cleanup_sandbox_async(&integration_dir, trash_root);
+    cleanup_sandbox_async(&sandbox.sandbox_dir, trash_root);
 
     MergeOutcome {
         status: MergeStatus::Merged,

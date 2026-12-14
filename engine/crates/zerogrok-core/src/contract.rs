@@ -61,7 +61,29 @@ pub fn verify_commit_contract_with_excluded(
     handoff: &HandoffEnvelope,
     skipped_cachedir_targets: Option<&BTreeSet<PathBuf>>,
 ) -> GateReport {
+    verify_commit_contract_with_manifest(
+        contract,
+        epoch,
+        sandbox_dir,
+        base_manifest,
+        handoff,
+        skipped_cachedir_targets,
+    )
+    .0
+}
+
+/// Authoritatively verifies `contract` and optionally returns the full BLAKE3 `sandbox_dir` manifest
+/// when all checks passed and no `ShellCommand` gate could mutate `sandbox_dir` after hashing.
+pub fn verify_commit_contract_with_manifest(
+    contract: &TaskContract,
+    epoch: u32,
+    sandbox_dir: &Path,
+    base_manifest: Option<&BTreeMap<PathBuf, FileSnapshotMeta>>,
+    handoff: &HandoffEnvelope,
+    skipped_cachedir_targets: Option<&BTreeSet<PathBuf>>,
+) -> (GateReport, Option<BTreeMap<PathBuf, FileSnapshotMeta>>) {
     let mut results = Vec::new();
+    let mut captured_sandbox_manifest: Option<BTreeMap<PathBuf, FileSnapshotMeta>> = None;
 
     if contract.require_mcp_handoff && handoff.source != "mcp_tool" {
         results.push(GateCheckResult {
@@ -166,6 +188,7 @@ pub fn verify_commit_contract_with_excluded(
                         }
                     }
                 }
+                captured_sandbox_manifest = Some(cur_manifest);
             }
         },
     }
@@ -180,12 +203,24 @@ pub fn verify_commit_contract_with_excluded(
     results.extend(gate_report.results);
 
     let passed = results.iter().all(|r| r.ok);
-    GateReport {
-        passed,
-        contract_version: contract.contract_version,
-        epoch,
-        results,
-    }
+    let has_shell_gate = contract
+        .objective_gates
+        .iter()
+        .any(|g| matches!(g, ObjectiveGate::ShellCommand { .. }));
+    let reusable_manifest = if passed && !has_shell_gate {
+        captured_sandbox_manifest
+    } else {
+        None
+    };
+    (
+        GateReport {
+            passed,
+            contract_version: contract.contract_version,
+            epoch,
+            results,
+        },
+        reusable_manifest,
+    )
 }
 
 pub fn evaluate_objective_gates(

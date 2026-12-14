@@ -63,6 +63,7 @@ import {
   MAX_SYNC_WAIT_MS,
   MIN_SYNC_WAIT_MS,
   POST_HANDOFF_EXIT_GRACE_MS,
+  RECOMMENDED_POLL_WAIT_MS,
   isValidTimeoutMs,
   truncateUtf8,
 } from '../shared/validation.ts';
@@ -3319,6 +3320,19 @@ export class BotRouter {
             armHandoffGraceTimer();
             return;
           }
+          if (this.zerogrokd && entry.daemonRunId) {
+            const dagMap = await this.syncDagTelemetryForRoot(effectiveRootId).catch(() => undefined);
+            if (finished || runController.signal.aborted || handoffGraceTimer !== timer) return;
+            const row = dagMap?.get(entry.daemonRunId);
+            const daemonBusyAfterWorkerExit =
+              (row && (row.status !== 'running' || (row.pid !== undefined && !isProcessAlive(row.pid)))) ||
+              (!row && entry.pid !== undefined && !isProcessAlive(entry.pid));
+            if (daemonBusyAfterWorkerExit) {
+              // Worker CLI has exited and zerogrokd is finishing post-exit verification or CoW merge; wait for waitSlot.
+              handoffGraceTimer = undefined;
+              return;
+            }
+          }
           if (!cancelReason) cancelReason = 'post_handoff_grace';
           runController.abort();
         })();
@@ -4162,7 +4176,7 @@ export class BotRouter {
           executedBy: 'external_cli',
           status: 'running',
           exitCode: null,
-          output: `Task is running in the background (${elapsedMs}ms elapsed / ${timeoutLabel}, pid: ${targetPid ?? 'pending'}, alive: ${alive}, idleMs: ${idleMs}${progressNote}${stderrNote}). Call get_bot_runs({ runId: "${targetRunId}", waitMs: ${Math.min(DEFAULT_SYNC_WAIT_MS, 30_000)} }) to poll liveness/progress or wait for completion without re-dispatching.`,
+          output: `Task is running in the background (${elapsedMs}ms elapsed / ${timeoutLabel}, pid: ${targetPid ?? 'pending'}, alive: ${alive}, idleMs: ${idleMs}${progressNote}${stderrNote}). Call get_bot_runs({ runId: "${targetRunId}", waitMs: ${Math.min(MAX_SYNC_WAIT_MS, RECOMMENDED_POLL_WAIT_MS)} }) to poll liveness/progress or wait for completion without re-dispatching.`,
           durationMs: elapsedMs,
           enforcementNote: runningRecord?.enforcementNote ?? previewEnforcementNote,
           ...(targetPid !== undefined ? { pid: targetPid } : {}),

@@ -4779,4 +4779,47 @@ describe('BotRouter & AdapterRegistry', () => {
     assert.equal(spawnCalled, false, 'shutdown during probe must not call spawnDaemon');
     assert.equal(client.isRunning, false, 'client.isRunning must remain false after shutdown');
   });
+
+  it('recommends waitMs: 120000 for polling running background tasks', async () => {
+    const store = new BotStore({ dataDir: tmpDir });
+    await store.createBot({
+      id: 'poll-hint-bot',
+      name: 'Poll Hint Bot',
+      agent: 'pi',
+      permissionMode: 'plan',
+      routingPrompt: 'Slow task',
+      timeoutMs: 30_000,
+    });
+    const gate = Promise.withResolvers<void>();
+    const registry = new AdapterRegistry();
+    registry.register({
+      ...createMockAdapter('pi'),
+      async execute(_bot, req) {
+        req.signal?.addEventListener('abort', () => gate.resolve(), { once: true });
+        await gate.promise;
+        return {
+          status: 'cancelled',
+          output: 'cancelled',
+          stderr: '',
+          exitCode: null,
+          commandPreview: 'pi -p',
+          enforcementNote: 'pi:plan',
+        };
+      },
+    });
+    const router = new BotRouter({ store, registry, zerogrokd: false });
+    try {
+      const dispatchRes = await router.dispatchBot({
+        botId: 'poll-hint-bot',
+        task: 'Wait in background',
+        cwd: tmpDir,
+        waitMs: 100,
+      });
+      assert.equal(dispatchRes.result.status, 'running');
+      assert.match(dispatchRes.result.output, /waitMs:\s*120000/);
+    } finally {
+      gate.resolve();
+      await router.shutdownAsync();
+    }
+  });
 });

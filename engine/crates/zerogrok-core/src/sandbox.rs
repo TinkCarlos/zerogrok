@@ -247,6 +247,76 @@ pub fn cleanup_sandbox(sandbox_dir: &Path) {
     }
 }
 
+static TRASH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_trash_entry_path(trash_root: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TRASH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    trash_root.join(format!("rm-{}-{}-{}", std::process::id(), nanos, seq))
+}
+
+/// Atomically renames `sandbox_dir` into `trash_root` in O(1) and removes it on a background thread.
+/// Falls back to synchronous removal if cross-device rename fails or thread spawning is unavailable.
+pub fn cleanup_sandbox_async(sandbox_dir: &Path, trash_root: &Path) {
+    if fs::symlink_metadata(sandbox_dir).is_err() {
+        return;
+    }
+    if fs::create_dir_all(trash_root).is_ok() {
+        let trashed = next_trash_entry_path(trash_root);
+        if fs::rename(sandbox_dir, &trashed).is_ok() {
+            let reap_path = trashed.clone();
+            if std::thread::Builder::new()
+                .name("zg-trash-reap".into())
+                .spawn(move || {
+                    let _ = fs::remove_dir_all(&reap_path);
+                })
+                .is_err()
+            {
+                let _ = fs::remove_dir_all(&trashed);
+            }
+            return;
+        }
+    }
+    cleanup_sandbox(sandbox_dir);
+}
+
+fn remove_trash_entries(entries: &[PathBuf]) {
+    for p in entries {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(p);
+            } else {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// Asynchronously removes any leftover entries inside `trash_root` (e.g. from prior daemon crashes).
+pub fn sweep_trash_dir_async(trash_root: &Path) {
+    if fs::symlink_metadata(trash_root).is_err() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(trash_root) else {
+        return;
+    };
+    let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    if entries.is_empty() {
+        return;
+    }
+    let bg_entries = entries.clone();
+    if std::thread::Builder::new()
+        .name("zg-trash-sweep".into())
+        .spawn(move || remove_trash_entries(&bg_entries))
+        .is_err()
+    {
+        remove_trash_entries(&entries);
+    }
+}
+
 pub fn clone_directory(src: &Path, dst: &Path) -> std::io::Result<SandboxBackend> {
     clone_directory_collecting(src, dst).map(|(backend, _)| backend)
 }

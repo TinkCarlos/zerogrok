@@ -3636,4 +3636,117 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn cleanup_sandbox_async_renames_immediately_and_sweep_cleans_trash() {
+        let tmp = make_temp_dir("zg-async-trash");
+        let sb_dir = tmp.join("sandbox-a");
+        let trash_root = tmp.join(".trash");
+        fs::create_dir_all(sb_dir.join("nested")).unwrap();
+        fs::write(sb_dir.join("nested/data.txt"), "hello").unwrap();
+
+        crate::sandbox::cleanup_sandbox_async(&sb_dir, &trash_root);
+        assert!(!sb_dir.exists(), "sandbox_dir must disappear immediately in O(1)");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let empty = fs::read_dir(&trash_root)
+                .map(|mut rd| rd.next().is_none())
+                .unwrap_or(true);
+            if empty {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            fs::read_dir(&trash_root).map(|mut rd| rd.next().is_none()).unwrap_or(true),
+            "background reaper must delete trashed directory"
+        );
+
+        let orphan = trash_root.join("orphan-entry");
+        fs::create_dir_all(orphan.join("sub")).unwrap();
+        fs::write(orphan.join("sub/leftover.txt"), "stale").unwrap();
+        crate::sandbox::sweep_trash_dir_async(&trash_root);
+
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while orphan.exists() && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!orphan.exists(), "sweep_trash_dir_async must remove pre-existing trash entries");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verify_commit_contract_with_manifest_skips_reuse_when_shell_gate_present() {
+        let tmp = make_temp_dir("zg-contract-manifest");
+        let work = tmp.join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("app.ts"), "export const v = 1;\n").unwrap();
+        let base_manifest = crate::sandbox::capture_manifest(&work).unwrap();
+        fs::write(work.join("app.ts"), "export const v = 2;\n").unwrap();
+
+        let handoff = zerogrok_proto::HandoffEnvelope {
+            status: "done".into(),
+            summary: "ok".into(),
+            artifacts: vec![],
+            evidence: vec![],
+            open_issues: vec![],
+            structured_output: None,
+            gate_report: None,
+            source: "mcp_tool".into(),
+        };
+
+        let no_shell_contract = TaskContract {
+            contract_version: 1,
+            goal_spec: "no shell".into(),
+            side_effect_class: SideEffectClass::Idempotent,
+            write_scope_globs: vec!["app.ts".into()],
+            objective_gates: vec![ObjectiveGate::FileExists {
+                id: "exists".into(),
+                path: "app.ts".into(),
+                min_bytes: 1,
+            }],
+            ..Default::default()
+        };
+        let (rep_no_shell, man_no_shell) = crate::contract::verify_commit_contract_with_manifest(
+            &no_shell_contract,
+            1,
+            &work,
+            Some(&base_manifest),
+            &handoff,
+            None,
+        );
+        assert!(rep_no_shell.passed);
+        assert!(
+            man_no_shell.is_some(),
+            "passed contract without ShellCommand gate must return reusable authoritative manifest"
+        );
+
+        let with_shell_contract = TaskContract {
+            objective_gates: vec![ObjectiveGate::ShellCommand {
+                id: "sh".into(),
+                cmd: "/bin/sh".into(),
+                args: vec!["-c".into(), "true".into()],
+                expect_exit_code: 0,
+                timeout_ms: 2_000,
+            }],
+            ..no_shell_contract
+        };
+        let (rep_with_shell, man_with_shell) = crate::contract::verify_commit_contract_with_manifest(
+            &with_shell_contract,
+            1,
+            &work,
+            Some(&base_manifest),
+            &handoff,
+            None,
+        );
+        assert!(rep_with_shell.passed);
+        assert!(
+            man_with_shell.is_none(),
+            "contract with ShellCommand gate must NOT return cached manifest"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

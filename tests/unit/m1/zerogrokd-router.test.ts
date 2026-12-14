@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -1936,5 +1937,231 @@ console.log(JSON.stringify({
       0,
       'rejected hotSwapSlot must not persist an orphan run record',
     );
+  });
+
+  it('does not abort zerogrokd waitSlot via post_handoff_grace after worker PID exits during merge, while still aborting live hung workers', async (t) => {
+    const store = new BotStore({ dataDir: await mkdtemp(path.join(os.tmpdir(), 'agb-zg-grace-store-')) });
+    t.after(async () => rm(store.dataDir, { recursive: true, force: true }));
+
+    const workspaceDir = await mkdtemp(path.join(os.tmpdir(), 'agb-zg-grace-work-'));
+    t.after(async () => rm(workspaceDir, { recursive: true, force: true }));
+
+    await store.createBot({
+      id: 'pi-grace-bot',
+      name: 'Pi Grace Bot',
+      agent: 'pi',
+      permissionMode: 'full',
+      routingPrompt: 'Grace test',
+    });
+
+    const registry = createDefaultAdapterRegistry();
+
+    let cancelCalls = 0;
+    let mode: 'dead' | 'alive' = 'dead';
+    let fakeDagStatus: 'running' | 'completed' = 'running';
+    let fakeDagPid: number | undefined;
+    let resolveWaitSlot!: (val: {
+      slotId: string;
+      state: string;
+      epoch: number;
+      runId: string;
+      handoff: {
+        status: string;
+        summary: string;
+        artifacts: unknown[];
+        evidence: unknown[];
+        source: string;
+      };
+      mergeOutcome: {
+        status: 'merged';
+        writeSet: { added: string[]; modified: string[]; deleted: string[] };
+        conflictFiles: string[];
+        detail: string;
+      };
+    }) => void;
+
+    // Case 1: worker submitted MCP handoff and exited (dead PID) while zerogrokd CoW merge outlasts postHandoffExitGraceMs.
+    const deadChild = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    await new Promise<void>((resolve) => deadChild.once('exit', () => resolve()));
+    fakeDagPid = deadChild.pid;
+
+    const fakeDaemon = Object.assign(
+      Object.create(ZerogrokdClient.prototype) as Record<string, unknown>,
+      {
+        binaryPath: RELEASE_BIN,
+        ensureStarted: async () => {},
+        resolveCodex: async () => undefined,
+        createAndRunSlot: async (spec: { slotId?: string; rootRunId: string }) => {
+          const slotId = spec.slotId ?? (mode === 'dead' ? 'slot-grace-dead' : 'slot-grace-alive');
+          return {
+            slotId,
+            runId: mode === 'dead' ? 'daemon-run-dead' : 'daemon-run-alive',
+            fencing: { slotId, epoch: 1 },
+            contractVersion: 1,
+          };
+        },
+        waitSlot: async (_slotId: string, signal?: AbortSignal) => {
+          if (mode === 'alive') {
+            return await new Promise((_resolve, reject) => {
+              signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+            });
+          }
+          return await new Promise((resolve, reject) => {
+            resolveWaitSlot = resolve;
+            signal?.addEventListener('abort', () => reject(new Error('aborted_by_grace')), { once: true });
+          });
+        },
+        inspectDag: async () => ({
+          runs: [
+            {
+              runId: mode === 'dead' ? 'daemon-run-dead' : 'daemon-run-alive',
+              status: fakeDagStatus,
+              pid: fakeDagPid,
+              epoch: 1,
+              mergeStatus: 'merged' as const,
+              exitCode: 0,
+            },
+          ],
+        }),
+        cancelRun: async () => {
+          cancelCalls += 1;
+          return { ok: true };
+        },
+        waitForEvents: (_o: unknown, sig?: AbortSignal) =>
+          new Promise((resolve) => {
+            if (sig?.aborted) return resolve(undefined);
+            sig?.addEventListener('abort', () => resolve(undefined), { once: true });
+          }),
+        shutdown: async () => {},
+      },
+    );
+
+    const router = new BotRouter({
+      store,
+      registry,
+      zerogrokd: fakeDaemon as never,
+      postHandoffExitGraceMs: 40,
+    });
+    t.after(async () => {
+      await router.shutdownAsync();
+    });
+
+    const bridgeRegisterSpy = t.mock.method(
+      (router as unknown as { bridge: { registerRun: (opts: unknown) => unknown } }).bridge,
+      'registerRun',
+    );
+
+    const p1 = router.dispatchBot({
+      botId: 'pi-grace-bot',
+      task: 'Merge takes longer than 40ms after worker exits',
+      cwd: workspaceDir,
+      waitMs: 5_000,
+    });
+
+    const deadline1 = Date.now() + 2_000;
+    let bridgeRunId1: string | undefined;
+    while (Date.now() < deadline1) {
+      const runs = await store.listRuns();
+      bridgeRunId1 = runs.find((r) => r.botId === 'pi-grace-bot' && r.status === 'running')?.runId;
+      if (bridgeRunId1) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(bridgeRunId1, 'run1 must enter running state');
+    const reg1 = (router as unknown as {
+      activeRuns: Map<string, { daemonRunId?: string }>;
+    }).activeRuns.get(bridgeRunId1!);
+    while (!reg1?.daemonRunId || bridgeRegisterSpy.mock.calls.length < 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const regOpts1 = bridgeRegisterSpy.mock.calls[0]?.arguments[0] as {
+      onSubmitHandoff: (h: unknown) => Promise<void>;
+    };
+    await regOpts1.onSubmitHandoff({
+      status: 'done',
+      summary: 'worker finished cleanly',
+      artifacts: [],
+      evidence: [],
+      source: 'mcp_tool',
+    });
+
+    // Wait well past postHandoffExitGraceMs (40ms), then complete merge cleanly.
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(cancelCalls, 0, 'post_handoff_grace must NOT cancel zerogrokd run when worker PID already exited');
+    fakeDagStatus = 'completed';
+    resolveWaitSlot({
+      slotId: 'slot-grace-dead',
+      state: 'completed',
+      epoch: 1,
+      runId: 'daemon-run-dead',
+      handoff: {
+        status: 'done',
+        summary: 'worker finished cleanly',
+        artifacts: [],
+        evidence: [],
+        source: 'mcp_tool',
+      },
+      mergeOutcome: {
+        status: 'merged',
+        writeSet: { added: [], modified: ['a.ts'], deleted: [] },
+        conflictFiles: [],
+        detail: 'merged',
+      },
+    });
+    const res1 = await p1;
+    assert.equal(res1.result.status, 'completed');
+    assert.equal(res1.result.exitCode, 0);
+    assert.equal(res1.result.mergeStatus, 'merged');
+    assert.equal(cancelCalls, 0);
+
+    // Case 2: worker PID is genuinely still alive past postHandoffExitGraceMs -> grace MUST still trigger abort/cancel.
+    const liveChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    t.after(() => {
+      try {
+        liveChild.kill('SIGKILL');
+      } catch {
+        // Process already exited.
+      }
+    });
+    mode = 'alive';
+    fakeDagStatus = 'running';
+    fakeDagPid = liveChild.pid;
+
+    const p2 = router.dispatchBot({
+      botId: 'pi-grace-bot',
+      task: 'Hung live worker after handoff',
+      cwd: workspaceDir,
+      waitMs: 5_000,
+    });
+    const deadline2 = Date.now() + 2_000;
+    let bridgeRunId2: string | undefined;
+    while (Date.now() < deadline2) {
+      const runs = await store.listRuns();
+      bridgeRunId2 = runs.find(
+        (r) => r.botId === 'pi-grace-bot' && r.status === 'running' && r.runId !== bridgeRunId1,
+      )?.runId;
+      if (bridgeRunId2) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(bridgeRunId2, 'run2 must enter running state');
+    const reg2 = (router as unknown as {
+      activeRuns: Map<string, { daemonRunId?: string }>;
+    }).activeRuns.get(bridgeRunId2!);
+    while (!reg2?.daemonRunId || bridgeRegisterSpy.mock.calls.length < 2) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const regOpts2 = bridgeRegisterSpy.mock.calls[1]?.arguments[0] as {
+      onSubmitHandoff: (h: unknown) => Promise<void>;
+    };
+    await regOpts2.onSubmitHandoff({
+      status: 'done',
+      summary: 'hung after handoff',
+      artifacts: [],
+      evidence: [],
+      source: 'mcp_tool',
+    });
+
+    const res2 = await p2;
+    assert.equal(res2.result.status, 'completed');
+    assert.equal(cancelCalls, 1, 'post_handoff_grace MUST cancel when daemon worker PID is still alive');
   });
 });
