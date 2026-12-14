@@ -101,11 +101,13 @@ export interface BotMcpServerOptions {
   onAutoUpdateApplied?: (status: PluginUpdateStatus) => void | Promise<void>;
   enableOnboarding?: boolean;
   onboardingInstaller?: OnboardingInstallRunner;
+  deferOverviewBridgeStart?: boolean;
   getHostConversation?: () => HostConversationSnapshot | undefined;
   waitForHostConversationChange?: (
     afterSeq: number,
     waitMs: number,
     signal?: AbortSignal,
+    afterConversationId?: string,
   ) => Promise<HostConversationSnapshot | undefined>;
 }
 
@@ -252,7 +254,9 @@ export function createBotRuntime(options: RuntimeOptions) {
         ...(typeof options.overviewBridge === 'object' ? options.overviewBridge : {}),
       })
     : undefined;
-  overviewBridge?.start();
+  if (!options.deferOverviewBridgeStart) {
+    overviewBridge?.start();
+  }
 
   const runtimeStartedMs = Date.now();
   const hookStateDir = path.join(store.dataDir, '.hook-state');
@@ -314,12 +318,13 @@ export function createBotRuntime(options: RuntimeOptions) {
     afterSeq: number,
     waitMs: number,
     signal?: AbortSignal,
+    afterConversationId?: string,
   ): Promise<HostConversationSnapshot | undefined> => {
     if (options.waitForHostConversationChange) {
-      return options.waitForHostConversationChange(afterSeq, waitMs, signal);
+      return options.waitForHostConversationChange(afterSeq, waitMs, signal, afterConversationId);
     }
     if (overviewBridge) {
-      return overviewBridge.waitForConversationChange(afterSeq, waitMs, signal);
+      return overviewBridge.waitForConversationChange(afterSeq, waitMs, signal, afterConversationId);
     }
     return Promise.resolve(readHostConversation());
   };
@@ -1208,6 +1213,7 @@ export function createBotRuntime(options: RuntimeOptions) {
       inputSchema: {
         ...runQuerySchema,
         afterHostConversationSeq: z.number().int().nonnegative().optional(),
+        afterHostConversationId: z.string().optional(),
       },
       _meta: appOnlyMeta,
     },
@@ -1215,8 +1221,18 @@ export function createBotRuntime(options: RuntimeOptions) {
       try {
         if (args.afterHostConversationSeq !== undefined) {
           const waitMs = Math.min(args.waitMs ?? 15_000, 25_000);
-          const snapshot = await waitHostConversation(args.afterHostConversationSeq, waitMs, extra.signal);
-          const changed = Boolean(snapshot && snapshot.seq > args.afterHostConversationSeq);
+          const snapshot = await waitHostConversation(
+            args.afterHostConversationSeq,
+            waitMs,
+            extra.signal,
+            args.afterHostConversationId,
+          );
+          const changed = Boolean(
+            snapshot &&
+            snapshot.seq > 0 &&
+            (snapshot.seq !== args.afterHostConversationSeq ||
+              (args.afterHostConversationId !== undefined && snapshot.conversationId !== args.afterHostConversationId)),
+          );
           const { pluginEnabled, settingsError } = store.getPluginSettings();
           return jsonToolResult({
             runs: [],
@@ -1614,6 +1630,9 @@ export function createBotRuntime(options: RuntimeOptions) {
     buildId,
     uiBuildId,
     loadedAt,
+    startOverviewBridge: () => {
+      overviewBridge?.start();
+    },
     listTools: (request: ListToolsRequest = { method: 'tools/list' }) => handle<ListToolsResult>(request),
     callTool: (request: CallToolRequest, extra: RuntimeRequestExtra) => handle<CallToolResult>(request, extra),
     listResources: (request: ListResourcesRequest = { method: 'resources/list' }) => handle<ListResourcesResult>(request),

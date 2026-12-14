@@ -3,10 +3,13 @@ import type { OverviewPayload, OverviewRunningBotItem } from './conversation-run
 
 declare const __ZEROGROK_OVERVIEW_WIDGET_CSS__: string | undefined;
 declare const __ZEROGROK_OVERVIEW_WIDGET_VERSION__: string | undefined;
+declare const __ZEROGROK_OVERVIEW_WIDGET_OWNER__: string | undefined;
 
 export interface ZeroGrokOverviewController {
   version: string;
+  ownerId?: string;
   update(payload: OverviewPayload): void;
+  isDisposed(): boolean;
   dispose(): void;
   getState(): { conversationId: string; open: boolean; itemCount: number };
 }
@@ -15,6 +18,7 @@ export interface ZeroGrokOverviewMountOptions {
   doc?: Document;
   win?: Window & typeof globalThis;
   version?: string;
+  ownerId?: string;
   cssText?: string;
   now?: () => number;
   notifyHost?: (message: Record<string, unknown>) => void;
@@ -507,6 +511,8 @@ export function mountZeroGrokOverview(options: ZeroGrokOverviewMountOptions = {}
   const doc = options.doc ?? document;
   const win = options.win ?? (window as Window & typeof globalThis);
   const version = options.version ?? (typeof __ZEROGROK_OVERVIEW_WIDGET_VERSION__ === 'string' ? __ZEROGROK_OVERVIEW_WIDGET_VERSION__ : 'dev');
+  const rawOwner = options.ownerId ?? (typeof __ZEROGROK_OVERVIEW_WIDGET_OWNER__ === 'string' ? __ZEROGROK_OVERVIEW_WIDGET_OWNER__ : '');
+  const ownerId = rawOwner.trim() || undefined;
   const cssText = options.cssText ?? (typeof __ZEROGROK_OVERVIEW_WIDGET_CSS__ === 'string' ? __ZEROGROK_OVERVIEW_WIDGET_CSS__ : '');
   const now = options.now ?? (() => Date.now());
   const notifyHost = options.notifyHost ?? ((msg: Record<string, unknown>) => {
@@ -572,6 +578,7 @@ export function mountZeroGrokOverview(options: ZeroGrokOverviewMountOptions = {}
   let routeTimer: ReturnType<typeof setInterval> | null = null;
   let menuPollTimer: ReturnType<typeof setTimeout> | null = null;
   let titleSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  const clickSyncTimers = new Set<ReturnType<typeof setTimeout>>();
   let lastSentTitlesJson = '';
 
   const lastStopEmittedAt = new Map<string, number>();
@@ -931,11 +938,28 @@ export function mountZeroGrokOverview(options: ZeroGrokOverviewMountOptions = {}
     }
     const { metaKey, ctrlKey, shiftKey, altKey, button } = event;
     if (metaKey || ctrlKey || shiftKey || altKey || (typeof button === 'number' && button !== 0)) return;
+    let clickedId = '';
     const link = target.closest?.('a[href^="/c/"]');
-    if (!link || link.closest(`[${ROOT_ATTR}]`)) return;
-    const clickedId = extractConversationIdFromPathname(link.getAttribute('href') ?? '');
-    if (clickedId && isSafeConversationId(clickedId) && clickedId === currentConversationId) {
+    if (link && !link.closest?.(`[${ROOT_ATTR}]`)) {
+      clickedId = extractConversationIdFromPathname(link.getAttribute('href') ?? '');
+    } else {
+      const row = target.closest?.('[data-testid="conversation-row-sidebar"]');
+      const btn = target.closest?.('button, [role="button"]');
+      if (row && !row.closest?.(`[${ROOT_ATTR}]`) && (!btn || btn === row)) {
+        clickedId = row.getAttribute('data-cascade-id')?.trim() ?? '';
+      }
+    }
+    if (!clickedId || !isSafeConversationId(clickedId)) return;
+    if (clickedId === currentConversationId) {
       notifyHost({ type: 'conversation', conversationId: clickedId, force: true });
+      return;
+    }
+    for (const delayMs of [0, 60]) {
+      const timer = setTimeout(() => {
+        clickSyncTimers.delete(timer);
+        syncConversation();
+      }, delayMs);
+      clickSyncTimers.add(timer);
     }
   };
   if (typeof win.addEventListener === 'function') {
@@ -964,8 +988,9 @@ export function mountZeroGrokOverview(options: ZeroGrokOverviewMountOptions = {}
   routeTimer = setInterval(() => syncConversation(), 500);
   syncConversation();
 
-  return {
+  const controller: ZeroGrokOverviewController = {
     version,
+    ...(ownerId ? { ownerId } : {}),
     update(payload: OverviewPayload) {
       if (disposed) return;
       const activeId = extractConversationIdFromPathname(win.location?.pathname ?? '');
@@ -977,6 +1002,9 @@ export function mountZeroGrokOverview(options: ZeroGrokOverviewMountOptions = {}
       }
       currentItems = Array.isArray(payload.items) ? payload.items : [];
       renderState();
+    },
+    isDisposed() {
+      return disposed;
     },
     getState() {
       return {
@@ -990,6 +1018,10 @@ export function mountZeroGrokOverview(options: ZeroGrokOverviewMountOptions = {}
       disposed = true;
       stopMenuPoll();
       stopTitleSync();
+      for (const timer of clickSyncTimers) {
+        clearTimeout(timer);
+      }
+      clickSyncTimers.clear();
       if (tickTimer !== null) {
         clearInterval(tickTimer);
         tickTimer = null;
@@ -1008,7 +1040,7 @@ export function mountZeroGrokOverview(options: ZeroGrokOverviewMountOptions = {}
         doc.removeEventListener('visibilitychange', onVisibilityChange);
         doc.removeEventListener('click', onDocumentClick, true);
       }
-      try { storeUnsub?.(); } catch {}
+      try { storeUnsub?.(); } catch (_err) { /* ignore host store unsubscribe errors during teardown */ }
       storeUnsub = null;
       subscribedStore = null;
       lastConvStatus.clear();
@@ -1016,20 +1048,36 @@ export function mountZeroGrokOverview(options: ZeroGrokOverviewMountOptions = {}
       rowMap.clear();
       mountEl.remove();
       doc.head?.querySelector(`style[${STYLE_ATTR}]`)?.remove();
+      const g = globalThis as { __zeroGrokOverview?: unknown };
+      if (g.__zeroGrokOverview === controller) {
+        delete g.__zeroGrokOverview;
+      }
     },
   };
+  return controller;
 }
 
 // Auto-mount inside browser/Antigravity renderer window when loaded as an injected IIFE.
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   const g = globalThis as unknown as {
     __zeroGrokOverview?: ZeroGrokOverviewController;
+    __ZEROGROK_OVERVIEW_WIDGET_VERSION__?: string;
+    __ZEROGROK_OVERVIEW_WIDGET_OWNER__?: string;
   };
-  const nextVersion = typeof __ZEROGROK_OVERVIEW_WIDGET_VERSION__ === 'string'
-    ? __ZEROGROK_OVERVIEW_WIDGET_VERSION__
-    : 'dev';
-  if (!g.__zeroGrokOverview || g.__zeroGrokOverview.version !== nextVersion) {
-    g.__zeroGrokOverview?.dispose?.();
-    g.__zeroGrokOverview = mountZeroGrokOverview({ version: nextVersion });
+  const nextVersion = typeof g.__ZEROGROK_OVERVIEW_WIDGET_VERSION__ === 'string'
+    ? g.__ZEROGROK_OVERVIEW_WIDGET_VERSION__
+    : (typeof __ZEROGROK_OVERVIEW_WIDGET_VERSION__ === 'string' ? __ZEROGROK_OVERVIEW_WIDGET_VERSION__ : 'dev');
+  const nextOwner = typeof g.__ZEROGROK_OVERVIEW_WIDGET_OWNER__ === 'string' && g.__ZEROGROK_OVERVIEW_WIDGET_OWNER__.trim()
+    ? g.__ZEROGROK_OVERVIEW_WIDGET_OWNER__.trim()
+    : undefined;
+  const existing = g.__zeroGrokOverview;
+  const alive = Boolean(existing && !existing.isDisposed?.());
+  const ownerOk = !nextOwner || Boolean(existing?.ownerId);
+  if (!alive || existing?.version !== nextVersion || !ownerOk) {
+    try { existing?.dispose?.(); } catch (_err) { /* ignore stale widget dispose failure before remount */ }
+    g.__zeroGrokOverview = mountZeroGrokOverview({
+      version: nextVersion,
+      ...(nextOwner ? { ownerId: nextOwner } : {}),
+    });
   }
 }

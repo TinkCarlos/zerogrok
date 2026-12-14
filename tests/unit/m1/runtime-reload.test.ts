@@ -20,6 +20,7 @@ import {
   type CallToolResult,
 } from '@modelcontextprotocol/sdk/types.js';
 import { INLINE_CARD_RESOURCE_URI, UI_RESOURCE_URI, buildManifest, fingerprintUi, withUiBuildId } from '../../../src/mcp/artifacts.ts';
+import { createBotRuntime } from '../../../src/mcp/runtime.ts';
 import { BotStore } from '../../../src/store/bot-store.ts';
 
 const dist = path.resolve(import.meta.dirname, '../../../dist');
@@ -598,4 +599,60 @@ test('dist/mcp/server.mjs reads version from plugin.json without hardcoding and 
     }
   }
   assert.ok(recoveredSnap, 'Pending auto-reload retries and succeeds once concurrent run finishes');
+});
+
+test('deferOverviewBridgeStart withholds CDP polling until startOverviewBridge() is called', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'zerogrok-defer-bridge-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let cdpRequests = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/json/list') {
+      cdpRequests += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('[]');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  const portFile = path.join(root, 'DevToolsActivePort');
+  await writeFile(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+
+  const runtime = createBotRuntime({
+    dataDir: path.join(root, 'data'),
+    antigravityAppDataDir: path.join(root, 'app'),
+    conversationTitleResolver: false,
+    enableAutoUpdateScheduler: false,
+    enableOnboarding: false,
+    deferOverviewBridgeStart: true,
+    overviewBridge: {
+      portFile,
+      widgetSource: 'globalThis.__zeroGrokOverview={update(){},dispose(){}};',
+      activeIntervalMs: 80,
+      idleIntervalMs: 80,
+    },
+    ui: {
+      manager: '<!doctype html><html><body>M</body></html>',
+      inlineCard: '<!doctype html><html><body>C</body></html>',
+    },
+    buildId: 'b-defer',
+    uiBuildId: 'u-defer',
+    loadedAt: new Date().toISOString(),
+  });
+  t.after(async () => {
+    await runtime.dispose({ cancelActiveRuns: false });
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  await delay(120);
+  assert.equal(cdpRequests, 0, 'OverviewCdpBridge must stay idle while deferOverviewBridgeStart is true');
+
+  runtime.startOverviewBridge();
+  for (let i = 0; i < 40 && cdpRequests === 0; i += 1) {
+    await delay(25);
+  }
+  assert.ok(cdpRequests >= 1, 'startOverviewBridge() begins CDP polling after swap');
 });

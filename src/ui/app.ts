@@ -1175,7 +1175,9 @@ export async function mountManagerApp(
   let historyCapability: 'legacy' | 'modern' | undefined;
   let historyBuildId: string | undefined;
   let hostConvWatchSupported = false;
+  let hostConvIdWatchSupported = true;
   let lastSeenHostConvSeq = 0;
+  let lastSeenHostConvId = '';
   let lastHandledHostConvSeq = 0;
   let missingScopedRootId: string | null = null;
   let hostConvWatchController: AbortController | null = null;
@@ -1612,7 +1614,17 @@ export async function mountManagerApp(
       if (!state.pluginEnabled) confirmDisablePending = false;
     }
     if (typeof data.buildId === 'string' && historyBuildId !== data.buildId) {
-      if (historyBuildId !== undefined) historyCapability = undefined;
+      if (historyBuildId !== undefined) {
+        historyCapability = undefined;
+        hostConvIdWatchSupported = true;
+        lastSeenHostConvSeq = 0;
+        lastSeenHostConvId = '';
+        lastHandledHostConvSeq = 0;
+        stopHostConversationWatch();
+        if (state.connected && state.view === 'live') {
+          scheduleHostConversationWatch(50);
+        }
+      }
       historyBuildId = data.buildId;
     }
     const prevUiBuildId = state.uiBuildId;
@@ -2008,6 +2020,34 @@ export async function mountManagerApp(
     applyPluginStatusFromHistory(data);
   }
 
+  function syncHostConvWatermark(hc: { seq: number; conversationId?: string }): boolean {
+    const convId = hc.conversationId ?? '';
+    const sameConvRestart =
+      hc.seq < lastSeenHostConvSeq &&
+      Boolean(convId) &&
+      convId === lastSeenHostConvId &&
+      lastHandledHostConvSeq >= lastSeenHostConvSeq;
+    if (sameConvRestart) {
+      lastSeenHostConvSeq = hc.seq;
+      lastHandledHostConvSeq = hc.seq;
+      return false;
+    }
+    const seqReset =
+      hc.seq < lastSeenHostConvSeq ||
+      (hc.seq > 0 && hc.seq === lastSeenHostConvSeq && convId !== lastSeenHostConvId);
+    if (seqReset) {
+      lastSeenHostConvSeq = hc.seq;
+      lastSeenHostConvId = convId;
+      lastHandledHostConvSeq = 0;
+      return Boolean(convId);
+    }
+    if (hc.seq > lastSeenHostConvSeq) {
+      lastSeenHostConvSeq = hc.seq;
+      lastSeenHostConvId = convId;
+    }
+    return false;
+  }
+
   function stopHostConversationWatch(): void {
     if (hostConvWatchTimer !== undefined) {
       clearTimeout(hostConvWatchTimer);
@@ -2051,6 +2091,12 @@ export async function mountManagerApp(
     }
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     hostConvWatchController = ctrl;
+    const sentConvId = hostConvIdWatchSupported && lastSeenHostConvId ? lastSeenHostConvId : undefined;
+    const watchArgs = {
+      afterHostConversationSeq: lastSeenHostConvSeq,
+      ...(sentConvId ? { afterHostConversationId: sentConvId } : {}),
+      waitMs: 15_000,
+    };
     void (async () => {
       let nextDelayMs: number | null = 100;
       try {
@@ -2058,13 +2104,13 @@ export async function mountManagerApp(
           ? await bridge.callServerTool(
               {
                 name: 'bots_run_history',
-                arguments: { afterHostConversationSeq: lastSeenHostConvSeq, waitMs: 15_000 },
+                arguments: watchArgs,
               },
               { signal: ctrl.signal },
             )
           : await bridge.callServerTool({
               name: 'bots_run_history',
-              arguments: { afterHostConversationSeq: lastSeenHostConvSeq, waitMs: 15_000 },
+              arguments: watchArgs,
             });
         const payload = unwrapToolResult<{
           changed?: boolean;
@@ -2079,10 +2125,10 @@ export async function mountManagerApp(
         if (applyPluginStatusFromHistory(payload)) {
           render();
         }
-        if (payload.hostConversation && payload.hostConversation.seq > lastSeenHostConvSeq) {
-          lastSeenHostConvSeq = payload.hostConversation.seq;
-        }
-        if (payload.changed && state.view === 'live') {
+        const seqReset = payload.hostConversation
+          ? syncHostConvWatermark(payload.hostConversation)
+          : false;
+        if ((payload.changed || seqReset) && state.view === 'live') {
           nextDelayMs = 50;
           pollSeq++;
           void refreshLive();
@@ -2091,8 +2137,13 @@ export async function mountManagerApp(
         if (tornDown || isAbortError(err) || ctrl?.signal.aborted) {
           nextDelayMs = null;
         } else if (/invalid (?:arguments?|params|parameters|input)|validation|unrecogni[sz]ed|unknown (?:key|arg|field)|unexpected (?:arg|property|key)|additional propert/i.test(String(err))) {
-          hostConvWatchSupported = false;
-          nextDelayMs = null;
+          if (sentConvId !== undefined) {
+            hostConvIdWatchSupported = false;
+            nextDelayMs = 0;
+          } else {
+            hostConvWatchSupported = false;
+            nextDelayMs = null;
+          }
         } else {
           nextDelayMs = 2_000;
         }
@@ -2128,9 +2179,7 @@ export async function mountManagerApp(
         if (data.hostConversation) {
           hostConvWatchSupported = true;
           const hc = data.hostConversation;
-          if (hc.seq > lastSeenHostConvSeq) {
-            lastSeenHostConvSeq = hc.seq;
-          }
+          syncHostConvWatermark(hc);
           const isNewHostConv = hc.seq > lastHandledHostConvSeq;
           const selectedRootId = state.focus.overviewRootRunId ?? state.focus.activeRootRunId;
           const selectedHostProjectMoved =
@@ -2885,7 +2934,9 @@ export async function mountManagerApp(
       historyCapability = undefined;
       eventsCapability = 'unknown';
       hostConvWatchSupported = false;
+      hostConvIdWatchSupported = true;
       lastSeenHostConvSeq = 0;
+      lastSeenHostConvId = '';
       lastHandledHostConvSeq = 0;
       missingScopedRootId = null;
       catalogEpoch += 1;
@@ -11170,9 +11221,24 @@ export async function mountManagerApp(
     }
   };
 
+  const isViewportZeroSized = (): boolean =>
+    typeof window !== 'undefined' &&
+    typeof window.innerWidth === 'number' &&
+    typeof window.innerHeight === 'number' &&
+    (window.innerWidth === 0 || window.innerHeight === 0);
+  let wasViewportZeroSized = isViewportZeroSized();
+
   const onWindowResize = (): void => {
     if (tornDown) return;
     fitMountedFlow();
+    const nowZeroSized = isViewportZeroSized();
+    if (wasViewportZeroSized && !nowZeroSized && !(doc as { hidden?: boolean }).hidden) {
+      if (state.connected && state.view === 'live') {
+        void refreshLive();
+      }
+      void syncRosterOnForeground();
+    }
+    wasViewportZeroSized = nowZeroSized;
   };
 
   function attachDocListeners(): void {

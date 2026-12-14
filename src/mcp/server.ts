@@ -161,7 +161,7 @@ async function loadCandidate(options: BotMcpServerOptions) {
     throw new Error(`Incompatible ZeroGrok runtime ABI (expected ${RUNTIME_ABI_VERSION}).`);
   }
 
-  const candidate = module.createBotRuntime({ ...options, ...artifacts, loadedAt: new Date().toISOString() });
+  const candidate = module.createBotRuntime({ ...options, ...artifacts, deferOverviewBridgeStart: true, loadedAt: new Date().toISOString() });
   try {
     const [tools, resources] = await Promise.all([candidate.listTools(), candidate.listResources()]);
     const names = new Set(tools.tools.map((tool) => ToolSchema.parse(tool).name));
@@ -252,6 +252,8 @@ function createShell(
           currentUi = candidate.ui;
           if (closed) {
             await currentRuntime.dispose({ cancelActiveRuns: false }).catch(() => currentRuntime.router.shutdown());
+          } else {
+            currentRuntime.startOverviewBridge?.();
           }
         } finally {
           switching = undefined;
@@ -449,6 +451,7 @@ if (process.argv[1] && existsSync(process.argv[1]) &&
     };
     const shellState: ShellAutoReloadState = { pendingRestartRequired: false, pendingAutoReload: false };
     const initial = await loadCandidate(withShellRuntimeOptions(cliOptions, shellState));
+    initial.runtime.startOverviewBridge?.();
     const { server } = createShell(initial.runtime, initial.ui, cliOptions, shellState);
     let shuttingDown = false;
     const handleSignal = () => {

@@ -227,8 +227,14 @@ test('reads an exact project tree while unrelated stale telemetry cannot get the
     const tree = await client.callTool({
       name: 'bots_run_history', arguments: { projectId: '/project-a', rootRunId: 'a' },
     }, undefined, { timeout: 1_000 });
-    assert.deepEqual(exact.structuredContent, tree.structuredContent);
-    const payload = tree.structuredContent as { runs: BotRunRecord[]; projects: RunProjectSummary[] };
+    const { pluginEnabled, ...treeWithoutPluginEnabled } = tree.structuredContent as {
+      runs: BotRunRecord[];
+      projects: RunProjectSummary[];
+      pluginEnabled?: boolean;
+    };
+    assert.equal(pluginEnabled, true);
+    assert.deepEqual(exact.structuredContent, treeWithoutPluginEnabled);
+    const payload = treeWithoutPluginEnabled;
     assert.equal(payload.runs[0].runId, 'a');
     assert.equal(payload.projects.find((project) => project.projectId === '/project-b')?.abnormalCount, 1);
     assert.equal((await store.getRun('b'))?.status, 'running');
@@ -366,8 +372,10 @@ test('bots_run_history resolves cross-project hostConversation and supports zero
   const { server } = createBotMcpServer({
     store,
     getHostConversation: () => snapshot,
-    waitForHostConversationChange: (afterSeq) => {
-      if (snapshot.seq > afterSeq) return Promise.resolve(snapshot);
+    waitForHostConversationChange: (afterSeq, _waitMs, _signal, afterConversationId) => {
+      if (snapshot.seq !== afterSeq || (afterConversationId !== undefined && snapshot.conversationId !== afterConversationId)) {
+        return Promise.resolve(snapshot);
+      }
       return new Promise((resolve) => {
         watchers.push(resolve);
       });
@@ -432,6 +440,32 @@ test('bots_run_history resolves cross-project hostConversation and supports zero
     seq: 2,
     hasRuns: false,
   });
+
+  // 5. Server restart resetting seq below afterHostConversationSeq resolves immediately with changed: true
+  snapshot = { conversationId: 'conv-restarted', seq: 1, updatedAtMs: Date.now() };
+  const resetWatch = (await client.callTool({
+    name: 'bots_run_history',
+    arguments: { afterHostConversationSeq: 10, waitMs: 5_000 },
+  })).structuredContent as {
+    changed: boolean;
+    hostConversation?: { conversationId: string; seq: number };
+  };
+  assert.equal(resetWatch.changed, true);
+  assert.equal(resetWatch.hostConversation?.conversationId, 'conv-restarted');
+  assert.equal(resetWatch.hostConversation?.seq, 1);
+
+  // 6. Same-seq collision (seq=1 -> seq=1 with different conversationId) wakes immediately when afterHostConversationId is passed
+  snapshot = { conversationId: 'conv-same-seq-other', seq: 1, updatedAtMs: Date.now() };
+  const sameSeqWatch = (await client.callTool({
+    name: 'bots_run_history',
+    arguments: { afterHostConversationSeq: 1, afterHostConversationId: 'conv-restarted', waitMs: 5_000 },
+  })).structuredContent as {
+    changed: boolean;
+    hostConversation?: { conversationId: string; seq: number };
+  };
+  assert.equal(sameSeqWatch.changed, true);
+  assert.equal(sameSeqWatch.hostConversation?.conversationId, 'conv-same-seq-other');
+  assert.equal(sameSeqWatch.hostConversation?.seq, 1);
 });
 
 test('anchors conversationId tree to host workspace or earliest root run without majority drift and keeps events/cancel consistent', async (t) => {

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -160,10 +161,12 @@ function statStamp(filePath: string): string {
 }
 
 export class OverviewCdpBridge {
+  private readonly instanceId: string;
   private readonly dataDir: string;
   private readonly version: string;
   private readonly portFile: string;
   private readonly widgetSource: string;
+  private readonly hasCustomWidgetSource: boolean;
   private readonly allowHttpTargets: boolean;
   private readonly activeIntervalMs: number;
   private readonly idleIntervalMs: number;
@@ -176,6 +179,7 @@ export class OverviewCdpBridge {
   private readonly conversationTitles = new Map<string, string>();
   private readonly conversationWaiters = new Set<{
     afterSeq: number;
+    afterConversationId?: string;
     resolve: (snapshot: HostConversationSnapshot | undefined) => void;
     cleanup: () => void;
   }>();
@@ -183,6 +187,7 @@ export class OverviewCdpBridge {
   private activeHostConversation: HostConversationSnapshot | undefined;
   private botsCache: { stamp: string; data: BotConfig[] } = { stamp: '', data: [] };
   private runsCache: { stamp: string; data: BotRunRecord[] } = { stamp: '', data: [] };
+  private started = false;
   private stopped = false;
   private polling = false;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -192,10 +197,12 @@ export class OverviewCdpBridge {
   private hasActiveItems = false;
 
   constructor(options: OverviewBridgeOptions) {
+    this.instanceId = randomUUID();
     this.dataDir = options.dataDir;
     this.version = options.version;
     this.portFile = options.portFile ?? resolveDefaultDevToolsPortFile();
-    this.widgetSource = options.widgetSource ?? getOverviewWidgetSource(options.version);
+    this.hasCustomWidgetSource = options.widgetSource !== undefined;
+    this.widgetSource = options.widgetSource ?? getOverviewWidgetSource(options.version, this.instanceId);
     this.allowHttpTargets = options.allowHttpTargets ?? true;
     this.activeIntervalMs = options.activeIntervalMs ?? DEFAULT_ACTIVE_INTERVAL_MS;
     this.idleIntervalMs = options.idleIntervalMs ?? DEFAULT_IDLE_INTERVAL_MS;
@@ -209,12 +216,13 @@ export class OverviewCdpBridge {
   }
 
   start(): void {
-    if (this.stopped || !this.widgetSource) return;
+    if (this.stopped || this.started || !this.widgetSource) return;
+    this.started = true;
     this.scheduleNextPoll(0);
   }
 
   notifyChange(): void {
-    if (this.stopped || !this.widgetSource) return;
+    if (this.stopped || !this.started || !this.widgetSource) return;
     if (this.wakeTimer !== null) return;
     this.wakeTimer = setTimeout(() => {
       this.wakeTimer = null;
@@ -320,11 +328,17 @@ export class OverviewCdpBridge {
     afterSeq: number,
     waitMs: number,
     signal?: AbortSignal,
+    afterConversationId?: string,
   ): Promise<HostConversationSnapshot | undefined> {
+    const matchesImmediate = Boolean(
+      this.activeHostConversation &&
+      (this.activeHostConversation.seq !== afterSeq ||
+        (afterConversationId !== undefined && this.activeHostConversation.conversationId !== afterConversationId)),
+    );
     if (
       this.stopped ||
       signal?.aborted ||
-      (this.activeHostConversation && this.activeHostConversation.seq > afterSeq) ||
+      matchesImmediate ||
       waitMs <= 0
     ) {
       return Promise.resolve(this.getHostConversation());
@@ -335,6 +349,7 @@ export class OverviewCdpBridge {
       const onAbort = () => finish();
       const entry = {
         afterSeq,
+        ...(afterConversationId !== undefined ? { afterConversationId } : {}),
         resolve: (snapshot: HostConversationSnapshot | undefined) => {
           if (settled) return;
           settled = true;
@@ -380,7 +395,10 @@ export class OverviewCdpBridge {
     };
     const snapshot = this.getHostConversation();
     for (const waiter of Array.from(this.conversationWaiters)) {
-      if (waiter.afterSeq < this.conversationSeq) {
+      if (
+        waiter.afterSeq !== this.conversationSeq ||
+        (waiter.afterConversationId !== undefined && waiter.afterConversationId !== nextId)
+      ) {
         waiter.resolve(snapshot);
       }
     }
@@ -413,7 +431,7 @@ export class OverviewCdpBridge {
       try {
         await Promise.race([
           this.sendRpc(client, 'Runtime.evaluate', {
-            expression: 'try{globalThis.__zeroGrokOverview?.dispose?.();}catch{}',
+            expression: `try{const o=globalThis.__zeroGrokOverview;if(o&&(!o.ownerId||o.ownerId===${JSON.stringify(this.instanceId)}))globalThis.__zeroGrokOverview?.dispose?.();}catch(_e){/* ignore page dispose RPC errors */}`,
           }),
           new Promise((resolve) => setTimeout(resolve, 400).unref?.()),
         ]);
@@ -505,15 +523,26 @@ export class OverviewCdpBridge {
         this.closeClient(existing);
         this.clients.delete(target.id);
       }
-      if (!this.clients.has(target.id)) {
-        try {
-          await this.attachTarget(target, origin);
-        } catch {
-          const broken = this.clients.get(target.id);
-          if (broken) {
-            this.closeClient(broken);
-            this.clients.delete(target.id);
+      const attached = this.clients.get(target.id);
+      if (attached) {
+        if (target.url !== attached.url) {
+          attached.url = target.url;
+          const targetConvId = extractConversationIdFromUrl(target.url);
+          if (targetConvId !== attached.conversationId) {
+            attached.conversationId = targetConvId;
+            this.recordHostConversation(targetConvId);
+            attached.lastSentPayloadJson = undefined;
           }
+        }
+        continue;
+      }
+      try {
+        await this.attachTarget(target, origin);
+      } catch {
+        const broken = this.clients.get(target.id);
+        if (broken) {
+          this.closeClient(broken);
+          this.clients.delete(target.id);
         }
       }
     }
@@ -787,8 +816,21 @@ export class OverviewCdpBridge {
       items: items.map(({ elapsedMs: _elapsed, ...rest }) => rest),
     });
 
+    const ownerOkExpr = this.hasCustomWidgetSource ? 'true' : 'Boolean(o.ownerId)';
+
     if (!client.needsReinject && client.lastSentPayloadJson === stablePayloadJson) {
-      return items.length;
+      try {
+        const aliveRes = (await this.sendRpc(client, 'Runtime.evaluate', {
+          expression: `(() => { const o = globalThis.__zeroGrokOverview; return Boolean(o && !o.isDisposed?.() && ${ownerOkExpr}); })()`,
+          returnByValue: true,
+        })) as { result?: { value?: unknown } } | undefined;
+        if (aliveRes?.result?.value !== false) {
+          return items.length;
+        }
+        client.needsReinject = true;
+      } catch {
+        return items.length;
+      }
     }
 
     if (client.needsReinject) {
@@ -804,7 +846,7 @@ export class OverviewCdpBridge {
 
     try {
       const evalRes = (await this.sendRpc(client, 'Runtime.evaluate', {
-        expression: `(() => { if (!globalThis.__zeroGrokOverview) return false; globalThis.__zeroGrokOverview.update(${JSON.stringify(payload)}); return true; })()`,
+        expression: `(() => { const o = globalThis.__zeroGrokOverview; if (!o || o.isDisposed?.() || !(${ownerOkExpr})) return false; o.update(${JSON.stringify(payload)}); return true; })()`,
         returnByValue: true,
       })) as { result?: { value?: unknown } } | undefined;
 

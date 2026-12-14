@@ -6550,13 +6550,6 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const allRuns: BotRunRecord[] = [runA, runB];
     let hostConv = { conversationId: 'conv-alpha', seq: 1 };
-    let activeWatch: {
-      afterSeq: number;
-      signal?: AbortSignal;
-      resolve: (res: AppCallToolResult) => void;
-    } | null = null;
-    const watchSignals: AbortSignal[] = [];
-
     const resolveHostConvInfo = () => {
       const trees = buildRunTrees(allRuns);
       const matched = trees.find((tree) =>
@@ -6569,9 +6562,12 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       };
     };
 
+    const matchesWatchChange = (afterSeq: number, afterId?: string) =>
+      hostConv.seq !== afterSeq || (afterId !== undefined && hostConv.conversationId !== afterId);
+
     const pushHostChange = (conversationId: string) => {
       hostConv = { conversationId, seq: hostConv.seq + 1 };
-      if (activeWatch && hostConv.seq > activeWatch.afterSeq) {
+      if (activeWatch && matchesWatchChange(activeWatch.afterSeq, activeWatch.afterId)) {
         const w = activeWatch;
         activeWatch = null;
         w.resolve(jsonRes({
@@ -6582,6 +6578,17 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       }
     };
 
+    let activeWatch: {
+      afterSeq: number;
+      afterId?: string;
+      signal?: AbortSignal;
+      resolve: (res: AppCallToolResult) => void;
+    } | null = null;
+    const watchSignals: AbortSignal[] = [];
+
+    let rejectAfterConvId = false;
+    let watchCallsWithConvId = 0;
+    let watchCallsWithoutConvId = 0;
     const bridge: McpAppBridge = {
       connect: async () => {},
       getHostContext: () => ({ theme: 'light' } as HostContext),
@@ -6592,9 +6599,17 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
         }
         if (name === 'bots_check_health') return jsonRes({ statuses: [] });
         if (name === 'bots_run_history') {
-          const typed = args as { afterHostConversationSeq?: number; projectId?: string; rootRunId?: string };
+          const typed = args as { afterHostConversationSeq?: number; afterHostConversationId?: string; projectId?: string; rootRunId?: string };
           if (typed.afterHostConversationSeq !== undefined) {
-            if (hostConv.seq > typed.afterHostConversationSeq) {
+            if (typed.afterHostConversationId !== undefined) {
+              watchCallsWithConvId += 1;
+              if (rejectAfterConvId) {
+                throw new Error('Invalid arguments: unrecognized key "afterHostConversationId"');
+              }
+            } else {
+              watchCallsWithoutConvId += 1;
+            }
+            if (matchesWatchChange(typed.afterHostConversationSeq, typed.afterHostConversationId)) {
               return jsonRes({
                 runs: [],
                 changed: true,
@@ -6604,7 +6619,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
             return new Promise<AppCallToolResult>((resolve) => {
               const signal = opts?.signal;
               if (signal) watchSignals.push(signal);
-              activeWatch = { afterSeq: typed.afterHostConversationSeq!, signal, resolve };
+              activeWatch = { afterSeq: typed.afterHostConversationSeq!, afterId: typed.afterHostConversationId, signal, resolve };
               signal?.addEventListener('abort', () => {
                 if (activeWatch?.resolve === resolve) activeWatch = null;
                 const err = new Error('Aborted');
@@ -6733,6 +6748,81 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-alpha-1'), 'new seq for the same host conversation re-focuses Live');
       t.mock.timers.tick(60);
       await settle();
+
+      // 7. External server restart resetting seq (3 -> 1) and real same-seq collision (1 -> 1 with new conversationId) auto-switch,
+      //    while same-conversation restart (seq 2 -> 1 on same conv) preserves manual project override
+      const emitWatchRestart = (conversationId: string, seq: number, changed = true) => {
+        hostConv = { conversationId, seq };
+        const w = activeWatch as { resolve: (res: AppCallToolResult) => void } | null;
+        if (w) {
+          activeWatch = null;
+          w.resolve(jsonRes({
+            runs: [],
+            changed,
+            hostConversation: { conversationId: hostConv.conversationId, seq: hostConv.seq, hasRuns: false },
+          }));
+        }
+      };
+      emitWatchRestart('conv-beta', 1, true);
+      await settle();
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-beta-1'), 'seq reset after external restart switches to conv-beta');
+      t.mock.timers.tick(60);
+      await settle();
+
+      // Even if watch returns changed=false, syncHostConvWatermark detects seq=1 collision and refreshes immediately
+      emitWatchRestart('conv-alpha', 1, false);
+      await settle();
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-alpha-1'), 'same-seq collision switches even if legacy changed=false');
+      t.mock.timers.tick(60);
+      await settle();
+
+      // Bump to seq=2 on conv-alpha, then manually override to Beta; restarting server back to seq=1 on same conv-alpha must keep Beta
+      pushHostChange('conv-alpha');
+      await settle();
+      t.mock.timers.tick(60);
+      await settle();
+      root.querySelector('[data-live-focus="/Users/example/projects/Beta"]')?.click();
+      await settle();
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-empty-late-1'));
+      emitWatchRestart('conv-alpha', 1, true);
+      await settle();
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-empty-late-1'), 'same-conversation seq reset preserves manual Beta override');
+      t.mock.timers.tick(60);
+      await settle();
+
+      // 8. Empty conversationId on seq=1 restart clears lastSeenHostConvId & lastHandledHostConvSeq without a 50ms loop,
+      //    so subsequent conv-beta at seq=2 switches immediately; legacy server rejecting afterHostConversationId falls back cleanly
+      const beforeEmptyCalls = watchCallsWithConvId + watchCallsWithoutConvId;
+      emitWatchRestart('', 1, true);
+      await settle();
+      t.mock.timers.tick(60);
+      await settle();
+      const wAfterEmpty = activeWatch as { afterId?: string } | null;
+      assert.ok(wAfterEmpty, 'Empty conversationId restart settles into clean pending watch without looping');
+      assert.equal(wAfterEmpty.afterId, undefined, 'Empty conversationId clears stale afterId so watch does not spin');
+      assert.ok((watchCallsWithConvId + watchCallsWithoutConvId) - beforeEmptyCalls <= 2);
+
+      // Same-seq ''@1 -> conv-beta@1 collision after manual project override must still reset lastHandledHostConvSeq and switch
+      root.querySelector('[data-live-focus="/Users/example/projects/Alpha"]')?.click();
+      await settle();
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-alpha-1'), 'manual Alpha override advances lastHandledHostConvSeq to 1 while host is empty');
+      emitWatchRestart('conv-beta', 1, false);
+      await settle();
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-beta-1'), 'empty@1 -> conv-beta@1 collision resets watermark and auto-switches');
+      t.mock.timers.tick(60);
+      await settle();
+
+      // Simulate legacy server rejecting afterHostConversationId -> falls back cleanly to seq-only watch
+      rejectAfterConvId = true;
+      const prevWithout = watchCallsWithoutConvId;
+      pushHostChange('conv-alpha');
+      await settle();
+      t.mock.timers.tick(60);
+      await settle();
+      t.mock.timers.tick(60);
+      await settle();
+      assert.ok(watchCallsWithoutConvId > prevWithout, 'Legacy schema error on afterHostConversationId falls back to seq-only watch');
+      assert.ok(activeWatch, 'Fallback seq-only watch remains active');
     } finally {
       bridge.onteardown?.({} as never, {} as never);
       assert.equal(watchSignals.at(-1)?.aborted, true, 'Teardown aborts active watcher');
@@ -9491,6 +9581,152 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-titled-01'));
     } finally {
       bridge.onteardown?.({} as never, {} as never);
+    }
+  });
+
+  it('refreshes live host focus and syncs roster when a cached 0x0 iframe becomes visible via window resize', async () => {
+    const settle = async () => {
+      for (let i = 0; i < 10; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    const windowListeners = new Map<string, Set<() => void>>();
+    const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const mockWin = {
+      innerWidth: 0,
+      innerHeight: 0,
+      addEventListener: (type: string, cb: () => void) => {
+        const set = windowListeners.get(type) ?? new Set();
+        set.add(cb);
+        windowListeners.set(type, set);
+      },
+      removeEventListener: (type: string, cb: () => void) => {
+        windowListeners.get(type)?.delete(cb);
+      },
+    };
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: mockWin,
+    });
+
+    const projectA = '/Users/example/projects/Alpha';
+    const projectB = '/Users/example/projects/Beta';
+    const runA: BotRunRecord = {
+      runId: 'run-reveal-a',
+      rootRunId: 'run-reveal-a',
+      conversationId: 'conv-reveal-a',
+      botId: 'b-a',
+      botName: 'Alpha Bot',
+      agent: 'pi',
+      permissionMode: 'full',
+      cwd: projectA,
+      projectId: projectA,
+      task: 'Alpha task',
+      status: 'completed',
+      exitCode: 0,
+      output: '',
+      commandPreview: 'pi',
+      startedAt: '2026-12-02T10:00:00.000Z',
+    };
+    const runB: BotRunRecord = {
+      ...runA,
+      runId: 'run-reveal-b',
+      rootRunId: 'run-reveal-b',
+      conversationId: 'conv-reveal-b',
+      botId: 'b-b',
+      botName: 'Beta Bot',
+      cwd: projectB,
+      projectId: projectB,
+      startedAt: '2026-12-02T10:01:00.000Z',
+    };
+    const allRuns = [runA, runB];
+    let hostConv = { conversationId: 'conv-reveal-a', seq: 1 };
+    let botsListCalls = 0;
+    const doc = Object.assign(new FakeDocument(), { hidden: false });
+    const root = doc.createElement('div');
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({}),
+      getHostCapabilities: () => ({}),
+      callServerTool: async ({ name, arguments: args = {} }) => {
+        if (name === 'bots_list') {
+          botsListCalls += 1;
+          return jsonRes({ bots: [], buildId: 'b-vis', uiBuildId: 'u-vis', pluginEnabled: true });
+        }
+        if (name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (name === 'bots_run_events') return jsonRes({ streams: [] });
+        if (name === 'bots_run_history') {
+          const typed = args as { afterHostConversationSeq?: number; projectId?: string; rootRunId?: string };
+          if (typed.afterHostConversationSeq !== undefined) {
+            return new Promise(() => {
+              // Keep long-poll pending so resize reveal triggers immediate refreshLive()
+            });
+          }
+          const trees = buildRunTrees(allRuns);
+          const projects = summarizeProjects(trees);
+          if (typed.rootRunId) {
+            return jsonRes({ projects, runs: trees.find((t) => t.rootRunId === typed.rootRunId)?.runs ?? [] });
+          }
+          const scope = typed.projectId ?? ALL_PROJECTS;
+          const matched = trees.find((t) => t.conversationId === hostConv.conversationId);
+          return jsonRes({
+            projects,
+            trees: trees.filter((t) => scope === ALL_PROJECTS || t.projectId === scope),
+            runs: [],
+            hostConversation: {
+              conversationId: hostConv.conversationId,
+              seq: hostConv.seq,
+              ...(matched ? { projectId: matched.projectId, rootRunId: matched.rootRunId, hasRuns: true } : { hasRuns: false }),
+            },
+          });
+        }
+        return jsonRes({});
+      },
+    };
+
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+    try {
+      await settle();
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-reveal-a'));
+
+      // Host switches while this cached iframe was hidden at 0x0 (display: none)
+      hostConv = { conversationId: 'conv-reveal-b', seq: 2 };
+      const callsBeforeReveal = botsListCalls;
+      await new Promise((r) => setTimeout(r, 520));
+      mockWin.innerWidth = 960;
+      mockWin.innerHeight = 720;
+      for (const cb of windowListeners.get('resize') ?? []) cb();
+      await settle();
+
+      assert.ok(botsListCalls > callsBeforeReveal, '0x0 -> visible resize syncs roster');
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-reveal-b'), '0x0 -> visible resize switches to active host conversation');
+
+      // Normal resize while already visible (960x720 -> 1024x768) must NOT re-trigger syncRosterOnForeground
+      const callsAfterReveal = botsListCalls;
+      await new Promise((r) => setTimeout(r, 520));
+      mockWin.innerWidth = 1024;
+      mockWin.innerHeight = 768;
+      for (const cb of windowListeners.get('resize') ?? []) cb();
+      await settle();
+      assert.equal(botsListCalls, callsAfterReveal, 'visible -> visible resize does not trigger redundant roster sync');
+
+      // Hidden document suppresses 0x0 -> visible reveal sync
+      mockWin.innerWidth = 0;
+      mockWin.innerHeight = 0;
+      for (const cb of windowListeners.get('resize') ?? []) cb();
+      doc.hidden = true;
+      mockWin.innerWidth = 960;
+      mockWin.innerHeight = 720;
+      for (const cb of windowListeners.get('resize') ?? []) cb();
+      await settle();
+      assert.equal(botsListCalls, callsAfterReveal, 'hidden doc suppresses resize reveal sync');
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+      if (hadWindow) {
+        Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: prevWindow });
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
     }
   });
 });

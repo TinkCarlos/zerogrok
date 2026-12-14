@@ -4,6 +4,7 @@ import http from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { afterEach, describe, it } from 'node:test';
 import {
   ConversationRunIndex,
@@ -13,6 +14,7 @@ import {
   TranscriptHintsCache,
 } from '../../../src/overview/conversation-runs.ts';
 import { isAntigravityHubTarget, OverviewCdpBridge } from '../../../src/overview/cdp-bridge.ts';
+import { getOverviewWidgetSource } from '../../../src/overview/widget-source.ts';
 import { createBotRuntime } from '../../../src/mcp/runtime.ts';
 import {
   extractSidebarConversationTitles,
@@ -715,8 +717,23 @@ describe('overview-running-bots', () => {
 
       doc.dispatchClick(linkLabel, { button: 0 });
       assert.deepEqual(messages, [{ type: 'conversation', conversationId, force: true }]);
+
+      // Fallback to [data-testid="conversation-row-sidebar"][data-cascade-id] excluding inner action buttons,
+      // including when the row element itself has role="button"
+      const sidebarRow = sidebar.appendChild(doc.createElement('div'));
+      sidebarRow.setAttribute('data-testid', 'conversation-row-sidebar');
+      sidebarRow.setAttribute('data-cascade-id', conversationId);
+      sidebarRow.setAttribute('role', 'button');
+      const rowText = sidebarRow.appendChild(doc.createElement('span'));
+      const rowActionBtn = sidebarRow.appendChild(doc.createElement('button'));
+      messages.length = 0;
+      doc.dispatchClick(rowActionBtn, { button: 0 });
+      assert.deepEqual(messages, [], 'Inner action button inside sidebar row must not trigger conversation refocus');
+      doc.dispatchClick(rowText, { button: 0 });
+      assert.deepEqual(messages, [{ type: 'conversation', conversationId, force: true }]);
     } finally {
       controller.dispose();
+      assert.equal(controller.isDisposed(), true);
     }
   });
 
@@ -2434,6 +2451,245 @@ describe('overview-running-bots', () => {
     } finally {
       await runtime.dispose({ cancelActiveRuns: false });
       await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('cleans global widget state on dispose, protects active ownerId across concurrent bridges, and self-heals via liveness probe', async () => {
+    const doc = new FakeDoc();
+    const g = globalThis as unknown as {
+      __zeroGrokOverview?: {
+        version: string;
+        ownerId?: string;
+        isDisposed?: () => boolean;
+        dispose: () => void;
+        getState?: () => { conversationId: string };
+      };
+    };
+    const prevGlobal = g.__zeroGrokOverview;
+    try {
+      const owned = mountZeroGrokOverview({
+        doc: doc as unknown as Document,
+        win: { location: { pathname: '/c/conv-owned' } } as unknown as Window & typeof globalThis,
+        version: 'v-test',
+        ownerId: 'owner-B',
+      });
+      g.__zeroGrokOverview = owned;
+      assert.equal(owned.isDisposed(), false);
+      assert.equal(owned.ownerId, 'owner-B');
+      owned.dispose();
+      assert.equal(owned.isDisposed(), true);
+      assert.equal(g.__zeroGrokOverview, undefined, 'dispose deletes matching globalThis.__zeroGrokOverview');
+    } finally {
+      if (prevGlobal === undefined) delete g.__zeroGrokOverview;
+      else g.__zeroGrokOverview = prevGlobal;
+    }
+
+    // Bridge-level cross-owner protection + getOverviewWidgetSource + production Boolean(o.ownerId) self-healing
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'zg-owner-heal-'));
+    tempDirs.push(tmp);
+    const dataDir = path.join(tmp, 'data');
+    const appDataDir = path.join(tmp, 'app');
+    await Promise.all([mkdir(dataDir, { recursive: true }), mkdir(appDataDir, { recursive: true })]);
+    await writeFile(path.join(dataDir, 'bots.json'), JSON.stringify({ version: 1, bots: [] }), 'utf8');
+    await writeFile(path.join(dataDir, 'runs.json'), JSON.stringify({ version: 1, runs: [] }), 'utf8');
+
+    const mockWidgetBundle = `(() => {
+      const version = globalThis.__ZEROGROK_OVERVIEW_WIDGET_VERSION__ || 'dev';
+      const ownerId = globalThis.__ZEROGROK_OVERVIEW_WIDGET_OWNER__ || undefined;
+      let disposed = false;
+      const ctrl = {
+        version,
+        ...(ownerId ? { ownerId } : {}),
+        updates: [],
+        update(payload) { this.updates.push(payload); },
+        isDisposed() { return disposed; },
+        dispose() {
+          if (disposed) return;
+          disposed = true;
+          globalThis.__disposeCalls = (globalThis.__disposeCalls || 0) + 1;
+          if (globalThis.__zeroGrokOverview === ctrl) delete globalThis.__zeroGrokOverview;
+        },
+      };
+      globalThis.__zeroGrokOverview = ctrl;
+      globalThis.__mounts = (globalThis.__mounts || []);
+      globalThis.__mounts.push({ version, ownerId: ownerId ?? null });
+    })();`;
+
+    const globalAny = globalThis as Record<string, unknown>;
+    const hadWidgetJs = Object.prototype.hasOwnProperty.call(globalAny, '__ZEROGROK_OVERVIEW_WIDGET_JS__');
+    const prevWidgetJs = globalAny.__ZEROGROK_OVERVIEW_WIDGET_JS__;
+    globalAny.__ZEROGROK_OVERVIEW_WIDGET_JS__ = mockWidgetBundle;
+
+    // Directly exercise getOverviewWidgetSource wrapper semantics (unowned replacement & same-version owned sharing)
+    const wrapperCtx = vm.createContext({
+      __mounts: [] as Array<{ version: string; ownerId: string | null }>,
+      __disposeCalls: 0,
+    });
+    vm.runInContext(
+      `globalThis.__zeroGrokOverview = { version: 'v-same', isDisposed: () => false, update() {}, dispose() { globalThis.__disposeCalls += 1; delete globalThis.__zeroGrokOverview; } };`,
+      wrapperCtx,
+    );
+    vm.runInContext(getOverviewWidgetSource('v-same', 'owner-1'), wrapperCtx);
+    assert.equal(wrapperCtx.__disposeCalls, 1, 'getOverviewWidgetSource replaces unowned legacy widget');
+    assert.equal((wrapperCtx.__zeroGrokOverview as { ownerId?: string })?.ownerId, 'owner-1');
+    vm.runInContext(getOverviewWidgetSource('v-same', 'owner-2'), wrapperCtx);
+    assert.equal(wrapperCtx.__mounts.length, 1, 'getOverviewWidgetSource keeps alive owned same-version widget');
+    assert.equal((wrapperCtx.__zeroGrokOverview as { ownerId?: string })?.ownerId, 'owner-1');
+
+    let hubUrlPath = '/c/conv-live-1';
+    const pageContext = vm.createContext({
+      __mounts: [] as Array<{ version: string; ownerId: string | null }>,
+      __disposeCalls: 0,
+    });
+    // Seed an unowned legacy widget before bridgeB starts to verify production ownerId upgrade
+    vm.runInContext(
+      `globalThis.__zeroGrokOverview = { version: 'v-same', isDisposed: () => false, update() {}, dispose() { globalThis.__disposeCalls += 1; delete globalThis.__zeroGrokOverview; } };`,
+      pageContext,
+    );
+    const sockets = new Set<import('node:stream').Duplex>();
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/list') {
+        const addr = server.address() as { port: number };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify([
+            {
+              id: 'hub-1',
+              type: 'page',
+              url: `http://127.0.0.1:${addr.port}${hubUrlPath}`,
+              title: 'Antigravity',
+              webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/hub-1`,
+            },
+          ]),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on('upgrade', (_req, socket) => {
+      const key = _req.headers['sec-websocket-key'];
+      const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      let recv = Buffer.alloc(0);
+      socket.on('data', (chunk: Buffer) => {
+        recv = Buffer.concat([recv, chunk]);
+        while (true) {
+          const frame = parseWsClientFrame(recv);
+          if (!frame) break;
+          recv = recv.subarray(frame.bytesConsumed);
+          if (frame.opcode === 8) {
+            socket.end();
+            return;
+          }
+          if (frame.opcode !== 1) continue;
+          const rpc = JSON.parse(frame.text) as { id: number; method: string; params?: { expression?: string } };
+          let val: unknown = undefined;
+          if (rpc.method === 'Runtime.evaluate') {
+            val = vm.runInContext(String(rpc.params?.expression ?? ''), pageContext);
+          }
+          socket.write(encodeWsTextFrame(JSON.stringify({ id: rpc.id, result: rpc.method === 'Runtime.evaluate' ? { result: { value: val } } : {} })));
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const portFile = path.join(tmp, 'DevToolsActivePort');
+    await writeFile(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+
+    // Omit widgetSource so both bridges use getOverviewWidgetSource(version, instanceId) and production Boolean(o.ownerId) liveness check
+    const bridgeA = new OverviewCdpBridge({
+      dataDir,
+      appDataDir,
+      portFile,
+      version: 'v-same',
+      activeIntervalMs: 80,
+      idleIntervalMs: 80,
+    });
+    const bridgeB = new OverviewCdpBridge({
+      dataDir,
+      appDataDir,
+      portFile,
+      version: 'v-same',
+      activeIntervalMs: 80,
+      idleIntervalMs: 80,
+    });
+
+    const currentWidget = () => pageContext.__zeroGrokOverview as
+      | { version: string; ownerId?: string; isDisposed: () => boolean; dispose: () => void }
+      | undefined;
+
+    try {
+      bridgeB.start();
+      const readyDeadline = Date.now() + 3_000;
+      while (Date.now() < readyDeadline && !currentWidget()?.ownerId) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const bridgeBOwnerId = currentWidget()?.ownerId;
+      assert.ok(bridgeBOwnerId, 'bridgeB must replace unowned legacy widget with an owned widget');
+      assert.equal(pageContext.__mounts.length, 1);
+
+      // Concurrent bridgeA must share bridgeB's alive owned widget without stealing, and bridgeA.dispose() must NOT kill bridgeB's widget
+      bridgeA.start();
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(currentWidget()?.ownerId, bridgeBOwnerId, 'Concurrent bridgeA must not steal active bridgeB widget');
+      assert.equal(pageContext.__mounts.length, 1, 'Concurrent bridgeA must not remount alive same-version owned widget');
+
+      const widgetBeforeADispose = currentWidget()!;
+      await bridgeA.dispose();
+      assert.equal(widgetBeforeADispose.isDisposed(), false, 'Non-owner bridgeA.dispose() must not kill bridgeB widget');
+      assert.equal(currentWidget(), widgetBeforeADispose, 'globalThis.__zeroGrokOverview must remain bridgeB widget after non-owner dispose');
+
+      // External dispose while payload stays identical -> bridgeB liveness probe self-heals
+      widgetBeforeADispose.dispose();
+      assert.equal(currentWidget(), undefined);
+      const healDeadline = Date.now() + 3_000;
+      while (Date.now() < healDeadline && !currentWidget()) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(currentWidget()?.ownerId, bridgeBOwnerId, 'bridgeB re-injects owned widget after external dispose');
+      assert.equal(currentWidget()?.isDisposed(), false);
+      assert.equal(pageContext.__mounts.length, 2);
+
+      // External overwrite with an unowned legacy widget while payload stays identical -> production Boolean(o.ownerId) probe replaces it
+      vm.runInContext(
+        `globalThis.__zeroGrokOverview = { version: 'v-same', isDisposed: () => false, update() {}, dispose() { globalThis.__disposeCalls += 1; delete globalThis.__zeroGrokOverview; } };`,
+        pageContext,
+      );
+      const ownerHealDeadline = Date.now() + 3_000;
+      while (Date.now() < ownerHealDeadline && !currentWidget()?.ownerId) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(currentWidget()?.ownerId, bridgeBOwnerId, 'production Boolean(o.ownerId) probe replaces unowned widget');
+      assert.equal(pageContext.__mounts.length, 3);
+
+      // /json/list target.url change updates host conversation even without binding call, and waitForConversationChange wakes on afterSeq > currentSeq
+      hubUrlPath = '/c/conv-url-2';
+      const urlDeadline = Date.now() + 3_000;
+      while (Date.now() < urlDeadline && bridgeB.getHostConversation()?.conversationId !== 'conv-url-2') {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(bridgeB.getHostConversation()?.conversationId, 'conv-url-2');
+      const restartedWait = await bridgeB.waitForConversationChange(99, 2_000);
+      assert.equal(restartedWait?.conversationId, 'conv-url-2');
+
+      // Actual owner bridgeB.dispose() MUST dispose its own widget and clear globalThis.__zeroGrokOverview
+      const ownedBeforeSelfDispose = currentWidget()!;
+      await bridgeB.dispose();
+      assert.equal(ownedBeforeSelfDispose.isDisposed(), true, 'Owner bridgeB.dispose() must dispose its own widget');
+      assert.equal(currentWidget(), undefined, 'Owner bridgeB.dispose() must clear globalThis.__zeroGrokOverview');
+    } finally {
+      await bridgeA.dispose();
+      await bridgeB.dispose();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (hadWidgetJs) globalAny.__ZEROGROK_OVERVIEW_WIDGET_JS__ = prevWidgetJs;
+      else delete globalAny.__ZEROGROK_OVERVIEW_WIDGET_JS__;
     }
   });
 });
