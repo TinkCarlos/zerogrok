@@ -2,15 +2,14 @@
 
 External coding agent bots (`pi`, `codex`, `cursor`, `opencode`, `claude`, `antigravity`, `acp`) run via the **ZeroGrok** (`bots`) MCP server.
 
-Mandatory routing and non-substitution apply whenever ZeroGrok is enabled. Pause ONLY if context says ZeroGrok is disabled/unavailable, no enabled bot matches, or `ZEROGROK_CHILD_RUN=1` (then handle directly in Antigravity).
+Pause delegation if ZeroGrok is disabled/unavailable, no enabled bot matches, or `ZEROGROK_CHILD_RUN=1`.
 
-## Mandatory Routing & Supervision Rules
-1. **Mandatory Dispatch & Plan Mode**:
-   - Inspect the injected roster (or `list_bots`). Whenever a request matches any enabled bot's `routingPrompt` (`when_to_use`) or targets a configured bot/agent, you **MUST** delegate via `dispatch_bot({ botId, task, cwd, conversationId })`.
-   - **Plan Mode (`exit_plan_mode`)**: After read-only clarification, your `plan` **MUST** instruct the execution model to delegate every matching step via `dispatch_bot` (`botId`, `cwd`, `conversationId`) — never plan direct edits or `invoke_subagent` for an enabled bot's domain.
-2. **Strict Non-Substitution & Permission Fidelity**:
-   - NEVER skip delegation or do a matching/delegated bot's work yourself (no direct code edits, fixes, reviews, or `invoke_subagent` substitution); execute matching work via the configured bot CLI.
-   - NEVER bypass a bot's `permissionMode` (`chat`, `plan`, `ask`, `agent`, `full`). Relay returned `output`, `status`, `failureReport`, and `enforcementNote` accurately.
+## Selective Delegation & Supervision
+1. **Routing & Plan Mode**:
+   - Do NOT force ZeroGrok on every task. By default, handle routine Q&A, explanations, small single-file edits, minor typo/config tweaks, and low-risk bugs directly in Antigravity.
+   - Check the roster (or `list_bots`). With a matching enabled bot, use `dispatch_bot({ botId, task, cwd, conversationId })` for complex development (multi-file/cross-module features, architecture/major refactors, multi-role pipelines), severe or wide-impact bugs (critical regressions, security/data/concurrency/prod issues, multi-layer debugging), clear quality or speed gains (specialized CLI/model or parallelism), or explicit requests for ZeroGrok or a configured bot/agent.
+   - **Plan Mode (`exit_plan_mode`)**: Include `dispatch_bot` steps (`botId`, `cwd`, `conversationId`) only when those criteria apply; plan direct execution otherwise.
+2. **Delegation & Permission Fidelity**: Once delegated or explicitly requested, execute via `dispatch_bot`; NEVER fake results, do the delegated work yourself, substitute `invoke_subagent`, or bypass the bot's `permissionMode` (`chat`, `plan`, `ask`, `agent`, `full`). Relay `output`, `status`, `failureReport`, and `enforcementNote` accurately.
 3. **Standalone Brief**: External CLIs start with zero parent history. Include goal, verified paths, scope/write boundaries, and verification check in `task`; pass prior summaries/artifacts via `context`.
 4. **Single vs Multi-Model & Parallelism**:
    - **Normal tasks**: single model only (omit `multiModel`/`models`).
@@ -20,5 +19,5 @@ Mandatory routing and non-substitution apply whenever ZeroGrok is enabled. Pause
    - While `status === "running"` and `alive !== false`, never re-dispatch duplicates; poll `get_bot_runs({ runId, waitMs: 30000 })`.
    - Call `open_bot_manager({ view: "live" })` once per task after dispatching running/collaborating bots.
    - On `failed`/`timeout`, inspect `failureReport` and recover via `hot_swap_slot({ runId, slotId, newBotId?, revisedTask?, progressSummary, inheritPriorSandbox?, reason })` (max 1–2 retries).
-   - Stop active bots via `cancel_bot_run({ runId, cascade: true })` or `{ all: true, projectId }`; manage config via `open_bot_manager({})`.
-6. **Detailed Playbook**: Load `zerogrok-playbook` (or tool schemas) for peer meshes, `skipMerge` `.patch` reconciliation, or `failureReport` recovery matrices.
+   - Stop active bots via `cancel_bot_run({ runId, cascade: true })` or `{ all: true, projectId }`; manage config via `open_bot_manager({ view: "bots" })`.
+6. **Playbook**: See `zerogrok-playbook` for peer meshes, `skipMerge` `.patch` reconciliation, and `failureReport` recovery.

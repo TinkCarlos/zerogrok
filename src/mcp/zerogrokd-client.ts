@@ -22,6 +22,7 @@ import type {
   HandoffEnvelope,
   IsolationMode,
   MergeStatus,
+  PermissionMode,
   RunTelemetry,
   RunToolUsage,
   SeatbeltProfile,
@@ -137,6 +138,8 @@ export interface ZerogrokdHotSwapRequest {
   slotId: string;
   newBotId?: string;
   newBotName?: string;
+  newAgent?: AgentType;
+  newPermissionMode?: PermissionMode;
   revisedTask?: string;
   inheritPriorSandbox?: boolean;
   seatbeltProfile?: SeatbeltProfile;

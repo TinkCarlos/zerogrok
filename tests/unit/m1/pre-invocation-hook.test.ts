@@ -127,10 +127,14 @@ describe('PreInvocation Hook (dist/hooks/pre-invocation.mjs)', () => {
     const msg1: string = parsed1.injectSteps[0].systemMessage.systemMessage;
     assert.ok(msg1.indexOf('id: a-bot') < msg1.indexOf('id: z-bot'));
     assert.ok(msg1.includes('when_to_use: Read-only exploration'));
-    assert.match(msg1, /MANDATORY.*dispatch_bot/);
+    assert.doesNotMatch(msg1, /MANDATORY/);
+    assert.match(msg1, /selective/i);
+    assert.match(msg1, /do not force dispatch_bot/i);
+    assert.match(msg1, /complex/i);
+    assert.match(msg1, /severe/i);
     assert.match(msg1, /invoke_subagent/);
     assert.match(msg1, /exit_plan_mode/);
-    assert.match(msg1, /Resume ZeroGrok routing rules/);
+    assert.match(msg1, /Resume selective ZeroGrok routing rules/);
 
     // Unchanged roster for same conversationId -> {}
     const second = await runHook(tmpDir, JSON.stringify({ conversationId: 'conv-123' }));
@@ -227,8 +231,8 @@ describe('PreInvocation Hook (dist/hooks/pre-invocation.mjs)', () => {
     for (const conversationId of ['paused', 'recent/roster', 'recent?roster']) {
       const payload = JSON.stringify({ conversationId });
       const first = await runHook(tmpDir, payload);
-      assert.match(first.stdout, /Resume ZeroGrok routing rules/);
-      assert.match(first.stdout, /0 enabled bots/);
+      assert.match(first.stdout, /Resume selective ZeroGrok routing rules only when an enabled bot matches/);
+      assert.match(first.stdout, /0 enabled bots.*Pause delegation/);
       assert.deepEqual(JSON.parse((await runHook(tmpDir, payload)).stdout), {});
     }
     const fresh = await runHook(tmpDir, '{"conversationId":"new-session"}');

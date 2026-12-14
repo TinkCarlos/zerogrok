@@ -204,7 +204,7 @@ export function createBotRuntime(options: RuntimeOptions) {
   const router = new BotRouter({ store, registry, runner: options.runner, conversationIndex });
   const server = new McpServer({
     name: 'zerogrok',
-    version: '0.1.7',
+    version: '0.1.8',
   });
 
   // Keep the SDK's tool validation and MCP App metadata while letting stdio own the connection.
@@ -809,7 +809,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     'open_bot_manager',
     {
       title: 'Open ZeroGrok Manager',
-      description: 'Open the visual ZeroGrok manager UI (bots, runs, health, live).',
+      description: 'Open the visual ZeroGrok manager UI (defaults to live; supports live, bots, health, runs).',
       inputSchema: {
         view: z.enum(['bots', 'runs', 'health', 'live']).optional(),
       },
@@ -827,7 +827,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     },
     async (args) => {
       const payload = await managerPayload();
-      return jsonToolResult({ ...payload, view: args?.view ?? 'bots', botsCount: payload.bots.length });
+      return jsonToolResult({ ...payload, view: args?.view ?? 'live', botsCount: payload.bots.length });
     },
   );
 

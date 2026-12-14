@@ -718,6 +718,182 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    async fn run_worker_exit_case(
+        agent: &str,
+        permission_mode: &str,
+        script: &str,
+    ) -> (
+        zerogrok_store::runs_repo::BotRunRow,
+        SlotStatus,
+        Vec<zerogrok_proto::CoordinatorEvent>,
+        u32,
+    ) {
+        let tmp = make_temp_dir("zg-worker-exit");
+        let work = tmp.join("workspace");
+        fs::create_dir(&work).unwrap();
+        let store = Store::open(tmp.join("test.db")).unwrap();
+        let orch = SlotOrchestrator::new(store.clone(), &tmp.join("sandboxes"));
+        let request = |agent: &str, permission_mode: &str, script: &str| CreateSlotRequest {
+            root_run_id: "worker-exit-root".into(),
+            bot_id: agent.into(),
+            bot_name: agent.into(),
+            agent: agent.into(),
+            permission_mode: permission_mode.into(),
+            cwd: work.clone(),
+            isolation: IsolationMode::Readonly,
+            contract: TaskContract {
+                contract_version: 1,
+                goal_spec: "Read-only review".into(),
+                side_effect_class: SideEffectClass::ReadOnly,
+                ..Default::default()
+            },
+            max_epochs: 2,
+            transport_timeout_ms: 10_000,
+            semantic_timeout_ms: 10_000,
+            worker: WorkerExecSpec {
+                cmd: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (parent_slot, parent_run, _) = orch
+            .create_and_run_slot(request("shell", "plan", "sleep 10"))
+            .await
+            .unwrap();
+        let mut events = orch.subscribe_events();
+        let (slot_id, run_id, _) = orch
+            .create_and_run_slot(CreateSlotRequest {
+                parent_run_id: Some(parent_run),
+                parent_slot_id: Some(parent_slot),
+                sync_peer_call: true,
+                ..request(agent, permission_mode, script)
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.run_id == run_id
+                    && matches!(event.event_type.as_str(), "SlotAttemptFailed" | "DeliverableReady")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("worker must emit its outcome");
+        let outcome = store.with_conn(|conn| {
+            let run = zerogrok_store::runs_repo::get_run(conn, &run_id)?.unwrap();
+            let slot = zerogrok_store::slots_repo::get_slot(conn, &slot_id)?.unwrap();
+            let events = zerogrok_store::events_repo::query_coordinator_events(
+                conn, 0, Some(&slot.root_run_id), 64,
+            )?;
+            let completed_mailbox_count = conn.query_row(
+                "SELECT COUNT(*) FROM dependency_mailbox WHERE source_run_id = ?1 AND msg_kind = 'SlotCompleted'",
+                [&run_id],
+                |r| r.get(0),
+            )?;
+            Ok((run, slot.state, events.into_iter().filter(|ev| ev.run_id == run_id).collect(), completed_mailbox_count))
+        }).unwrap();
+        orch.cancel_all_active().await;
+        fs::remove_dir_all(tmp).unwrap();
+        outcome
+    }
+
+    #[tokio::test]
+    async fn worker_exit_zero_records_antigravity_denial_without_deliverable() {
+        let (run, state, events, completed_mailbox_count) = run_worker_exit_case("antigravity", "plan", r#"
+            printf '%s\n' '{"event":"result","result":{"denied_actions":[{"action":"mcp(agy-fast_fast/batch_search)"}]}}'
+            printf '%s\n' 'jetski: no output produced — a tool required the "mcp" permission that headless mode cannot prompt for, so it was auto-denied' >&2
+        "#).await;
+        assert_eq!(run.status, "denied", "persisted worker error: {:?}", run.error);
+        assert_eq!(run.exit_code, Some(0));
+        assert_ne!(state, SlotStatus::Completed);
+        assert!(!events.iter().any(|ev| ev.event_type == "DeliverableReady"));
+        let failure = events.iter().find(|ev| ev.event_type == "SlotAttemptFailed").unwrap();
+        assert!(failure.summary.contains("Denied actions: mcp(agy-fast_fast/batch_search)"));
+        assert!(failure.summary.contains("jetski: no output produced"));
+        assert_eq!(completed_mailbox_count, 0);
+    }
+
+    #[tokio::test]
+    async fn worker_exit_zero_accepts_antigravity_review_after_brain_artifact_denial() {
+        let (run, _, events, _) = run_worker_exit_case("antigravity", "plan", r#"
+            printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","state":"ERROR","tool_name":"write_file","tool_info":{"error":{"message":"Permission check failed: write_file(/home/worker/.gemini/antigravity-cli/brain/id/implementation_plan.md)"}}}}'
+            printf '%s\n' 'Mentioning permission check failed and jetski: no output produced in review prose'
+            printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Mentioning permission check failed and jetski: no output produced in review prose","denied_actions":[]}}'
+        "#).await;
+        assert_eq!(run.status, "completed", "persisted worker error: {:?}", run.error);
+        assert!(events.iter().any(|ev| ev.event_type == "DeliverableReady"));
+    }
+
+    #[tokio::test]
+    async fn worker_exit_zero_denies_antigravity_brain_artifact_without_response() {
+        let (run, _, events, completed_mailbox_count) = run_worker_exit_case("antigravity", "plan", r#"
+            printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"ERROR","tool_name":"write_file","tool_info":{"error":{"message":"Permission check failed: write_file(/home/worker/.gemini/antigravity-cli/brain/id/implementation_plan.md)"}}}}'
+            printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":" "}}'
+        "#).await;
+        assert_eq!(run.status, "denied", "persisted worker error: {:?}", run.error);
+        assert_eq!(run.exit_code, Some(0));
+        assert!(!events.iter().any(|ev| ev.event_type == "DeliverableReady"));
+        assert!(events.iter().any(|ev| ev.event_type == "SlotAttemptFailed"));
+        assert_eq!(completed_mailbox_count, 0);
+    }
+
+    #[tokio::test]
+    async fn worker_exit_zero_denies_antigravity_agent_without_response_after_tool_denial() {
+        let (run, state, events, _) = run_worker_exit_case("antigravity", "agent", r#"
+            printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"ERROR","tool_name":"write_file","tool_info":{"error":{"message":"permission check failed for write_file"}}}}'
+            printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":""}}'
+            exit 0
+        "#).await;
+        assert_eq!(run.status, "denied", "persisted worker error: {:?}", run.error);
+        assert_eq!(run.exit_code, Some(0));
+        assert_ne!(state, SlotStatus::Completed);
+        assert!(!events.iter().any(|ev| ev.event_type == "DeliverableReady"));
+    }
+
+    #[tokio::test]
+    async fn worker_exit_zero_ignores_empty_antigravity_result_status() {
+        let (run, _, events, _) = run_worker_exit_case("antigravity", "plan", r#"
+            printf '%s\n' '{"event":"result","result":{"status":"","response":"ok"}}'
+        "#).await;
+        assert_eq!(run.status, "completed", "persisted worker error: {:?}", run.error);
+        assert!(events.iter().any(|ev| ev.event_type == "DeliverableReady"));
+    }
+
+    #[tokio::test]
+    async fn worker_exit_zero_does_not_apply_antigravity_denials_to_pi() {
+        let (run, _, events, _) = run_worker_exit_case("pi", "plan", r#"
+            printf '%s\n' 'permission check failed: user denied permission' >&2
+            printf '%s\n' 'Review complete.'
+        "#).await;
+        assert_eq!(run.status, "completed", "persisted worker error: {:?}", run.error);
+        assert_eq!(run.exit_code, Some(0));
+        assert!(events.iter().any(|ev| ev.event_type == "DeliverableReady"));
+        assert!(!events.iter().any(|ev| ev.event_type == "SlotAttemptFailed"));
+    }
+
+    #[tokio::test]
+    async fn worker_exit_nonzero_preserves_model_diagnostic() {
+        let (run, _, events, _) = run_worker_exit_case("pi", "plan", r#"
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+                printf '%s\n' 'Startup warning: waiting for plugins to load' >&2
+            done
+            printf '\033[31m%s\n  %s\033[0m\n' 'Error: Model "cursor/grok-4.7" not found.' 'Use --list-models to see available models.' >&2
+            exit 1
+        "#).await;
+        let expected = r#"Error: Model "cursor/grok-4.7" not found. Use --list-models to see available models."#;
+        assert_eq!(run.status, "failed");
+        assert_eq!(run.exit_code, Some(1));
+        assert!(run.output_preview.ends_with(expected), "preview: {}", run.output_preview);
+        assert!(run.output_preview.chars().count() <= 300);
+        assert!(run.error.as_deref().unwrap_or_default().ends_with(expected));
+        let failure = events.iter().find(|ev| ev.event_type == "SlotAttemptFailed").unwrap();
+        assert!(failure.summary.contains(expected));
+    }
+
     #[tokio::test]
     async fn contract_blocks_fake_exit_zero_and_accepts_scoped_handoff_file() {
         let tmp = make_temp_dir("zg-contract-gate");

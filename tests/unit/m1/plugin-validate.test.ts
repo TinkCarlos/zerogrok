@@ -48,7 +48,12 @@ describe('Antigravity Plugin Manifest Validation', () => {
     const rulesMd = await readFile(path.join(REPO_ROOT, 'rules/AGENTS.md'), 'utf8');
     assert.ok(!rulesMd.startsWith('---'));
     assert.ok(Buffer.byteLength(rulesMd, 'utf8') <= 3_072);
-    assert.match(rulesMd, /MUST.*dispatch_bot/i);
+    assert.doesNotMatch(rulesMd, /Mandatory routing/i);
+    assert.match(rulesMd, /selective/i);
+    assert.match(rulesMd, /dispatch_bot/);
+    assert.match(rulesMd, /do NOT force/i);
+    assert.match(rulesMd, /complex/i);
+    assert.match(rulesMd, /severe/i);
     assert.match(rulesMd, /invoke_subagent/);
     assert.match(rulesMd, /exit_plan_mode/);
     assert.match(rulesMd, /NEVER/i);

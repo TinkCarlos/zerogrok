@@ -32,7 +32,7 @@ function makeBot(mode: PermissionMode, overrides: Partial<BotConfig> = {}): BotC
 }
 
 describe('pi Adapter & pi-ask-guard', () => {
-  it('builds deterministic invocations with --no-extensions in guarded/agent modes and allows project .pi in full', () => {
+  it('keeps global extensions enabled while rejecting project .pi in guarded/agent modes', () => {
     const guardPath = resolvePiGuardPath();
     assert.ok(guardPath.endsWith('pi-ask-guard.mjs') || guardPath.endsWith('pi-ask-guard.ts'));
 
@@ -45,7 +45,7 @@ describe('pi Adapter & pi-ask-guard', () => {
       { task: 'Explain closures', cwd: '/tmp/work', context: 'JS context' },
     );
     assert.ok(!chatInv.args.includes('-ne'));
-    assert.ok(chatInv.args.includes('--no-extensions'));
+    assert.ok(!chatInv.args.includes('--no-extensions'));
     assert.ok(!chatInv.args.includes('/evil.js'));
     assert.ok(!chatInv.args.includes('--approve'));
     assert.ok(chatInv.args.includes('--no-tools'));
@@ -64,7 +64,7 @@ describe('pi Adapter & pi-ask-guard', () => {
     assert.equal(planInv.args[planInv.args.indexOf('--tools') + 1], 'read,grep,find,ls');
     assert.ok(planInv.args.includes('--no-mcp'));
     assert.ok(planInv.args.includes('--no-approve'));
-    assert.ok(planInv.args.includes('--no-extensions'));
+    assert.ok(!planInv.args.includes('--no-extensions'));
     assert.equal(planInv.env?.PI_BOT_PERMISSION_MODE, 'plan');
     assert.equal(planInv.env?.ZEROGROK_CHILD_RUN, '1');
 
@@ -75,13 +75,13 @@ describe('pi Adapter & pi-ask-guard', () => {
     );
     assert.ok(askInv.args.includes('--no-mcp'));
     assert.ok(askInv.args.includes('--no-approve'));
-    assert.ok(askInv.args.includes('--no-extensions'));
+    assert.ok(!askInv.args.includes('--no-extensions'));
     assert.equal(askInv.env?.PI_BOT_PERMISSION_MODE, 'ask');
     assert.equal(askInv.env?.ZEROGROK_CHILD_RUN, '1');
 
     const agentInv = piAdapter.buildInvocation(makeBot('agent'), { task: 'Fix', cwd: '/tmp/work' });
     assert.ok(agentInv.args.includes('--no-approve'));
-    assert.ok(agentInv.args.includes('--no-extensions'));
+    assert.ok(!agentInv.args.includes('--no-extensions'));
     assert.ok(!agentInv.args.includes('--approve'));
     assert.deepEqual(agentInv.env, { ZEROGROK_CHILD_RUN: '1' });
 
@@ -94,6 +94,18 @@ describe('pi Adapter & pi-ask-guard', () => {
     assert.ok(!fullInv.args.includes('--no-extensions'));
     assert.ok(!fullInv.args.includes('-ne'));
     assert.deepEqual(fullInv.env, { ZEROGROK_CHILD_RUN: '1' });
+  });
+
+  it('keeps the global cursor/grok-4.7 provider available in plan mode and strips extension-disabling extraArgs', () => {
+    const { args } = piAdapter.buildInvocation(
+      makeBot('plan', { model: 'cursor/grok-4.7', extraArgs: ['--no-extensions', '-ne'] }),
+      { task: 'Review', cwd: '/tmp/work' },
+    );
+    assert.equal(args[args.indexOf('--model') + 1], 'cursor/grok-4.7');
+    assert.ok(args.includes('--no-approve'));
+    assert.equal(args[args.indexOf('-e') + 1], resolvePiGuardPath());
+    assert.ok(!args.includes('--no-extensions'));
+    assert.ok(!args.includes('-ne'));
   });
 
   it('drops dangling value flags and blocked short flags so mode flags and -- are never swallowed', () => {

@@ -514,6 +514,8 @@ interface ActiveRunEntry {
   slotId?: string;
   slotEpoch?: number;
   daemonRunId?: string;
+  daemonStatus?: ZerogrokdRunRow['status'];
+  daemonError?: string;
   isolationMode?: IsolationMode;
   mergeStatus?: MergeStatus;
   supersededByRunId?: string;
@@ -890,7 +892,11 @@ const NON_RECOVERABLE_FAILURE_KEYWORDS = [
   'tokenbudgetexceeded',
   'token_budget_exceeded',
   'token budget exceeded',
+  'permission check failed',
+  'headless mode cannot prompt',
+  'jetski: no output produced',
 ] as const;
+const MISSING_MODEL_FAILURE_PATTERN = /use --list-models|model(?: "[^"]+")? not found|unknown model/i;
 
 async function killProcessGroupWithEscalation(pid: number, graceMs = 400): Promise<void> {
   if (pid <= 1 || pid === process.pid || !isProcessAlive(pid)) return;
@@ -2051,6 +2057,7 @@ export class BotRouter {
         slotRuns.length === 1 &&
         attemptEpoch === 1 &&
         !this.autoRetriedSameBotSlots.has(slotId) &&
+        !MISSING_MODEL_FAILURE_PATTERN.test(ev.summary) &&
         isSameBotRecoverableCategory(liveFailureReport.category) &&
         sourceBot?.enabled
       ) {
@@ -3730,6 +3737,12 @@ export class BotRouter {
       if (cancelReason === 'reload') {
         status = 'cancelled';
         errorText = RELOAD_CANCEL_REASON;
+      } else if (!cancelReason && entry.daemonStatus === 'denied') {
+        status = 'denied';
+        errorText = errorText ?? entry.daemonError ?? 'zerogrokd slot attempt denied';
+      } else if (!cancelReason && entry.daemonStatus === 'failed' && status === 'completed') {
+        status = 'failed';
+        errorText = entry.daemonError ?? 'zerogrokd slot attempt failed';
       }
 
       if (status !== 'completed' && errorText) {
@@ -5599,6 +5612,8 @@ export class BotRouter {
       let stderr = await errTailer.stopAndReadAll(4 * 1024 * 1024);
 
       if (!entry.supersededByRunId) {
+        entry.daemonStatus = daemonRow?.status;
+        entry.daemonError = daemonRow?.error;
         const resolvedMergeStatus = daemonRow?.mergeStatus ?? resolution?.mergeOutcome?.status;
         if (resolvedMergeStatus) {
           entry.mergeStatus = resolvedMergeStatus;
@@ -5617,9 +5632,8 @@ export class BotRouter {
           timedOut = true;
         }
         if (
-          daemonRow &&
-          (daemonRow.status === 'failed' || daemonRow.status === 'timeout' || daemonRow.status === 'cancelled') &&
-          daemonRow.error &&
+          daemonRow?.error &&
+          ['failed', 'denied', 'timeout', 'cancelled'].includes(daemonRow.status) &&
           !stderr.includes(daemonRow.error)
         ) {
           stderr = stderr ? `${stderr.trimEnd()}\n${daemonRow.error}` : daemonRow.error;
@@ -6053,6 +6067,8 @@ export class BotRouter {
         slotId,
         newBotId: targetBot.id,
         newBotName: targetBot.name,
+        newAgent: targetBot.agent,
+        newPermissionMode: targetBot.permissionMode,
         revisedTask,
         inheritPriorSandbox: effectiveInheritSandbox,
         seatbeltProfile: resolveEffectiveSeatbeltProfile(targetBot),
@@ -6231,9 +6247,8 @@ export class BotRouter {
 
         let effectiveStderr = rawStderr;
         if (
-          daemonRow &&
-          (daemonRow.status === 'failed' || daemonRow.status === 'timeout' || daemonRow.status === 'cancelled') &&
-          daemonRow.error &&
+          daemonRow?.error &&
+          ['failed', 'denied', 'timeout', 'cancelled'].includes(daemonRow.status) &&
           !effectiveStderr.includes(daemonRow.error)
         ) {
           effectiveStderr = effectiveStderr
@@ -6269,6 +6284,9 @@ export class BotRouter {
         if (isExplicitSwapCancel) {
           finalStatus = 'cancelled';
           errorText = daemonRow?.error ?? (swapCancelReason === 'reload' ? RELOAD_CANCEL_REASON : 'Execution cancelled');
+        } else if (daemonRow?.status === 'denied') {
+          finalStatus = 'denied';
+          errorText = errorText ?? daemonRow.error ?? 'zerogrokd slot attempt denied';
         } else if (daemonRow?.status === 'failed' && finalStatus === 'completed') {
           finalStatus = 'failed';
           errorText = daemonRow.error ?? 'zerogrokd slot attempt failed';

@@ -165,6 +165,7 @@ describe('antigravity Adapter', () => {
     };
     assert.equal(planSettings.toolPermission, 'request-review');
     assert.equal(planSettings.enableTerminalSandbox, true);
+    assert.ok(planSettings.permissions?.allow?.includes('read_file(*)'));
     assert.ok(planSettings.permissions?.allow?.includes('command(git status)'));
     assert.ok(planSettings.permissions?.allow?.includes('command(git diff)'));
     assert.ok(planSettings.permissions?.allow?.includes('command(rg)'));
@@ -173,6 +174,13 @@ describe('antigravity Adapter', () => {
     assert.ok(planSettings.permissions?.allow?.includes('command(echo)'));
     assert.ok(planSettings.permissions?.allow?.includes('mcp(agy-dart_fast/batch_search)'));
     assert.ok(planSettings.permissions?.allow?.includes('mcp(agy-dart_fast/read_slices)'));
+    for (const tool of ['quick_outline', 'batch_search', 'read_slices']) {
+      assert.ok(planSettings.permissions?.allow?.includes(`mcp(agy-fast_fast/${tool})`), `plan must allow ${tool}`);
+    }
+    for (const tool of ['apply_edits', 'run_checks']) {
+      assert.ok(!planSettings.permissions?.allow?.includes(`mcp(agy-fast_fast/${tool})`), `plan must not allow ${tool}`);
+      assert.ok(planSettings.permissions?.deny?.includes(`mcp(agy-fast_fast/${tool})`), `plan must deny ${tool}`);
+    }
     assert.ok(planSettings.permissions?.allow?.includes('mcp(codegraph/codegraph_explore)'));
     assert.ok(!planSettings.permissions?.allow?.includes('command(rm)'));
     assert.ok(!planSettings.permissions?.allow?.includes('command(sed)'));
@@ -446,5 +454,12 @@ describe('antigravity Adapter', () => {
     );
     assert.equal(headlessCommandDenied.status, 'denied');
     assert.match(headlessCommandDenied.output, /Denied actions: command \(Bash\)/);
+
+    const headlessAgentDenied = await antigravityAdapter.execute(
+      makeBot('agent'),
+      { task: 'Run command', cwd: tmpDir },
+      async () => ({ exitCode: 0, stdout: '', stderr: 'jetski: no output produced', timedOut: false }),
+    );
+    assert.equal(headlessAgentDenied.status, 'denied');
   });
 });

@@ -1,9 +1,10 @@
 //! Streaming 16 MiB JSONL scanner & multi-engine (Codex/Pi/Cursor/OpenCode/Antigravity) telemetry accumulator
 //! (eliminates 64 KiB silent line drops & keeps `DualLivenessWatchdog` + `ThrashDetector` accurate across all 5 engines).
 
+use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use zerogrok_proto::{RunTelemetry, TokenUsage};
 
 pub const DEFAULT_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -126,9 +127,20 @@ pub struct ParsedToolEvent {
     pub error_sig: String,
 }
 
+#[derive(Default)]
+pub(crate) struct AgyExitSignals {
+    pub denied_actions: Vec<String>,
+    pub result_error: Option<String>,
+    pub top_errors: Vec<String>,
+    pub has_result_response: bool,
+    pub brain_tool_denials: Vec<String>,
+    pub non_brain_tool_denials: Vec<String>,
+}
+
 pub struct TelemetryAccumulator {
     pub telemetry: RunTelemetry,
     pub native_session_id: Option<String>,
+    pub(crate) agy_exit: AgyExitSignals,
     has_wave_in_turn: bool,
     turn_has_step: bool,
     usage_authoritative: bool,
@@ -144,6 +156,7 @@ impl Default for TelemetryAccumulator {
         Self {
             telemetry: RunTelemetry::default(),
             native_session_id: None,
+            agy_exit: AgyExitSignals::default(),
             has_wave_in_turn: false,
             turn_has_step: false,
             usage_authoritative: false,
@@ -232,6 +245,43 @@ fn extract_cursor_tool_error(obj: &Map<String, Value>) -> (bool, String) {
         }
     }
     (false, String::new())
+}
+
+fn nonempty_text(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn agy_error_message(value: Option<&Value>) -> Option<&str> {
+    nonempty_text(value).or_else(|| nonempty_text(value.and_then(|v| v.get("message"))))
+}
+
+pub(crate) fn is_agy_permission_denial(message: &str) -> bool {
+    static DENIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)permission check failed|user denied permission|was auto-denied|headless mode cannot prompt|permission denied|approval required|action (?:blocked|denied|rejected)").expect("valid denial pattern")
+    });
+    DENIAL.is_match(message)
+}
+
+fn is_agy_brain_artifact_write(tool_name: &str, message: &str) -> bool {
+    static WRITE_FILE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bwrite_file\b").expect("valid write tool pattern"));
+    static BRAIN_ARTIFACT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:^|["'(])[^\n"']*[/\\]\.gemini[/\\]antigravity-cli[/\\]brain[/\\][^"'()\s]+"#)
+            .expect("valid brain artifact path pattern")
+    });
+    (matches!(
+        tool_name,
+        "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "notebook_edit"
+    ) || WRITE_FILE.is_match(message))
+        && BRAIN_ARTIFACT.is_match(message)
 }
 
 fn extract_agy_usage(usage_obj: &Map<String, Value>) -> TokenUsage {
@@ -746,6 +796,18 @@ impl TelemetryAccumulator {
                             })
                             .unwrap_or("tool")
                             .to_string();
+                        let err_val = tool_info
+                            .and_then(|ti| ti.get("error"))
+                            .or_else(|| su.get("error"));
+                        let err_msg = agy_error_message(err_val);
+                        if let Some(message) = err_msg.filter(|msg| is_agy_permission_denial(msg)) {
+                            let denials = if is_agy_brain_artifact_write(&tool_name, message) {
+                                &mut self.agy_exit.brain_tool_denials
+                            } else {
+                                &mut self.agy_exit.non_brain_tool_denials
+                            };
+                            denials.push(message.to_owned());
+                        }
                         let params_canon = tool_info
                             .and_then(|ti| {
                                 ti.get("parameters")
@@ -782,26 +844,10 @@ impl TelemetryAccumulator {
                                     .entry(tool_name.clone())
                                     .or_insert(0) += 1;
                             }
-                            let err_val = tool_info.and_then(|ti| ti.get("error"));
-                            let is_err = state == "ERROR"
-                                || err_val
-                                    .and_then(|e| e.as_object())
-                                    .and_then(|eo| eo.get("message"))
-                                    .and_then(|m| m.as_str())
-                                    .map(|s| !s.trim().is_empty())
-                                    .unwrap_or(false)
-                                || err_val
-                                    .and_then(|e| e.as_str())
-                                    .map(|s| !s.trim().is_empty())
-                                    .unwrap_or(false);
-                            let err_sig = err_val
-                                .map(|e| {
-                                    e.as_object()
-                                        .and_then(|eo| eo.get("message"))
-                                        .and_then(|m| m.as_str())
-                                        .map(|s| s.to_string())
-                                        .unwrap_or_else(|| e.to_string())
-                                })
+                            let is_err = state == "ERROR" || err_msg.is_some();
+                            let err_sig = err_msg
+                                .map(str::to_owned)
+                                .or_else(|| err_val.map(Value::to_string))
                                 .unwrap_or_default();
                             let args_canon = if !params_canon.is_empty() {
                                 params_canon
@@ -826,16 +872,32 @@ impl TelemetryAccumulator {
                     };
                 }
                 "result" => {
-                    if let Some(u_obj) = obj
-                        .get("result")
-                        .and_then(|v| v.as_object())
-                        .and_then(|r| r.get("usage"))
-                        .and_then(|v| v.as_object())
-                    {
-                        let next_usage = extract_agy_usage(u_obj);
-                        if has_measured_usage(&next_usage) || self.telemetry.usage.is_none() {
-                            self.usage_authoritative = true;
-                            self.telemetry.usage = Some(next_usage);
+                    if let Some(result) = obj.get("result").and_then(Value::as_object) {
+                        self.agy_exit.has_result_response |=
+                            nonempty_text(result.get("response")).is_some();
+                        if let Some(actions) = result.get("denied_actions").and_then(Value::as_array) {
+                            self.agy_exit.denied_actions.extend(actions.iter().filter_map(|item| {
+                                let action = nonempty_text(item.get("action"));
+                                let display = nonempty_text(item.get("display_name"));
+                                match (action, display) {
+                                    (Some(action), Some(display)) => Some(format!("{action} ({display})")),
+                                    _ => action.or(display).map(str::to_owned),
+                                }
+                            }));
+                        }
+                        if let Some(error) = agy_error_message(result.get("error")) {
+                            self.agy_exit.result_error = Some(error.to_string());
+                        } else if let Some(status) = nonempty_text(result.get("status")).filter(|s| {
+                            !s.eq_ignore_ascii_case("SUCCESS") && !s.eq_ignore_ascii_case("OK")
+                        }) {
+                            self.agy_exit.result_error = Some(format!("Antigravity result status: {status:?}"));
+                        }
+                        if let Some(u_obj) = result.get("usage").and_then(Value::as_object) {
+                            let next_usage = extract_agy_usage(u_obj);
+                            if has_measured_usage(&next_usage) || self.telemetry.usage.is_none() {
+                                self.usage_authoritative = true;
+                                self.telemetry.usage = Some(next_usage);
+                            }
                         }
                     }
                     return ParsedLineOutcome {
@@ -844,6 +906,11 @@ impl TelemetryAccumulator {
                     };
                 }
                 "error" => {
+                    if let Some(message) = nonempty_text(obj.get("message"))
+                        .or_else(|| agy_error_message(obj.get("error")))
+                    {
+                        self.agy_exit.top_errors.push(message.to_string());
+                    }
                     return ParsedLineOutcome {
                         tool_event: None,
                         semantic_progress: false,

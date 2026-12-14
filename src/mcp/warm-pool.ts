@@ -475,7 +475,7 @@ export class WarmRpcPool {
               : ['--no-session']),
             '--tools',
             'read,bash,edit,write,grep,find,ls',
-            ...(bot.permissionMode === 'full' ? ['--approve'] : ['--no-approve', '--no-extensions']),
+            ...(bot.permissionMode === 'full' ? ['--approve'] : ['--no-approve']),
           ];
       if (!isCodex && bot.model?.trim()) args.push('--model', bot.model.trim());
       if (!isCodex && bot.reasoningEffort?.trim()) args.push('--thinking', bot.reasoningEffort.trim());

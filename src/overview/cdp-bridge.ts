@@ -137,7 +137,7 @@ export function extractConversationIdFromUrl(rawUrl: string): string {
   return '';
 }
 
-export function isAntigravityHubTarget(target: CdpTarget, allowHttpTargets = false): boolean {
+export function isAntigravityHubTarget(target: CdpTarget, allowHttpTargets = true): boolean {
   if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) return false;
   try {
     const url = new URL(target.url);
@@ -196,7 +196,7 @@ export class OverviewCdpBridge {
     this.version = options.version;
     this.portFile = options.portFile ?? resolveDefaultDevToolsPortFile();
     this.widgetSource = options.widgetSource ?? getOverviewWidgetSource(options.version);
-    this.allowHttpTargets = Boolean(options.allowHttpTargets);
+    this.allowHttpTargets = options.allowHttpTargets ?? true;
     this.activeIntervalMs = options.activeIntervalMs ?? DEFAULT_ACTIVE_INTERVAL_MS;
     this.idleIntervalMs = options.idleIntervalMs ?? DEFAULT_IDLE_INTERVAL_MS;
     this.hostAddress = options.hostAddress ?? '127.0.0.1';
@@ -614,15 +614,16 @@ export class OverviewCdpBridge {
   }
 
   private handleHostBinding(client: AttachedTargetClient, rawPayload: string): void {
-    let parsed: { type?: unknown; conversationId?: unknown; rootRunId?: unknown; titles?: unknown; source?: unknown };
+    let parsed: {
+      type?: unknown;
+      conversationId?: unknown;
+      force?: unknown;
+      rootRunId?: unknown;
+      titles?: unknown;
+      source?: unknown;
+    };
     try {
-      parsed = JSON.parse(rawPayload) as {
-        type?: unknown;
-        conversationId?: unknown;
-        rootRunId?: unknown;
-        titles?: unknown;
-        source?: unknown;
-      };
+      parsed = JSON.parse(rawPayload) as typeof parsed;
     } catch {
       return;
     }
@@ -631,7 +632,7 @@ export class OverviewCdpBridge {
         ? parsed.conversationId
         : '';
       client.conversationId = nextId;
-      this.recordHostConversation(nextId);
+      this.recordHostConversation(nextId, parsed.force === true ? { forceBump: true } : {});
       client.lastSentPayloadJson = undefined;
       void this.pushAllClientsForClient(client);
     } else if (parsed.type === 'open_manager') {

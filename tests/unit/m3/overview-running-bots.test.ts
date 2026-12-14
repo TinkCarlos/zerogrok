@@ -12,7 +12,7 @@ import {
   resolveConversationRunningBots,
   TranscriptHintsCache,
 } from '../../../src/overview/conversation-runs.ts';
-import { OverviewCdpBridge } from '../../../src/overview/cdp-bridge.ts';
+import { isAntigravityHubTarget, OverviewCdpBridge } from '../../../src/overview/cdp-bridge.ts';
 import { createBotRuntime } from '../../../src/mcp/runtime.ts';
 import {
   extractSidebarConversationTitles,
@@ -229,9 +229,9 @@ class FakeDoc {
     const arr = this.listeners.get(type) ?? [];
     this.listeners.set(type, arr.filter((fn) => fn !== cb));
   }
-  dispatchClick(target: FakeEl): void {
+  dispatchClick(target: FakeEl, options: MouseEventInit = {}): void {
     for (const cb of this.listeners.get('click') ?? []) {
-      cb({ target });
+      cb({ target, ...options });
     }
   }
   createElement(tag: string): FakeEl {
@@ -681,6 +681,70 @@ describe('overview-running-bots', () => {
     assert.equal(doc.head.querySelector('style[data-zerogrok-overview-style]'), null);
   });
 
+  it('re-syncs on a primary click on the active sidebar conversation only', () => {
+    const doc = new FakeDoc();
+    const conversationId = 'conv-active';
+    const sidebar = doc.body.appendChild(doc.createElement('aside'));
+    const link = sidebar.appendChild(doc.createElement('a'));
+    link.setAttribute('href', `/c/${conversationId}`);
+    const linkLabel = link.appendChild(doc.createElement('span'));
+    const otherLink = sidebar.appendChild(doc.createElement('a'));
+    otherLink.setAttribute('href', '/c/conv-other');
+
+    const messages: Array<Record<string, unknown>> = [];
+    const controller = mountZeroGrokOverview({
+      doc: doc as unknown as Document,
+      win: { location: { pathname: `/c/${conversationId}` } } as unknown as Window & typeof globalThis,
+      notifyHost: (msg) => messages.push(msg),
+    });
+
+    try {
+      const overviewRoot = doc.body.appendChild(doc.createElement('div'));
+      overviewRoot.setAttribute('data-zerogrok-overview-root', '1');
+      const overviewLink = overviewRoot.appendChild(doc.createElement('a'));
+      overviewLink.setAttribute('href', `/c/${conversationId}`);
+      messages.length = 0;
+      for (const options of [
+        { metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }, { button: 2 },
+      ]) {
+        doc.dispatchClick(linkLabel, options);
+      }
+      doc.dispatchClick(otherLink, { button: 0 });
+      doc.dispatchClick(overviewLink, { button: 0 });
+      assert.deepEqual(messages, []);
+
+      doc.dispatchClick(linkLabel, { button: 0 });
+      assert.deepEqual(messages, [{ type: 'conversation', conversationId, force: true }]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('recognizes loopback HTTP and HTTPS Hub pages by default without admitting other targets', () => {
+    const target = {
+      id: 'hub-1', type: 'page', url: 'http://127.0.0.1:51409/c/conv-cdp-1?project=test',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:51409/devtools/page/hub-1',
+    };
+    assert.equal(isAntigravityHubTarget(target), true);
+    assert.equal(isAntigravityHubTarget(target, false), false);
+    const https = { ...target, url: target.url.replace('http:', 'https:') };
+    assert.equal(isAntigravityHubTarget(https), true);
+    assert.equal(isAntigravityHubTarget(https, false), true);
+    for (const hostname of ['localhost', '[::1]']) {
+      assert.equal(isAntigravityHubTarget({ ...target, url: target.url.replace('127.0.0.1', hostname) }), true);
+    }
+    for (const url of [
+      'https://example.com/c/conv-cdp-1', 'http://127.0.0.1.example.com/c/conv-cdp-1',
+      'data:text/html,Antigravity', 'blob:http://127.0.0.1:51409/conv-cdp-1',
+    ]) {
+      assert.equal(isAntigravityHubTarget({ ...target, url, title: 'Antigravity' }), false, url);
+    }
+    assert.equal(isAntigravityHubTarget({ ...target, type: 'worker' }), false);
+    assert.equal(isAntigravityHubTarget({ ...target, webSocketDebuggerUrl: undefined }), false);
+    assert.equal(isAntigravityHubTarget({ ...target, url: 'http://localhost:51409/other' }), false);
+    assert.equal(isAntigravityHubTarget({ ...target, url: 'http://localhost:51409/', title: 'Antigravity' }), true);
+  });
+
   it('connects OverviewCdpBridge to mock CDP server, injects widget, tracks conversation binding, and pushes deduplicated updates', async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), 'zg-cdp-test-'));
     tempDirs.push(tmp);
@@ -796,7 +860,6 @@ describe('overview-running-bots', () => {
       portFile,
       version: 'bridge-test-1',
       widgetSource: 'globalThis.__zeroGrokOverview={update(){},dispose(){}};',
-      allowHttpTargets: true,
       activeIntervalMs: 120,
       idleIntervalMs: 120,
       isPidAlive: () => true,
@@ -816,17 +879,16 @@ describe('overview-running-bots', () => {
       // Switch conversation via binding -> should push empty list for other conversation
       const ws = activeWs as import('node:stream').Duplex | null;
       assert.ok(ws);
-      ws.write(
-        encodeWsTextFrame(
-          JSON.stringify({
-            method: 'Runtime.bindingCalled',
-            params: {
-              name: '__zeroGrokOverviewHost',
-              payload: JSON.stringify({ type: 'conversation', conversationId: 'conv-other-2' }),
-            },
-          }),
-        ),
-      );
+      const sendConversation = (conversationId: string, force?: unknown) => {
+        ws.write(encodeWsTextFrame(JSON.stringify({
+          method: 'Runtime.bindingCalled',
+          params: {
+            name: '__zeroGrokOverviewHost',
+            payload: JSON.stringify({ type: 'conversation', conversationId, force }),
+          },
+        })));
+      };
+      sendConversation('conv-other-2');
 
       const switchDeadline = Date.now() + 2_000;
       while (Date.now() < switchDeadline) {
@@ -837,6 +899,17 @@ describe('overview-running-bots', () => {
         evaluatedExpressions.some((expr) => expr.includes('"conversationId":"conv-other-2","updatedAt":') && expr.includes('"items":[]')),
         true,
       );
+
+      const before = bridge.getHostConversation();
+      assert.equal(before?.conversationId, 'conv-other-2');
+      sendConversation(before.conversationId, 'true');
+      const unchanged = await bridge.waitForConversationChange(before.seq, 100);
+      assert.equal(unchanged?.seq, before.seq, 'a non-boolean force does not bump seq');
+      const refocus = bridge.waitForConversationChange(before.seq, 1_000);
+      sendConversation(before.conversationId, true);
+      const after = await refocus;
+      assert.equal(after?.conversationId, before.conversationId);
+      assert.equal(after.seq, before.seq + 1);
     } finally {
       await bridge.dispose();
       const wsToClose = activeWs as import('node:stream').Duplex | null;

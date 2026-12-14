@@ -8,7 +8,9 @@ use crate::guardrail::{
     probe_agy_conversation_sig, probe_workspace_write_sig, spawn_scope_sentinel,
     DualLivenessWatchdog, PidTreeTracker, ThrashDetector,
 };
-use crate::line_scanner::{ByteLineScanner, TelemetryAccumulator};
+use crate::line_scanner::{
+    is_agy_permission_denial, AgyExitSignals, ByteLineScanner, TelemetryAccumulator,
+};
 use crate::merge_queue::{MergeOutcome, SerialMergeQueue};
 use crate::sandbox::{
     build_seatbelt_sbpl, capture_manifest_fixed, capture_manifest_t0, cleanup_sandbox,
@@ -16,6 +18,7 @@ use crate::sandbox::{
     diff_manifest_paths, resolve_cwd_identity, resolve_safe_rel_path, seatbelt_available,
     FileSnapshotMeta, SandboxHandle,
 };
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -23,7 +26,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
@@ -52,6 +55,7 @@ use zerogrok_store::slots_repo::{
 use zerogrok_store::{current_time_ms, DbResult, Store};
 
 const DEFAULT_MAX_RUNS_RETAINED: usize = 500;
+const MAX_WORKER_OUTPUT_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2043,6 +2047,7 @@ impl SlotOrchestrator {
         let mut out_buf = [0u8; 8192];
         let mut err_buf = [0u8; 4096];
         let mut plain_output = String::new();
+        let mut stderr_output = Vec::new();
         let mut parsed_handoff: Option<HandoffEnvelope> = None;
         let mut tripped: Option<GuardrailTrip> = None;
         let mut exit_code: Option<i32> = None;
@@ -2253,10 +2258,8 @@ impl SlotOrchestrator {
                         Ok(0) => { stderr = None; }
                         Ok(n) => {
                             watchdog.touch_transport();
-                            let chunk = String::from_utf8_lossy(&err_buf[..n]);
-                            if plain_output.len() < 16_384 {
-                                plain_output.push_str(&chunk);
-                            }
+                            let remaining = MAX_WORKER_OUTPUT_BYTES - stderr_output.len();
+                            stderr_output.extend_from_slice(&err_buf[..n.min(remaining)]);
                         }
                         Err(_) => { stderr = None; }
                     }
@@ -2298,10 +2301,8 @@ impl SlotOrchestrator {
                     if let Some(mut se) = stderr.take() {
                         while let Ok(n) = se.read(&mut err_buf).await {
                             if n == 0 { break; }
-                            let chunk = String::from_utf8_lossy(&err_buf[..n]);
-                            if plain_output.len() < 16_384 {
-                                plain_output.push_str(&chunk);
-                            }
+                            let remaining = MAX_WORKER_OUTPUT_BYTES - stderr_output.len();
+                            stderr_output.extend_from_slice(&err_buf[..n.min(remaining)]);
                         }
                     }
                     let tripped_now = { trip_rx.borrow().clone() };
@@ -2510,51 +2511,32 @@ impl SlotOrchestrator {
         );
         let candidate_handoff = file_handoff.or(parsed_handoff);
 
-        let mut final_handoff = match candidate_handoff {
-            Some(h) if h.status == "done" => h,
-            Some(h) => {
-                let preserved_files = self
-                    .maybe_preserve_failed_sandbox(
-                        &slot_id,
-                        &run_id,
-                        fencing,
-                        &req,
-                        sandbox_opt,
-                        base_copy_dir,
-                        false,
-                    )
-                    .await;
-                drop(shared_cwd_guard);
-                drop(shared_dir_guard);
-                self.active_runs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&run_id);
-                self.fail_attempt(
-                    &slot_id,
-                    &run_id,
-                    fencing,
-                    &req,
-                    format!("worker reported status `{}`: {}", h.status, h.summary),
-                    Some(telemetry_acc.telemetry),
-                    preserved_files,
-                )
-                .await;
-                return;
+        let stderr_text = clean_worker_diagnostic(&String::from_utf8_lossy(&stderr_output));
+        let plain_text = clean_worker_diagnostic(&plain_output);
+        let preview = diagnostic_excerpt(if stderr_text.is_empty() {
+            &plain_text
+        } else {
+            &stderr_text
+        });
+        let failure = match (&candidate_handoff, exit_code) {
+            (Some(h), _) if h.status != "done" => Some((
+                RunStatus::Failed,
+                format!("worker reported status `{}`: {}", h.status, h.summary),
+            )),
+            (None, Some(0)) => {
+                implicit_worker_failure(&req, &telemetry_acc.agy_exit, &stderr_text, &plain_text)
             }
-            None => HandoffEnvelope {
-                status: if exit_code == Some(0) { "done" } else { "failed" }.into(),
-                summary: plain_output.chars().take(600).collect(),
-                artifacts: vec![],
-                evidence: vec![],
-                open_issues: vec![],
-                structured_output: None,
-                gate_report: None,
-                source: "fallback_excerpt".into(),
-            },
+            (Some(_), Some(0)) => None,
+            _ => {
+                let mut reason = format!("worker exited {:?} without passing done handoff", exit_code);
+                if !preview.is_empty() {
+                    reason.push_str(": ");
+                    reason.push_str(&preview);
+                }
+                Some((RunStatus::Failed, reason))
+            }
         };
-
-        if final_handoff.status != "done" || exit_code != Some(0) {
+        if let Some((run_status, reason)) = failure {
             let preserved_files = self
                 .maybe_preserve_failed_sandbox(
                     &slot_id,
@@ -2572,18 +2554,32 @@ impl SlotOrchestrator {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&run_id);
-            self.fail_attempt(
+            self.fail_attempt_with_detail(
                 &slot_id,
                 &run_id,
                 fencing,
                 &req,
-                format!("worker exited {:?} without passing done handoff", exit_code),
+                reason,
                 Some(telemetry_acc.telemetry),
                 preserved_files,
+                run_status,
+                exit_code,
+                &preview,
             )
             .await;
             return;
         }
+
+        let mut final_handoff = candidate_handoff.unwrap_or_else(|| HandoffEnvelope {
+            status: "done".into(),
+            summary: plain_output.chars().take(600).collect(),
+            artifacts: vec![],
+            evidence: vec![],
+            open_issues: vec![],
+            structured_output: None,
+            gate_report: None,
+            source: "fallback_excerpt".into(),
+        });
 
         let base_manifest_opt = sandbox_opt
             .as_ref()
@@ -3191,10 +3187,40 @@ impl SlotOrchestrator {
         telemetry: Option<RunTelemetry>,
         preserved_changed_files: Vec<String>,
     ) {
+        self.fail_attempt_with_detail(
+            slot_id,
+            run_id,
+            fencing,
+            req,
+            reason,
+            telemetry,
+            preserved_changed_files,
+            RunStatus::Failed,
+            None,
+            "",
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_attempt_with_detail(
+        &self,
+        slot_id: &str,
+        run_id: &str,
+        fencing: FencingToken,
+        req: &CreateSlotRequest,
+        reason: String,
+        telemetry: Option<RunTelemetry>,
+        preserved_changed_files: Vec<String>,
+        run_status: RunStatus,
+        exit_code: Option<i32>,
+        output_preview: &str,
+    ) {
         let sid_tx = slot_id.to_string();
         let rid_tx = run_id.to_string();
         let root_tx = req.root_run_id.clone();
         let rsn_tx = reason.clone();
+        let preview_tx = output_preview.to_string();
         let tx_res = self
             .store
             .with_immediate_tx_blocking(
@@ -3211,9 +3237,9 @@ impl SlotOrchestrator {
                     finalize_run_tx(
                         tx,
                         &rid_tx,
-                        RunStatus::Failed,
-                        None,
-                        "",
+                        run_status,
+                        exit_code,
+                        &preview_tx,
                         Some(&rsn_tx),
                         None,
                         telemetry.as_ref(),
@@ -3340,6 +3366,96 @@ impl SlotOrchestrator {
     }
 }
 
+fn clean_worker_diagnostic(text: &str) -> String {
+    static ANSI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
+            .expect("valid ANSI escape pattern")
+    });
+    ANSI.replace_all(text, "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn diagnostic_excerpt(text: &str) -> String {
+    text.char_indices()
+        .rev()
+        .nth(299)
+        .map_or(text, |(start, _)| &text[start..])
+        .trim_start()
+        .to_owned()
+}
+
+fn is_headless_denial(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "jetski: no output produced",
+        "headless mode cannot prompt",
+        "was auto-denied",
+        "permission check failed",
+        "user denied permission",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn implicit_worker_failure(
+    req: &CreateSlotRequest,
+    agy: &AgyExitSignals,
+    stderr: &str,
+    plain: &str,
+) -> Option<(RunStatus, String)> {
+    if req.agent != "antigravity" {
+        return None;
+    }
+    if !agy.denied_actions.is_empty() {
+        let actions = diagnostic_excerpt(&clean_worker_diagnostic(&agy.denied_actions.join(", ")));
+        let mut reason = format!("Denied actions: {actions}");
+        let excerpt = if stderr.is_empty() && is_headless_denial(plain) {
+            plain
+        } else {
+            stderr
+        };
+        if !excerpt.is_empty() {
+            reason.push_str(": ");
+            reason.push_str(&diagnostic_excerpt(excerpt));
+        }
+        return Some((RunStatus::Denied, reason));
+    }
+    let denied = |text: &str| (RunStatus::Denied, format!("Worker permission denied: {}", diagnostic_excerpt(text)));
+    if is_headless_denial(stderr) {
+        return Some(denied(stderr));
+    }
+    if !agy.has_result_response && is_headless_denial(plain) {
+        return Some(denied(plain));
+    }
+    let errors = agy.top_errors.iter().chain(agy.result_error.iter());
+    if let Some(first) = errors.clone().next() {
+        if let Some(denial) = errors
+            .map(|s| clean_worker_diagnostic(s))
+            .find(|s| is_headless_denial(s) || is_agy_permission_denial(s))
+        {
+            return Some(denied(&denial));
+        }
+        return Some((
+            RunStatus::Failed,
+            diagnostic_excerpt(&clean_worker_diagnostic(first)),
+        ));
+    }
+    let mode = req.permission_mode.as_str();
+    if matches!(mode, "plan" | "chat" | "ask") || !agy.has_result_response {
+        let denial = agy.non_brain_tool_denials.first().or_else(|| {
+            agy.brain_tool_denials
+                .first()
+                .filter(|_| !(matches!(mode, "plan" | "chat") && agy.has_result_response))
+        });
+        if let Some(denial) = denial {
+            return Some(denied(&clean_worker_diagnostic(denial)));
+        }
+    }
+    None
+}
+
 fn read_and_remove_safe_handoff(
     exec_cwd: &Path,
     isolated_rel: &str,
@@ -3387,8 +3503,9 @@ fn handle_stream_line(
     } else if let Some(h) = try_parse_handoff_line(line) {
         *parsed_handoff = Some(h);
         watchdog.touch_semantic();
-    } else if !line.trim_start().starts_with('{') && plain_output.len() < 16_384 {
-        plain_output.push_str(line);
+    } else if !line.trim_start().starts_with('{') && plain_output.len() < MAX_WORKER_OUTPUT_BYTES {
+        let remaining = MAX_WORKER_OUTPUT_BYTES - plain_output.len();
+        plain_output.push_str(&line[..line.floor_char_boundary(remaining - 1)]);
         plain_output.push('\n');
     }
 }

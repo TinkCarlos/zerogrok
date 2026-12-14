@@ -108,6 +108,11 @@ if (stdin.includes('SLOW_HANG_EPOCH1')) {
     model: 'gpt-6.1-terra',
     usage: { input_tokens: 500, cached_input_tokens: 0, output_tokens: 100, total_tokens: 600 },
   }));
+} else if (stdin.includes('FAIL_CONFIGURATION:')) {
+  // Supply the diagnostic via an explicit failed handoff to isolate the router's retry policy.
+  const summary = /FAIL_CONFIGURATION:([^\\n]+)/.exec(stdin)[1];
+  console.log(JSON.stringify({ status: 'failed', summary }));
+  process.exit(1);
 } else if (stdin.includes('FAIL_EPOCH1')) {
   console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-fail-ep1' }));
   console.error('MOCK_EPOCH1_FAILURE: transient worker error');
@@ -712,6 +717,98 @@ describe('zerogrokd UDS, CoW Sandbox, >64KiB Telemetry & TaskSlot Hot-Swap Integ
     assert.equal(parsedParent.omitted.results[0]?.runId, ep2Child.runId);
   });
 
+  it('uses configured fallbacks for missing models without retrying the same bot or recovering denials', { timeout: 15000 }, async (t) => {
+    const { dataDir, workspaceDir, binDir } = await makeTempFixture(t);
+    await writeMockCodexBinary(binDir);
+    await writeMockPiBinary(binDir);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+    t.after(() => { process.env.PATH = prevPath; });
+
+    const store = new BotStore({ dataDir });
+    const router = new BotRouter({ store, registry: createDefaultAdapterRegistry(), zerogrokdBin: RELEASE_BIN });
+    t.after(() => router.shutdownAsync());
+    const bot = await store.createBot({
+      id: 'config-failure', name: 'Config Failure', agent: 'codex', permissionMode: 'full', routingPrompt: 'Worker',
+    });
+    const missingModel = 'Error: Model "cursor/grok-4.7" not found. Use --list-models';
+    for (const diagnostic of [missingModel, 'Error: Model "cursor/grok-4.7" not found', 'jetski: no output produced']) {
+      await t.test(diagnostic, async () => {
+        const { result } = await router.dispatchBot({
+          botId: bot.id, task: `FAIL_CONFIGURATION:${diagnostic}`, cwd: workspaceDir, waitMs: 10_000,
+        });
+        assert.equal(result.status, 'failed');
+        const events = router.getCoordinatorEvents(result.rootRunId ?? result.runId).events;
+        assert.ok(events.some((ev) => ev.eventType === 'SlotAttemptFailed' && ev.summary.includes(diagnostic)));
+        assert.equal(result.slotEpoch, 1, 'configuration failure must not start auto_recover_same_bot');
+        assert.equal((await store.listRuns()).filter((run) => run.slotId === result.slotId).length, 1);
+        assert.ok(!events.some((ev) => ev.eventType === 'SlotHotSwapped'));
+      });
+    }
+
+    const fallback = await store.createBot({
+      id: 'config-fallback', name: 'Config Fallback', agent: 'pi', permissionMode: 'full', routingPrompt: 'Fallback',
+    });
+    const primary = await store.createBot({
+      id: 'config-primary', name: 'Config Primary', agent: 'codex', permissionMode: 'full',
+      routingPrompt: 'Worker', fallbackBotIds: [fallback.id],
+    });
+    const { result } = await router.dispatchBot({
+      botId: primary.id, task: `FAIL_CONFIGURATION:${missingModel}`, cwd: workspaceDir, waitMs: 10_000,
+    });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.botId, fallback.id);
+    assert.equal(result.slotEpoch, 2);
+    assert.ok(result.recoveredFromRunId);
+    const events = router.getCoordinatorEvents(result.rootRunId ?? result.runId).events;
+    assert.ok(events.some((ev) => ev.eventType === 'SlotAttemptFailed' && ev.summary.includes(missingModel)));
+    assert.ok(events.some((ev) => ev.eventType === 'SlotHotSwapped'));
+  });
+
+  it('settles antigravity headless exit zero as denied on dispatch and hot-swap', { timeout: 15000 }, async (t) => {
+    const { dataDir, workspaceDir, binDir } = await makeTempFixture(t);
+    const diagnostic = 'jetski: no output produced — a tool required the "mcp" permission that headless mode cannot prompt for, so it was auto-denied';
+    await writeFile(path.join(binDir, 'agy'), `#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"status":"SUCCESS","response":"Partial response"}}'
+printf '%s\\n' '${diagnostic}' >&2
+exit 0
+`, { mode: 0o755 });
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+    t.after(() => { process.env.PATH = prevPath; });
+
+    const store = new BotStore({ dataDir });
+    const daemon = new ZerogrokdClient({ binaryPath: RELEASE_BIN, dataDir });
+    const router = new BotRouter({ store, registry: createDefaultAdapterRegistry(), zerogrokd: daemon });
+    t.after(() => router.shutdownAsync());
+    const bot = await store.createBot({
+      id: 'headless-denial', name: 'Headless Denial', agent: 'antigravity', permissionMode: 'agent', routingPrompt: 'Worker',
+    });
+    const { result } = await router.dispatchBot({ botId: bot.id, task: 'Run a tool', cwd: workspaceDir, waitMs: 5_000 });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.status, 'denied');
+    assert.ok(result.error?.includes(diagnostic));
+    assert.equal(result.slotEpoch, 1);
+    assert.equal((await store.listRuns()).filter((run) => run.slotId === result.slotId).length, 1);
+    const rootRunId = result.rootRunId ?? result.runId;
+    const initialEvents = router.getCoordinatorEvents(rootRunId).events;
+    assert.ok(initialEvents.some((ev) => ev.eventType === 'SlotAttemptFailed' && ev.summary.includes(diagnostic)));
+    assert.ok(!initialEvents.some((ev) => ev.eventType === 'DeliverableReady' || ev.eventType === 'SlotHotSwapped'));
+
+    const swap = await router.hotSwapSlot({ runId: result.runId, waitMs: 5_000 });
+    assert.equal(swap.epoch, 2);
+    assert.equal(swap.status, 'denied');
+    const swapped = await store.getRun(swap.newRunId);
+    assert.equal(swapped?.exitCode, 0);
+    assert.ok(swapped?.error?.includes(diagnostic));
+    const { runs } = await daemon.inspectDag(rootRunId);
+    const { events } = await daemon.waitForEvents({ rootRunId, waitMs: 0 });
+    assert.equal(runs.find((run) => run.epoch === 2)?.status, 'denied');
+    assert.equal(events.filter((ev) => ev.eventType === 'SlotAttemptFailed').length, 2);
+    assert.ok(!events.some((ev) => ev.eventType === 'DeliverableReady'));
+    assert.equal(runs.length, 2, 'denied attempts must not be retried automatically');
+  });
+
   it('blocks auto-recovery on permission escalation or disallowed peer fallback', { timeout: 25000 }, async (t) => {
     const { dataDir, workspaceDir, binDir } = await makeTempFixture(t);
     await writeMockCodexBinary(binDir);
@@ -841,7 +938,8 @@ if (prompt.includes('HOLD_FOR_EP3')) {
 
     const store = new BotStore({ dataDir });
     const registry = createDefaultAdapterRegistry();
-    const router = new BotRouter({ store, registry, zerogrokdBin: RELEASE_BIN });
+    const daemon = new ZerogrokdClient({ binaryPath: RELEASE_BIN, dataDir });
+    const router = new BotRouter({ store, registry, zerogrokd: daemon });
     t.after(() => router.shutdownAsync());
 
     await store.createBot({
@@ -872,7 +970,7 @@ if (prompt.includes('HOLD_FOR_EP3')) {
       name: 'Agy Ep3',
       agent: 'antigravity',
       model: 'gemini-4-neon-high',
-      permissionMode: 'full',
+      permissionMode: 'agent',
       allowedPeerIds: ['peer-helper'],
       routingPrompt: 'Agy final worker',
     });
@@ -924,6 +1022,9 @@ if (prompt.includes('HOLD_FOR_EP3')) {
     });
     assert.equal(swap3.epoch, 3);
     assert.equal(swap3.status, 'completed');
+    const dag = await daemon.inspectDag(ep1.result.rootRunId ?? ep1.result.runId);
+    const swappedRun = dag.runs.find((run) => run.slotId === ep1.result.slotId && run.epoch === 3);
+    assert.deepEqual([swappedRun?.agent, swappedRun?.permissionMode], ['antigravity', 'agent']);
 
     const ep2Captured = JSON.parse(await readFile(path.join(dataDir, 'agy-agy-ep2.json'), 'utf8')) as {
       prompt: string;

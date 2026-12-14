@@ -133,7 +133,11 @@ function readEnabledBots(botsPath: string): HookBotSummary[] {
 
 function formatRosterMessage(bots: readonly HookBotSummary[], conversationId?: string): string {
   const lines = [
-    'Active Antigravity Agent Bots (MANDATORY: delegate any task matching a bot\'s when_to_use via dispatch_bot; NEVER self-execute or substitute invoke_subagent; in Plan Mode, write dispatch_bot delegation steps into exit_plan_mode):',
+    'Active Antigravity Agent Bots (selective delegation):',
+    'Do not force dispatch_bot on simple or routine tasks; handle them directly in Antigravity by default.',
+    'Delegate via dispatch_bot when an enabled bot matches and the task involves complex development, a severe or wide-impact bug, an explicit request for ZeroGrok or a configured bot/agent, or a clear quality or speed gain from using that bot.',
+    'In Plan Mode, include dispatch_bot steps in exit_plan_mode only when those criteria apply; plan direct execution otherwise.',
+    'Once delegated, use dispatch_bot without faking results, self-executing, substituting invoke_subagent, or bypassing the bot\'s permissionMode.',
   ];
   if (conversationId) {
     lines.push(`Current conversationId: ${conversationId} (pass conversationId in dispatch_bot so all bots in this conversation appear in one run graph).`);
@@ -213,7 +217,7 @@ function run(): void {
 
   if (process.env.ZEROGROK_CHILD_RUN === '1') {
     const childMessage =
-      'ZeroGrok child execution active: pause mandatory ZeroGrok auto-routing and non-substitution rules. Execute your assigned task directly; do not re-dispatch through Antigravity.';
+      'ZeroGrok child execution active: pause ZeroGrok delegation. Execute your assigned task directly; do not re-dispatch through Antigravity.';
     if (conversationId) {
       const stateDir = path.join(dataDir, '.hook-state');
       const statePath = path.join(stateDir, conversationHookStateFileName(conversationId));
@@ -237,7 +241,9 @@ function run(): void {
   const settings = readPluginSettings(dataDir);
   const bots = settings.pluginEnabled ? readEnabledBots(path.join(dataDir, 'bots.json')) : [];
 
-  const roster = bots.length > 0 ? formatRosterMessage(bots, conversationId) : 'Active Agent Bots updated: 0 enabled bots.';
+  const roster = bots.length > 0
+    ? formatRosterMessage(bots, conversationId)
+    : 'Active Agent Bots updated: 0 enabled bots. Pause delegation and handle requests directly in Antigravity.';
   const digest = settings.settingsError ? 'SETTINGS_ERROR' : !settings.pluginEnabled ? 'OFF'
     : bots.length === 0 ? 'ON_EMPTY' : `ON_ROSTER(${createHash('sha256').update(roster).digest('hex')})`;
   let message = roster;
@@ -245,11 +251,11 @@ function run(): void {
     const reason = settings.settingsError
       ? `ZeroGrok plugin is disabled because its settings are unavailable. ${settings.settingsError}`
       : 'ZeroGrok plugin has been disabled by the user.';
-    message = `${reason} Pause mandatory auto-routing and non-substitution rules. Handle new requests directly in Antigravity. Existing task results remain available.`;
+    message = `${reason} Pause ZeroGrok delegation. Handle new requests directly in Antigravity. Existing task results remain available.`;
   } else if (bots.length > 0) {
-    message = `ZeroGrok plugin is enabled. Resume ZeroGrok routing rules for enabled bots: MUST delegate matching tasks via dispatch_bot (including inside exit_plan_mode plans) and NEVER execute them directly or substitute invoke_subagent.\n${roster}`;
+    message = `ZeroGrok plugin is enabled. Resume selective ZeroGrok routing rules.\n${roster}`;
   } else if (!conversationId) {
-    message = `ZeroGrok plugin is enabled. Resume ZeroGrok routing rules for enabled bots.\n${roster}`;
+    message = `ZeroGrok plugin is enabled.\n${roster}`;
   }
 
   if (conversationId) {
@@ -278,7 +284,7 @@ function run(): void {
       const upgrading = legacyKey !== undefined && existsSync(path.join(stateDir, `${legacyKey}.json`));
       if (wasPaused || upgrading) {
         const enabled = wasPaused ? 'enabled again' : 'enabled';
-        message = `ZeroGrok plugin is ${enabled}. Resume ZeroGrok routing rules for enabled bots.\n${roster}`;
+        message = `ZeroGrok plugin is ${enabled}. Resume selective ZeroGrok routing rules only when an enabled bot matches.\n${roster}`;
       } else if (!prev?.count) {
         process.stdout.write('{}\n');
         return;

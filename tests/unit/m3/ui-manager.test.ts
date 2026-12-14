@@ -364,6 +364,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
         },
       };
       const mounted = await mountManagerApp(root as unknown as HTMLElement, bridge, {
+        initialView: 'bots',
         initialLocale: missingPluginSwitch ? 'zh' : 'en',
       });
       if (startsLegacy) {
@@ -451,7 +452,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       },
     };
 
-    await mountManagerApp(root as unknown as HTMLElement, bridge);
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots' });
     assert.ok(warning());
     const legacyControls = ['reload', 'toggle-plugin', 'toggle-all-bots'];
     for (const action of legacyControls) assert.equal(control(action).disabled, true, action);
@@ -542,7 +543,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
         assert.fail(`Unexpected MCP call ${name}`);
       },
     };
-    const mounting = mountManagerApp(root as unknown as HTMLElement, bridge, { initialLocale: 'en' });
+    const mounting = mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'en' });
     await flushMicrotasks();
     assert.equal(controls('toggle-plugin').disabled, true);
     controls('toggle-plugin').click();
@@ -726,7 +727,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     assert.equal(Object.keys(PERMISSION_DESCRIPTIONS).length, 5);
   });
 
-  it('opens Live from the host and polls an independent history while preserving selection', async (t) => {
+  it('defaults to Live, reopens it from the host, and polls independent history while preserving selection', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
     const root = new FakeElement('main', new FakeDocument());
@@ -768,7 +769,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     const manager = await mountManagerApp(root as unknown as HTMLElement, bridge, { initialLocale: 'en' });
     const tabs = root.findAll((node) => node.getAttribute('data-tab') !== null);
     assert.deepEqual(tabs.map((node) => node.getAttribute('data-tab')), ['live', 'bots', 'health', 'runs']);
-    assert.equal(tabs[1].getAttribute('aria-selected'), 'true');
+    assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
     manager.setView('runs');
     const filter = root.findOne((node) => node.getAttribute('name') === 'runsBotFilter')!;
     filter.value = 'web';
@@ -1182,7 +1183,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const doc = new FakeDocument();
     const root = doc.createElement('div');
-    await mountManagerApp(root as unknown as HTMLElement, bridge);
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots' });
 
     assert.equal(handlersAtConnect, true, 'Handlers must be registered before connect()');
     assert.ok(maxInFlight <= 2, `Expected <=2 concurrent tool calls, saw ${maxInFlight}`);
@@ -1417,7 +1418,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const doc = new FakeDocument();
     const root = doc.createElement('div');
-    await mountManagerApp(root as unknown as HTMLElement, bridge);
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots' });
 
     root.findOne((e) => e.getAttribute('data-action') === 'new-bot')?.click();
     const form = root.findOne((e) => e.getAttribute('data-role') === 'bot-form')!;
@@ -1637,12 +1638,11 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     vm.runInNewContext(scriptMatch[1], sandbox);
 
+    await waitFor(() => sentMethods.includes('ui/initialize') && runsFetchCount >= 1, 'built bundle initialized');
+    appRoot.querySelector('[data-tab="bots"]')!.click();
     await waitFor(
-      () =>
-        sentMethods.includes('ui/initialize') &&
-        appRoot.findAll((e) => e.className.includes('bot-card')).length === 1 &&
-        runsFetchCount >= 1,
-      'built bundle initialized and rendered bot card',
+      () => appRoot.findAll((e) => e.className.includes('bot-card')).length === 1,
+      'built bundle rendered bot card',
     );
 
     // XSS payloads must render only as text nodes, never raw <img> or <script> DOM elements
@@ -1798,7 +1798,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const doc = new FakeDocument();
     const root1 = doc.createElement('div');
-    const ctrl1 = await mountManagerApp(root1 as unknown as HTMLElement, bridge);
+    const ctrl1 = await mountManagerApp(root1 as unknown as HTMLElement, bridge, { initialView: 'bots' });
 
     // Auto-selects Chinese from hostContext.locale = 'zh-CN' when server has no saved locale
     assert.equal(ctrl1.getLocale(), 'zh');
@@ -1850,7 +1850,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       },
     };
     const root2 = doc.createElement('div');
-    const ctrl2 = await mountManagerApp(root2 as unknown as HTMLElement, enHostBridge);
+    const ctrl2 = await mountManagerApp(root2 as unknown as HTMLElement, enHostBridge, { initialView: 'bots' });
     assert.equal(ctrl2.getLocale(), 'zh');
     assert.ok(root2.textContent.includes('ZeroGrok'));
     assert.ok(root2.textContent.includes('Bot 列表'));
@@ -2047,7 +2047,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const doc = new FakeDocument();
     const root = doc.createElement('div');
-    await mountManagerApp(root as unknown as HTMLElement, bridge);
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots' });
 
     const pickModelFromSearch = (query: string, valueToPick: string) => {
       root.findOne((e) => e.getAttribute('data-action') === 'toggle-model-picker')?.click();
@@ -2254,7 +2254,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const doc = new FakeDocument();
     const root = doc.createElement('div');
-    await mountManagerApp(root as unknown as HTMLElement, bridge);
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots' });
 
     root.findOne((e) => e.getAttribute('data-action') === 'new-bot')?.click();
     await waitFor(
@@ -2400,7 +2400,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const doc = new FakeDocument();
     const root = doc.createElement('div');
-    await mountManagerApp(root as unknown as HTMLElement, bridge);
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots' });
 
     root.findOne((e) => e.getAttribute('data-action') === 'test-bot' && e.getAttribute('data-bot-id') === 'web-bot')?.click();
     const testForm = root.findOne((e) => e.getAttribute('data-role') === 'test-form')!;
@@ -2525,7 +2525,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       },
     };
 
-    const manager = await mountManagerApp(root as unknown as HTMLElement, bridge, { initialLocale: 'zh' });
+    const manager = await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
     await settle();
 
     // 1. Topbar omits new-bot while empty-state Bots toolbar still provides [data-action="new-bot"]
@@ -3237,7 +3237,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       },
     };
 
-    const mounted = await mountManagerApp(root as unknown as HTMLElement, bridge, { initialLocale: 'zh' });
+    const mounted = await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
 
     // 1. Opening Edit Bot opens <dialog> inside .modal-host, never inside .view-section
     const editBtn = root.querySelector('[data-action="edit-bot"][data-bot-id="web"]')!;
@@ -3712,7 +3712,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const doc = new FakeDocument();
     const root = doc.createElement('div');
-    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialLocale: 'zh' });
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots', initialLocale: 'zh' });
 
     // 1. Open Create Bot (defaults to pi): first fetch fails, does not lock cache so reopening retries automatically
     root.findOne((e) => e.getAttribute('data-action') === 'new-bot')?.click();
@@ -4262,7 +4262,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const doc = new FakeDocument();
     const root = doc.createElement('div');
-    await mountManagerApp(root as unknown as HTMLElement, bridge);
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots' });
 
     // 1. Switch to Live view mid-poll -> Quick Test poll completion must not rebuild live-panel DOM
     root.findOne((e) => e.getAttribute('data-action') === 'test-bot' && e.getAttribute('data-bot-id') === 'web-bot')?.click();
@@ -4352,7 +4352,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const doc = new FakeDocument();
     const root = doc.createElement('div');
-    await mountManagerApp(root as unknown as HTMLElement, bridge);
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'bots' });
 
     // Enable mock timers before triggering the toast banner so its 4s auto-dismiss timer is mocked
     t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -5304,6 +5304,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       async callServerTool({ name, arguments: args = {} }) {
         toolCalls.push({ name, args });
         if (name === 'bots_list') return jsonRes({ bots, pluginEnabled, buildId: 'b1', uiBuildId: 'u1' });
+        if (name === 'bots_set_locale') return jsonRes({ locale: args.locale });
         if (name === 'bots_check_health') return jsonRes({ statuses: [] });
         if (name === 'bots_run_events') return jsonRes({ streams: [] });
         if (name === 'bots_cancel_run') {
@@ -5361,7 +5362,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
 
     const doc = new FakeDocument();
     const root = doc.createElement('div');
-    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+    const manager = await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
     try {
       await settle();
       // Select TodoNotch project explicitly
@@ -5371,6 +5372,7 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       // 1. Single-project view shows tree strip with title-only pills (or short ID fallback)
       const strip = root.findOne((e) => e.getAttribute('data-role') === 'project-tree-strip');
       assert.ok(strip, 'tree strip should render when project has >1 trees');
+      assert.equal(strip.querySelector('.flow-tree-strip-label')?.textContent, '对话');
       const livePill = root.findOne((e) => e.getAttribute('data-live-focus') === 'tree-pill:run-adv-live')!;
       const errPill = root.findOne((e) => e.getAttribute('data-live-focus') === 'tree-pill:run-cr-err')!;
       assert.ok(livePill && errPill);
@@ -5452,6 +5454,9 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       root.findOne((e) => e.getAttribute('data-action') === 'cancel-active-tree')?.click();
       await settle();
       assert.ok(toolCalls.some((c) => c.name === 'bots_cancel_run' && c.args.runId === 'run-adv-live' && c.args.cascade === true));
+
+      await manager.setLocale('en');
+      assert.equal(root.querySelector('.flow-tree-strip-label')?.textContent, 'Conversations');
 
       // 2. Disable ZeroGrok while other project still has 1 running task -> shows confirmation bar
       root.findOne((e) => e.getAttribute('data-action') === 'toggle-plugin')?.click();
@@ -6713,6 +6718,19 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       pushHostChange('conv-alpha');
       await settle();
       assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-alpha-1'), 'reload resets seq so conv-alpha jumps immediately');
+      t.mock.timers.tick(60);
+      await settle();
+
+      root.querySelector('[data-live-focus="/Users/example/projects/Beta"]')?.click();
+      await settle();
+      const betaPill = root.querySelector('[data-live-focus="tree-pill:conv:conv-beta"]');
+      assert.ok(betaPill);
+      betaPill.click();
+      await settle();
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-beta-1'), 'manual pill selection overrides the active host conversation');
+      pushHostChange('conv-alpha');
+      await settle();
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-alpha-1'), 'new seq for the same host conversation re-focuses Live');
       t.mock.timers.tick(60);
       await settle();
     } finally {

@@ -1095,7 +1095,7 @@ export async function mountManagerApp(
   const initialTheme: UiTheme = options.initialTheme ?? 'system';
 
   const state: ManagerState = {
-    view: options.initialView ?? 'bots',
+    view: options.initialView ?? 'live',
     locale: initialLocale,
     localePinned: Boolean(options.initialLocale),
     userLocaleSet: false,
@@ -11347,7 +11347,7 @@ function autoBoot(): void {
   }
 
   const isStandaloneWindow = typeof window.parent !== 'undefined' && window.parent === window;
-  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.7' }, {});
+  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.8' }, {});
   void mountManagerApp(root, app, { standalone: isStandaloneWindow });
 }
 

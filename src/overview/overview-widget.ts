@@ -920,13 +920,22 @@ export function mountZeroGrokOverview(options: ZeroGrokOverviewMountOptions = {}
   const onVisibilityChange = () => {
     if (!(doc as { hidden?: boolean }).hidden) syncConversation(true);
   };
-  const onDocumentClick = (event: Event) => {
+  const onDocumentClick = (event: MouseEvent) => {
     if (disposed) return;
     const target = event.target as Element | null;
-    if (!target || !isMainConversationStopButton(target, doc)) return;
-    const convId = extractConversationIdFromPathname(win.location?.pathname ?? '') || currentConversationId;
-    if (convId) {
-      emitConversationStop(convId, 'stop_button');
+    if (!target) return;
+    if (isMainConversationStopButton(target, doc)) {
+      const convId = extractConversationIdFromPathname(win.location?.pathname ?? '') || currentConversationId;
+      if (convId) emitConversationStop(convId, 'stop_button');
+      return;
+    }
+    const { metaKey, ctrlKey, shiftKey, altKey, button } = event;
+    if (metaKey || ctrlKey || shiftKey || altKey || (typeof button === 'number' && button !== 0)) return;
+    const link = target.closest?.('a[href^="/c/"]');
+    if (!link || link.closest(`[${ROOT_ATTR}]`)) return;
+    const clickedId = extractConversationIdFromPathname(link.getAttribute('href') ?? '');
+    if (clickedId && isSafeConversationId(clickedId) && clickedId === currentConversationId) {
+      notifyHost({ type: 'conversation', conversationId: clickedId, force: true });
     }
   };
   if (typeof win.addEventListener === 'function') {

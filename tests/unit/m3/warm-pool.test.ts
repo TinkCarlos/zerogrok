@@ -107,8 +107,9 @@ process.stdin.on('data', (chunk) => {
 
   it('reuses pi --mode rpc across turns and supports abort + disposeAll', async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'zg-warm-pi-'));
+    const mockPi = path.join(tmpDir, 'mock-pi.mjs');
+    const pool = new WarmRpcPool({ piCmd: mockPi, piIdleTtlMs: 60_000 });
     try {
-      const mockPi = path.join(tmpDir, 'mock-pi.mjs');
       await writeFile(
         mockPi,
         `#!/usr/bin/env node
@@ -127,7 +128,7 @@ process.stdin.on('data', (chunk) => {
       count += 1;
       process.stdout.write(JSON.stringify({ id: msg.id, type: 'response', command: 'prompt', success: true }) + '\\n');
       if (msg.message.includes('HANG')) return;
-      process.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'pi-turn-' + count }] } }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'pi-turn-' + count }] }, args: process.argv.slice(2) }) + '\\n');
       process.stdout.write(JSON.stringify({ type: 'agent_end' }) + '\\n');
     } else if (msg.type === 'abort') {
       process.stdout.write(JSON.stringify({ id: msg.id, type: 'response', command: 'abort', success: true }) + '\\n');
@@ -138,12 +139,13 @@ process.stdin.on('data', (chunk) => {
       );
       await chmod(mockPi, 0o755);
 
-      const pool = new WarmRpcPool({ piCmd: mockPi, piIdleTtlMs: 60_000 });
       const bot = makeBot('pi', { permissionMode: 'agent' });
 
       const r1 = await pool.executeTurn(bot, { task: 'First', cwd: tmpDir });
       assert.equal(r1?.exitCode, 0);
       assert.ok(r1?.stdout.includes('pi-turn-1'));
+      assert.match(r1.stdout, /"--no-approve"/);
+      assert.doesNotMatch(r1.stdout, /"--no-extensions"/);
 
       const r2 = await pool.executeTurn(bot, { task: 'Second', cwd: tmpDir });
       assert.equal(r2?.exitCode, 0);
@@ -156,8 +158,8 @@ process.stdin.on('data', (chunk) => {
       const r3 = await p3;
       assert.equal(r3?.exitCode, null);
       assert.equal(pool.size(), 0);
-      pool.disposeAll();
     } finally {
+      pool.disposeAll();
       await rm(tmpDir, { recursive: true, force: true });
     }
   });

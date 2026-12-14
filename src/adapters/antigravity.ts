@@ -93,7 +93,7 @@ const AGY_NON_FULL_BLOCKED_FLAGS = new Set([
 const AGY_FULL_BLOCKED_FLAGS = new Set(AGY_COMMON_BLOCKED_FLAGS);
 
 const AGY_DENIAL_PATTERN =
-  /permission check failed|user denied permission|was auto-denied|headless mode cannot prompt|permission denied|approval required|action (?:blocked|denied|rejected)/i;
+  /permission check failed|user denied permission|was auto-denied|headless mode cannot prompt|permission denied|approval required|action (?:blocked|denied|rejected)|jetski:\s*no output produced/i;
 
 const AGY_AUTH_ERROR_PATTERN =
   /not logged in|unauthenticated|login required|authentication required|run .*login|auth failed|no credentials|invalid api key/i;
@@ -111,6 +111,7 @@ const AGY_CAPABILITIES = buildCapabilities({
 });
 
 const AGY_PLAN_READONLY_ALLOW_RULES = [
+  'read_file(*)',
   'command(git status)',
   'command(git diff)',
   'command(git log)',
@@ -144,6 +145,9 @@ const AGY_PLAN_READONLY_ALLOW_RULES = [
   'command(true)',
   'mcp(agy-dart_fast/batch_search)',
   'mcp(agy-dart_fast/read_slices)',
+  'mcp(agy-fast_fast/batch_search)',
+  'mcp(agy-fast_fast/read_slices)',
+  'mcp(agy-fast_fast/quick_outline)',
   'mcp(agy-dart_context/ctx_search)',
   'mcp(agy-dart_context/ctx_stats)',
   'mcp(agy-dart_context/ctx_doctor)',
@@ -170,6 +174,8 @@ const AGY_PLAN_DENY_RULES = [
   'command(git push)',
   'mcp(agy-dart_fast/apply_edits)',
   'mcp(agy-dart_fast/run_checks)',
+  'mcp(agy-fast_fast/apply_edits)',
+  'mcp(agy-fast_fast/run_checks)',
   'mcp(agy-dart_context/ctx_execute)',
   'mcp(agy-dart_context/ctx_batch)',
   'mcp(agy-dart_context/ctx_index)',
@@ -680,9 +686,8 @@ export const antigravityAdapter: AgentAdapter = {
     const hasError = res.exitCode !== 0 || hasResultError || errorDetails.length > 0;
     const isDenied =
       deniedActions.length > 0 ||
-      (isGuardedMode &&
-        !recoveredPlanArtifactDenial &&
-        hasError &&
+      (!recoveredPlanArtifactDenial &&
+        ((isGuardedMode && hasError) || (!resultText?.trim() && (hasError || AGY_DENIAL_PATTERN.test(res.stderr)))) &&
         AGY_DENIAL_PATTERN.test(combinedFailureText));
 
     const status = resolveExecuteStatus({

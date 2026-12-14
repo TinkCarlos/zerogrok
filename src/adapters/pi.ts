@@ -414,12 +414,13 @@ function buildPiInvocationInternal(
   let modePreamble: string | undefined;
   let enforcementNote: string;
 
+  // --no-approve blocks project-local .pi files without disabling user-global providers.
   switch (bot.permissionMode) {
     case 'chat':
-      args.push('--no-tools', '--no-mcp', '--no-approve', '--no-extensions', '-e', guardPath);
+      args.push('--no-tools', '--no-mcp', '--no-approve', '-e', guardPath);
       env = { ...env, PI_BOT_PERMISSION_MODE: 'chat' };
       modePreamble = 'Chat mode: pure conversation / Q&A only. Do not modify files or invoke any tools.';
-      enforcementNote = 'pi:chat (--no-tools --no-mcp --no-approve --no-extensions + pi-ask-guard)';
+      enforcementNote = 'pi:chat (--no-tools --no-mcp --no-approve + pi-ask-guard)';
       break;
     case 'plan':
       if (bridge && bridgePath) {
@@ -427,7 +428,6 @@ function buildPiInvocationInternal(
           '--tools',
           'read,grep,find,ls,mcp__zerogrok__*',
           '--no-approve',
-          '--no-extensions',
           '-e',
           guardPath,
           '-e',
@@ -443,11 +443,11 @@ function buildPiInvocationInternal(
           ZEROGROK_BRIDGE_TOKEN: bridge.token,
           ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
         };
-        enforcementNote = 'pi:plan (--tools read,grep,find,ls,mcp__zerogrok__* --no-approve --no-extensions + pi-ask-guard + zerogrok-mcp)';
+        enforcementNote = 'pi:plan (--tools read,grep,find,ls,mcp__zerogrok__* --no-approve + pi-ask-guard + zerogrok-mcp)';
       } else {
-        args.push('--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve', '--no-extensions', '-e', guardPath);
+        args.push('--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve', '-e', guardPath);
         env = { ...env, PI_BOT_PERMISSION_MODE: 'plan' };
-        enforcementNote = 'pi:plan (--tools read,grep,find,ls --no-mcp --no-approve --no-extensions + pi-ask-guard)';
+        enforcementNote = 'pi:plan (--tools read,grep,find,ls --no-mcp --no-approve + pi-ask-guard)';
       }
       modePreamble =
         'Plan mode: read-only exploration and planning only. Do not edit files or execute mutating commands.';
@@ -458,7 +458,6 @@ function buildPiInvocationInternal(
           '--tools',
           'read,bash,edit,write,grep,find,ls,mcp__zerogrok__*',
           '--no-approve',
-          '--no-extensions',
           '-e',
           guardPath,
           '-e',
@@ -474,19 +473,11 @@ function buildPiInvocationInternal(
           ZEROGROK_BRIDGE_TOKEN: bridge.token,
           ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
         };
-        enforcementNote = 'pi:ask (--no-approve --no-extensions + pi-ask-guard fail-closed + zerogrok-mcp)';
+        enforcementNote = 'pi:ask (--no-approve + pi-ask-guard fail-closed + zerogrok-mcp)';
       } else {
-        args.push(
-          '--tools',
-          'read,bash,edit,write,grep,find,ls',
-          '--no-mcp',
-          '--no-approve',
-          '--no-extensions',
-          '-e',
-          guardPath,
-        );
+        args.push('--tools', 'read,bash,edit,write,grep,find,ls', '--no-mcp', '--no-approve', '-e', guardPath);
         env = { ...env, PI_BOT_PERMISSION_MODE: 'ask' };
-        enforcementNote = 'pi:ask (--no-mcp --no-approve --no-extensions + pi-ask-guard fail-closed)';
+        enforcementNote = 'pi:ask (--no-mcp --no-approve + pi-ask-guard fail-closed)';
       }
       modePreamble =
         'Ask mode: read-only tools are permitted, but any file edit, write, or shell command requires explicit user approval.';
@@ -497,7 +488,6 @@ function buildPiInvocationInternal(
           '--tools',
           'read,bash,edit,write,grep,find,ls,mcp__zerogrok__*',
           '--no-approve',
-          '--no-extensions',
           '-e',
           bridgePath,
         );
@@ -507,10 +497,10 @@ function buildPiInvocationInternal(
           ZEROGROK_BRIDGE_TOKEN: bridge.token,
           ZEROGROK_BRIDGE_TIMEOUT_SEC: String(bridge.timeoutSec),
         };
-        enforcementNote = 'pi:agent (--tools read,bash,edit,write,grep,find,ls,mcp__zerogrok__* --no-approve --no-extensions + zerogrok-mcp)';
+        enforcementNote = 'pi:agent (--tools read,bash,edit,write,grep,find,ls,mcp__zerogrok__* --no-approve + zerogrok-mcp)';
       } else {
-        args.push('--tools', 'read,bash,edit,write,grep,find,ls', '--no-approve', '--no-extensions');
-        enforcementNote = 'pi:agent (--tools read,bash,edit,write,grep,find,ls --no-approve --no-extensions)';
+        args.push('--tools', 'read,bash,edit,write,grep,find,ls', '--no-approve');
+        enforcementNote = 'pi:agent (--tools read,bash,edit,write,grep,find,ls --no-approve)';
       }
       break;
     case 'full':

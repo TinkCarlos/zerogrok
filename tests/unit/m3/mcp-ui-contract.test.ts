@@ -348,10 +348,10 @@ describe('M3 MCP UI Resource, Symlink Resolution & Run Payload Cap', () => {
 
       const opened = await client.callTool({ name: 'open_bot_manager', arguments: {} });
       assert.equal(opened.isError, undefined);
-      assert.equal((opened.structuredContent as { view: string }).view, 'bots');
-      const live = await client.callTool({ name: 'open_bot_manager', arguments: { view: 'live' } });
-      assert.equal(live.isError, undefined);
-      assert.equal((live.structuredContent as { view: string }).view, 'live');
+      assert.equal((opened.structuredContent as { view: string }).view, 'live');
+      const bots = await client.callTool({ name: 'open_bot_manager', arguments: { view: 'bots' } });
+      assert.equal(bots.isError, undefined);
+      assert.equal((bots.structuredContent as { view: string }).view, 'bots');
     } finally {
       await client.close();
     }
