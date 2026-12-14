@@ -11445,7 +11445,7 @@ function autoBoot(): void {
   }
 
   const isStandaloneWindow = typeof window.parent !== 'undefined' && window.parent === window;
-  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.8' }, {});
+  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.9' }, {});
   void mountManagerApp(root, app, { standalone: isStandaloneWindow });
 }
 

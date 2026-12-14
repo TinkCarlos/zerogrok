@@ -206,7 +206,7 @@ export function createBotRuntime(options: RuntimeOptions) {
   const router = new BotRouter({ store, registry, runner: options.runner, conversationIndex });
   const server = new McpServer({
     name: 'zerogrok',
-    version: '0.1.8',
+    version: '0.1.9',
   });
 
   // Keep the SDK's tool validation and MCP App metadata while letting stdio own the connection.
