@@ -11227,18 +11227,27 @@ export async function mountManagerApp(
     typeof window.innerHeight === 'number' &&
     (window.innerWidth === 0 || window.innerHeight === 0);
   let wasViewportZeroSized = isViewportZeroSized();
+  let wasIntersectionHidden = false;
+  let viewportVisibilityObserver: IntersectionObserver | null = null;
+
+  const triggerViewportReveal = (refit: boolean): void => {
+    if ((doc as { hidden?: boolean }).hidden) return;
+    if (refit) fitMountedFlow();
+    if (state.connected && state.view === 'live') {
+      void refreshLive();
+    }
+    void syncRosterOnForeground();
+  };
 
   const onWindowResize = (): void => {
     if (tornDown) return;
     fitMountedFlow();
     const nowZeroSized = isViewportZeroSized();
-    if (wasViewportZeroSized && !nowZeroSized && !(doc as { hidden?: boolean }).hidden) {
-      if (state.connected && state.view === 'live') {
-        void refreshLive();
-      }
-      void syncRosterOnForeground();
-    }
+    const wasHidden = wasViewportZeroSized || wasIntersectionHidden;
     wasViewportZeroSized = nowZeroSized;
+    if (wasHidden && !nowZeroSized && !wasIntersectionHidden) {
+      triggerViewportReveal(false);
+    }
   };
 
   function attachDocListeners(): void {
@@ -11254,6 +11263,27 @@ export async function mountManagerApp(
       window.addEventListener('resize', onWindowResize);
       window.addEventListener('focus', onWindowFocus);
       window.addEventListener('blur', onWindowBlur);
+    }
+    if (typeof IntersectionObserver === 'function') {
+      viewportVisibilityObserver?.disconnect();
+      const target = (doc as { documentElement?: Element | null }).documentElement ?? root;
+      if (target) {
+        viewportVisibilityObserver = new IntersectionObserver((entries) => {
+          if (tornDown || !entries.length) return;
+          let sawHidden = wasViewportZeroSized || wasIntersectionHidden;
+          for (const entry of entries) {
+            if (!entry.isIntersecting) sawHidden = true;
+          }
+          const nowIntersectionHidden = !entries[entries.length - 1].isIntersecting;
+          const nowZeroSized = isViewportZeroSized();
+          wasIntersectionHidden = nowIntersectionHidden;
+          wasViewportZeroSized = nowZeroSized;
+          if (sawHidden && !nowIntersectionHidden && !nowZeroSized) {
+            triggerViewportReveal(true);
+          }
+        });
+        viewportVisibilityObserver.observe(target);
+      }
     }
   }
 
@@ -11271,6 +11301,8 @@ export async function mountManagerApp(
       window.removeEventListener('focus', onWindowFocus);
       window.removeEventListener('blur', onWindowBlur);
     }
+    viewportVisibilityObserver?.disconnect();
+    viewportVisibilityObserver = null;
   }
 
   function disposeInstance(): void {

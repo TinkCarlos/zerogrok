@@ -9729,4 +9729,219 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
       }
     }
   });
+
+  it('refreshes live host focus and syncs roster when a display:none iframe becomes visible via IntersectionObserver', async () => {
+    const settle = async () => {
+      for (let i = 0; i < 10; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    const windowListeners = new Map<string, Set<() => void>>();
+    const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const hadIO = Object.prototype.hasOwnProperty.call(globalThis, 'IntersectionObserver');
+    const prevIO = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
+
+    const mockWin = {
+      innerWidth: 1232,
+      innerHeight: 1392,
+      addEventListener: (type: string, cb: () => void) => {
+        const set = windowListeners.get(type) ?? new Set();
+        set.add(cb);
+        windowListeners.set(type, set);
+      },
+      removeEventListener: (type: string, cb: () => void) => {
+        windowListeners.get(type)?.delete(cb);
+      },
+    };
+    const ioCallbacks: Array<(entries: Array<{ isIntersecting: boolean }>) => void> = [];
+    let observedTarget: unknown = null;
+    let disconnectedCount = 0;
+    class MockIntersectionObserver {
+      constructor(cb: (entries: Array<{ isIntersecting: boolean }>) => void) {
+        ioCallbacks.push(cb);
+      }
+      observe(target: unknown) {
+        observedTarget = target;
+      }
+      disconnect() {
+        disconnectedCount += 1;
+      }
+    }
+    const emitIntersectionBatch = (states: boolean[]) => {
+      const entries = states.map((isIntersecting) => ({ isIntersecting }));
+      for (const cb of ioCallbacks) cb(entries);
+    };
+    const emitIntersection = (isIntersecting: boolean) => emitIntersectionBatch([isIntersecting]);
+
+    const projectA = '/Users/example/projects/Alpha';
+    const projectB = '/Users/example/projects/Beta';
+    const runA: BotRunRecord = {
+      runId: 'run-io-a',
+      rootRunId: 'run-io-a',
+      conversationId: 'conv-io-a',
+      botId: 'b-a',
+      botName: 'Alpha Bot',
+      agent: 'pi',
+      permissionMode: 'full',
+      cwd: projectA,
+      projectId: projectA,
+      task: 'Alpha task',
+      status: 'completed',
+      exitCode: 0,
+      output: '',
+      commandPreview: 'pi',
+      startedAt: '2026-12-02T10:00:00.000Z',
+    };
+    const runB: BotRunRecord = {
+      ...runA,
+      runId: 'run-io-b',
+      rootRunId: 'run-io-b',
+      conversationId: 'conv-io-b',
+      botId: 'b-b',
+      botName: 'Beta Bot',
+      cwd: projectB,
+      projectId: projectB,
+      startedAt: '2026-12-02T10:01:00.000Z',
+    };
+    const allRuns = [runA, runB];
+    let hostConv = { conversationId: 'conv-io-a', seq: 1 };
+    let botsListCalls = 0;
+    const doc = Object.assign(new FakeDocument(), { hidden: false });
+    const root = doc.createElement('div');
+    const bridge: McpAppBridge = {
+      connect: async () => {},
+      getHostContext: () => ({}),
+      getHostCapabilities: () => ({}),
+      callServerTool: async ({ name, arguments: args = {} }) => {
+        if (name === 'bots_list') {
+          botsListCalls += 1;
+          return jsonRes({ bots: [], buildId: 'b-io', uiBuildId: 'u-io', pluginEnabled: true });
+        }
+        if (name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (name === 'bots_run_events') return jsonRes({ streams: [] });
+        if (name === 'bots_run_history') {
+          const typed = args as { afterHostConversationSeq?: number; projectId?: string; rootRunId?: string };
+          if (typed.afterHostConversationSeq !== undefined) {
+            return new Promise(() => {});
+          }
+          const trees = buildRunTrees(allRuns);
+          const projects = summarizeProjects(trees);
+          if (typed.rootRunId) {
+            return jsonRes({ projects, runs: trees.find((t) => t.rootRunId === typed.rootRunId)?.runs ?? [] });
+          }
+          const scope = typed.projectId ?? ALL_PROJECTS;
+          const matched = trees.find((t) => t.conversationId === hostConv.conversationId);
+          return jsonRes({
+            projects,
+            trees: trees.filter((t) => scope === ALL_PROJECTS || t.projectId === scope),
+            runs: [],
+            hostConversation: {
+              conversationId: hostConv.conversationId,
+              seq: hostConv.seq,
+              ...(matched ? { projectId: matched.projectId, rootRunId: matched.rootRunId, hasRuns: true } : { hasRuns: false }),
+            },
+          });
+        }
+        return jsonRes({});
+      },
+    };
+
+    let tornDown = false;
+    try {
+      Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: mockWin });
+      Object.defineProperty(globalThis, 'IntersectionObserver', { configurable: true, writable: true, value: MockIntersectionObserver });
+
+      await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+      await settle();
+      assert.equal(observedTarget, doc.documentElement, 'IntersectionObserver observes documentElement');
+      assert.equal(ioCallbacks.length, 1, 'IntersectionObserver callback registered');
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-io-a'));
+
+      // Initial visible observation on mount does not trigger redundant roster sync
+      const callsAfterMount = botsListCalls;
+      await new Promise((r) => setTimeout(r, 520));
+      emitIntersection(true);
+      await settle();
+      assert.equal(botsListCalls, callsAfterMount, 'initial visible observation does not double-sync');
+
+      // Outer container switches to display:none (innerWidth/innerHeight stay non-zero!)
+      emitIntersection(false);
+      hostConv = { conversationId: 'conv-io-b', seq: 2 };
+
+      // Background window resize while still display:none must NOT falsely clear hidden state or trigger sync
+      mockWin.innerWidth = 1280;
+      for (const cb of windowListeners.get('resize') ?? []) cb();
+      await settle();
+      assert.equal(botsListCalls, callsAfterMount, 'resize while display:none does not trigger reveal');
+
+      // Multi-entry batch ending hidden ([true, false]) must NOT trigger reveal or consume throttle window
+      emitIntersectionBatch([true, false]);
+      await settle();
+      assert.equal(botsListCalls, callsAfterMount, 'batch ending hidden does not trigger reveal');
+
+      // Outer container restores visibility -> IntersectionObserver reports isIntersecting: true
+      emitIntersection(true);
+      await settle();
+      assert.ok(botsListCalls > callsAfterMount, 'display:none -> visible triggers roster sync');
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-io-b'), 'display:none -> visible switches to active host conversation');
+
+      // Multi-entry batch transitioning [false, true] triggers reveal once
+      const callsAfterFirstReveal = botsListCalls;
+      hostConv = { conversationId: 'conv-io-a', seq: 3 };
+      await new Promise((r) => setTimeout(r, 520));
+      emitIntersectionBatch([false, true]);
+      await settle();
+      assert.equal(botsListCalls, callsAfterFirstReveal + 1, 'batch [false, true] triggers reveal once');
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-io-a'));
+
+      // Combined 0x0 viewport + display:none: resize alone waits for IO, then IO reveals once
+      const callsBeforeCombo = botsListCalls;
+      hostConv = { conversationId: 'conv-io-b', seq: 4 };
+      await new Promise((r) => setTimeout(r, 520));
+      mockWin.innerWidth = 0;
+      mockWin.innerHeight = 0;
+      for (const cb of windowListeners.get('resize') ?? []) cb();
+      emitIntersection(false);
+      mockWin.innerWidth = 1232;
+      mockWin.innerHeight = 1392;
+      for (const cb of windowListeners.get('resize') ?? []) cb();
+      await settle();
+      assert.equal(botsListCalls, callsBeforeCombo, 'resize alone waits while display:none is still active');
+      emitIntersection(true);
+      await settle();
+      assert.equal(botsListCalls, callsBeforeCombo + 1, 'combined 0x0 + display:none reveals once when IO becomes visible');
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-io-b'));
+
+      // Hidden document suppresses IntersectionObserver reveal sync
+      const callsAfterCombo = botsListCalls;
+      await new Promise((r) => setTimeout(r, 520));
+      emitIntersection(false);
+      doc.hidden = true;
+      emitIntersection(true);
+      await settle();
+      assert.equal(botsListCalls, callsAfterCombo, 'hidden doc suppresses IntersectionObserver reveal sync');
+
+      // Teardown disconnects observer and suppresses any late IntersectionObserver callbacks
+      doc.hidden = false;
+      emitIntersection(false);
+      bridge.onteardown?.({} as never, {} as never);
+      tornDown = true;
+      assert.equal(disconnectedCount, 1, 'teardown disconnects IntersectionObserver');
+      await new Promise((r) => setTimeout(r, 520));
+      emitIntersection(true);
+      await settle();
+      assert.equal(botsListCalls, callsAfterCombo, 'late IO callback after teardown is ignored');
+    } finally {
+      if (!tornDown) bridge.onteardown?.({} as never, {} as never);
+      if (hadIO) {
+        Object.defineProperty(globalThis, 'IntersectionObserver', { configurable: true, writable: true, value: prevIO });
+      } else {
+        delete (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
+      }
+      if (hadWindow) {
+        Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: prevWindow });
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
+  });
 });
