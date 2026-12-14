@@ -127,6 +127,10 @@ describe('PreInvocation Hook (dist/hooks/pre-invocation.mjs)', () => {
     const msg1: string = parsed1.injectSteps[0].systemMessage.systemMessage;
     assert.ok(msg1.indexOf('id: a-bot') < msg1.indexOf('id: z-bot'));
     assert.ok(msg1.includes('when_to_use: Read-only exploration'));
+    assert.match(msg1, /MANDATORY.*dispatch_bot/);
+    assert.match(msg1, /invoke_subagent/);
+    assert.match(msg1, /exit_plan_mode/);
+    assert.match(msg1, /Resume ZeroGrok routing rules/);
 
     // Unchanged roster for same conversationId -> {}
     const second = await runHook(tmpDir, JSON.stringify({ conversationId: 'conv-123' }));

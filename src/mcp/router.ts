@@ -67,7 +67,7 @@ import {
   truncateUtf8,
 } from '../shared/validation.ts';
 import { readConversationWorkspace } from '../shared/plugin-data.ts';
-import { getDirectoryIdentity, resolveProjectPath } from '../shared/project-path.ts';
+import { getDirectoryIdentity, normalizeWorkspacePath, resolveProjectPath } from '../shared/project-path.ts';
 import { deadRunPatch, isProcessAlive, STALE_NO_PID_MS } from '../shared/run-liveness.ts';
 import {
   ALL_PROJECTS,
@@ -2376,6 +2376,7 @@ export class BotRouter {
       ? Array.from(new Set(req.fromRunIds.map((id) => id.trim()).filter(Boolean))).slice(0, 6)
       : [];
     const startedAt = new Date().toISOString();
+    const initialProject = this.resolveInitialRootProject(parentRunId, conversationId, req.cwd, cwd);
 
     const candidateRecords: BotRunRecord[] = profileMeta.map(({ profile, effectiveConfig, isolationMode }) => {
       const runId = crypto.randomUUID();
@@ -2399,7 +2400,7 @@ export class BotRouter {
         agent: effectiveConfig.agent,
         permissionMode: bot.permissionMode,
         cwd,
-        ...(!parentRunId && (req.cwd?.trim() ? { projectId: resolveProjectPath(cwd) } : { projectUnattributed: true })),
+        ...initialProject,
         task: req.task,
         status: 'running',
         ownerPid: process.pid,
@@ -2638,6 +2639,21 @@ export class BotRouter {
         ...(preflightWarnings.length > 0 ? { preflightWarnings } : {}),
       },
     };
+  }
+
+  private resolveInitialRootProject(
+    parentRunId: string | undefined,
+    conversationId: string | undefined,
+    rawCwd: string | undefined,
+    resolvedCwd: string,
+  ): Pick<BotRunRecord, 'projectId' | 'projectUnattributed'> {
+    if (parentRunId) return {};
+    if (conversationId) {
+      const ws = readConversationWorkspace(this.store.dataDir, conversationId);
+      const projectId = ws ? normalizeWorkspacePath(ws) : '';
+      if (projectId) return { projectId };
+    }
+    return rawCwd?.trim() ? { projectId: resolveProjectPath(resolvedCwd) } : { projectUnattributed: true };
   }
 
   private async startDispatch(req: DispatchRequest, releaseAdmission: () => void): Promise<DispatchResponse> {
@@ -2914,9 +2930,7 @@ export class BotRouter {
         agent: bot.agent,
         permissionMode: bot.permissionMode,
         cwd,
-        ...(!parentRunId && (req.cwd?.trim()
-          ? { projectId: resolveProjectPath(cwd) }
-          : { projectUnattributed: true })),
+        ...(req.preAdmittedRecord ? {} : this.resolveInitialRootProject(parentRunId, conversationId, req.cwd, cwd)),
         task: req.task,
         status: 'running',
         ownerPid: process.pid,
@@ -4954,10 +4968,10 @@ export class BotRouter {
     }
     const rawProject = req.projectId?.trim();
     if (rawProject && rawProject !== ALL_PROJECTS) {
-      const expectedProj = rawProject === UNATTRIBUTED_PROJECT ? UNATTRIBUTED_PROJECT : resolveProjectPath(rawProject);
+      const expectedProj = rawProject === UNATTRIBUTED_PROJECT ? UNATTRIBUTED_PROJECT : normalizeWorkspacePath(rawProject);
       const resolveConvProj = (convId: string) => {
         const ws = readConversationWorkspace(this.store.dataDir, convId);
-        return ws ? resolveProjectPath(ws) : undefined;
+        return ws ? normalizeWorkspacePath(ws) : undefined;
       };
       const convId = isConvGroup
         ? parseConversationGroupId(req.rootRunId)
@@ -5218,7 +5232,7 @@ export class BotRouter {
         ? ALL_PROJECTS
         : rawScope === UNATTRIBUTED_PROJECT
           ? UNATTRIBUTED_PROJECT
-          : resolveProjectPath(rawScope);
+          : normalizeWorkspacePath(rawScope);
     const stored = await this.enrichRunsWithConversationId(await this.store.listRuns());
     const groups = groupRunsByRoot(stored);
     const displayGroups = groupRunsByConversationOrRoot(stored);
@@ -5232,7 +5246,7 @@ export class BotRouter {
     const resolveCachedConvProject = (convId: string) => {
       if (convProjects.has(convId)) return convProjects.get(convId);
       const ws = readConversationWorkspace(this.store.dataDir, convId);
-      const proj = ws ? resolveCachedProjectPath(ws) : undefined;
+      const proj = ws ? normalizeWorkspacePath(ws) : undefined;
       convProjects.set(convId, proj);
       return proj;
     };

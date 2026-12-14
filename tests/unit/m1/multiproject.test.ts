@@ -10,7 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { AdapterRegistry } from '../../../src/adapters/index.ts';
 import { createBotMcpServer } from '../../../src/mcp/server.ts';
-import { resolveProjectPath } from '../../../src/shared/project-path.ts';
+import { normalizeWorkspacePath, resolveProjectPath } from '../../../src/shared/project-path.ts';
 import { conversationHookStateFileName } from '../../../src/shared/plugin-data.ts';
 import { ALL_PROJECTS, UNATTRIBUTED_PROJECT, projectLabels, summarizeProjectTree, type RunProjectSummary } from '../../../src/shared/run-projects.ts';
 import type { BotRunRecord } from '../../../src/shared/types.ts';
@@ -45,7 +45,21 @@ test('resolves symlinked Git subdirectories and worktrees and creates minimal di
   assert.deepEqual([...labels.values()], ['here/a/web', 'b/web', 'there/a/web', 'api', '/web']);
 });
 
-test('dispatches roots and peers with root attribution while preserving execution cwd', async (t) => {
+test('normalizes workspace paths without climbing to a Git root or defaulting blanks to cwd', async (t) => {
+  const dir = await fixture(t);
+  const workspace = path.join(dir, 'repo', 'workspace');
+  const alias = path.join(dir, 'alias');
+  await mkdir(path.join(dir, 'repo', '.git'), { recursive: true });
+  await mkdir(workspace);
+  await symlink(workspace, alias);
+  assert.equal(normalizeWorkspacePath(''), '');
+  assert.equal(normalizeWorkspacePath('   '), '');
+  assert.equal(normalizeWorkspacePath(` ${alias} `), await realpath(workspace));
+  const missing = path.relative(process.cwd(), path.join(workspace, 'missing'));
+  assert.equal(normalizeWorkspacePath(missing), path.resolve(missing));
+});
+
+test('dispatches roots and peers with workspace or cwd attribution while preserving execution cwd', async (t) => {
   const dir = await fixture(t);
   const a = path.join(dir, 'web');
   const b = path.join(dir, 'other');
@@ -68,7 +82,16 @@ test('dispatches roots and peers with root attribution while preserving executio
   }
   const explicit = await router.dispatchBot({ botId: 'root', cwd: path.join(a, 'src'), task: 'root' });
   const implicit = await router.dispatchBot({ botId: 'root', task: 'implicit' });
-  for (const [parent, projectId] of [[explicit, await realpath(a)], [implicit, undefined]] as const) {
+  const conversationId = 'conv-dispatch-anchor';
+  const workspacePath = path.join(a, 'src');
+  const realHostSub = await realpath(workspacePath);
+  await mkdir(path.join(store.dataDir, '.hook-state'), { recursive: true });
+  await writeFile(
+    path.join(store.dataDir, '.hook-state', conversationHookStateFileName(conversationId)),
+    JSON.stringify({ workspacePath }),
+  );
+  const anchored = await router.dispatchBot({ botId: 'root', conversationId, cwd: b, task: 'anchored' });
+  for (const [parent, projectId] of [[explicit, await realpath(a)], [implicit, undefined], [anchored, realHostSub]] as const) {
     const child = await router.dispatchBot({
       botId: 'child', task: 'child', cwd: b, parentRunId: parent.result.runId,
       rootRunId: parent.result.runId, callerBotId: 'root', callDepth: 1,
@@ -79,6 +102,17 @@ test('dispatches roots and peers with root attribution while preserving executio
     assert.equal(storedChild?.projectId, projectId);
     assert.equal(storedChild?.cwd, b);
     assert.equal(storedChild?.projectUnattributed, projectId ? undefined : true);
+  }
+  assert.equal((await store.getRun(anchored.result.runId))?.cwd, b);
+
+  await store.createBot({
+    id: 'multi', name: 'multi', agent: 'pi', permissionMode: 'plan', routingPrompt: 'test',
+    model: 'm1', extraModels: [{ agent: 'pi', model: 'm2' }],
+  });
+  const multi = await router.dispatchBotMultiModel({ botId: 'multi', conversationId, cwd: b, task: 'anchored multi' });
+  assert.equal(multi.result.runIds.length, 2);
+  for (const id of multi.result.runIds) {
+    assert.equal((await store.getRun(id))?.projectId, realHostSub);
   }
 });
 
@@ -408,6 +442,7 @@ test('anchors conversationId tree to host workspace or earliest root run without
   await mkdir(path.join(projHost, 'sub'), { recursive: true });
   await mkdir(path.join(projHost, '.git'), { recursive: true });
   await mkdir(path.join(projFirst, '.git'), { recursive: true });
+  await mkdir(path.join(projFirst, 'nested'));
   await mkdir(path.join(projSkills, 's1'), { recursive: true });
   await mkdir(path.join(projSkills, 's2'), { recursive: true });
   await mkdir(path.join(projSkills, 's3'), { recursive: true });
@@ -430,10 +465,10 @@ test('anchors conversationId tree to host workspace or earliest root run without
     await client.close();
   });
 
-  // Case A: Without hook workspace, 1 earliest root in projFirst + 3 later roots in projSkills stays anchored to realFirst
+  // Case A: Without hook workspace or stored projectId on the earliest root, its nested cwd anchors to realFirst.
   const convEarliest = 'conv-earliest-anchor';
   await store.appendRun(run('r-first', {
-    conversationId: convEarliest, cwd: projFirst, projectId: realFirst,
+    conversationId: convEarliest, cwd: path.join(projFirst, 'nested'),
     startedAt: '2026-12-03T01:32:44.000Z', lastActivityAt: '2026-12-03T01:37:45.000Z', finishedAt: '2026-12-03T01:37:45.000Z',
   }));
   for (const [idx, sub] of ['s1', 's2', 's3'].entries()) {
@@ -460,48 +495,51 @@ test('anchors conversationId tree to host workspace or earliest root run without
   })).structuredContent as { streams: Array<{ runId: string }> };
   assert.equal(evSkills.streams.length, 0);
 
-  // Case B: With host workspace recorded in .hook-state, even external-only dispatches anchor to realHost (including cancelAllActiveRuns)
+  // Case B: Hook workspace anchors external runs to the subdirectory, not its parent Git repo.
   const convHost = 'conv-host-anchor';
+  const hostRootId = '12345678-1234-4123-8123-000000000002';
+  const workspacePath = path.join(projHost, 'sub');
+  const realHostSub = await realpath(workspacePath);
   await mkdir(path.join(store.dataDir, '.hook-state'), { recursive: true });
   await writeFile(
     path.join(store.dataDir, '.hook-state', conversationHookStateFileName(convHost)),
-    JSON.stringify({ digest: 'ON_ROSTER(x)', count: 1, workspacePath: path.join(projHost, 'sub') }),
+    JSON.stringify({ digest: 'ON_ROSTER(x)', count: 1, workspacePath }),
   );
   const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
   t.after(() => sleeper.kill());
-  await store.appendRun(run('r-ext-live', {
+  await store.appendRun(run(hostRootId, {
     conversationId: convHost, cwd: path.join(projSkills, 's1'), projectId: realSkills,
     status: 'running', exitCode: null, pid: sleeper.pid!,
     startedAt: '2026-12-03T01:45:00.000Z', lastActivityAt: '2026-12-03T01:45:00.000Z',
   }));
 
-  const histB = (await client.callTool({
-    name: 'bots_run_history', arguments: { projectId: realHost },
-  })).structuredContent as { trees: Array<{ rootRunId: string; projectId: string }> };
-  assert.equal(histB.trees[0]?.rootRunId, `conv:${convHost}`);
-  assert.equal(histB.trees[0]?.projectId, realHost);
+  for (const [projectId, matches] of [[realHostSub, true], [workspacePath, true], [realHost, false], [realSkills, false]] as const) {
+    const histB = (await client.callTool({
+      name: 'bots_run_history', arguments: { projectId },
+    })).structuredContent as { trees: Array<{ rootRunId: string; projectId: string }>; runs: BotRunRecord[] };
+    assert.equal(histB.trees.find((tree) => tree.rootRunId === `conv:${convHost}`)?.projectId,
+      matches ? realHostSub : undefined, `history tree under scope ${projectId}`);
+    assert.equal(histB.runs.find((node) => node.runId === hostRootId)?.projectId,
+      matches ? realHostSub : undefined, `history run under scope ${projectId}`);
+    for (const rootRunId of [`conv:${convHost}`, hostRootId]) {
+      const events = (await client.callTool({
+        name: 'bots_run_events', arguments: { projectId, rootRunId },
+      })).structuredContent as { streams: Array<{ runId: string }> };
+      assert.deepEqual(events.streams.map((stream) => stream.runId), matches ? [hostRootId] : [],
+        `events for ${rootRunId} under scope ${projectId}`);
+    }
+  }
 
-  const evHost = (await client.callTool({
-    name: 'bots_run_events', arguments: { projectId: realHost, rootRunId: `conv:${convHost}` },
-  })).structuredContent as { streams: Array<{ runId: string }> };
-  assert.equal(evHost.streams.length, 1);
-
-  // Plain UUID rootRunId + projectId (including subpath normalization) matches conversation attribution while returning only physical subtree streams
-  const evUuidHost = (await client.callTool({
-    name: 'bots_run_events', arguments: { projectId: path.join(projHost, 'sub'), rootRunId: 'r-ext-live' },
-  })).structuredContent as { streams: Array<{ runId: string }> };
-  assert.equal(evUuidHost.streams.length, 1);
-  const evUuidWrong = (await client.callTool({
-    name: 'bots_run_events', arguments: { projectId: realSkills, rootRunId: 'r-ext-live' },
-  })).structuredContent as { streams: Array<{ runId: string }> };
-  assert.equal(evUuidWrong.streams.length, 0);
-
-  const wrongCancel = await router.cancelAllActiveRuns({ projectId: realSkills });
-  assert.equal(wrongCancel.cancelled, false, 'External cwd project does not cancel host-workspace conversation');
-  assert.deepEqual(wrongCancel.cancelledRunIds, []);
-  const rightCancel = await router.cancelAllActiveRuns({ projectId: realHost });
+  for (const projectId of [realHost, realSkills]) {
+    const wrongCancel = await router.cancelAllActiveRuns({ projectId });
+    assert.equal(wrongCancel.cancelled, false, `Unrelated project ${projectId} must not cancel the conversation`);
+    assert.deepEqual(wrongCancel.cancelledRunIds, []);
+  }
+  const rightCancel = await router.cancelAllActiveRuns({ projectId: workspacePath });
+  assert.equal(rightCancel.projectId, realHostSub);
   assert.equal(rightCancel.cancelled, true);
-  assert.deepEqual(rightCancel.cancelledRunIds, ['r-ext-live']);
+  assert.deepEqual(rightCancel.cancelledRunIds, [hostRootId]);
+  assert.equal((await store.getRun(hostRootId))?.status, 'cancelled');
 
   // Case C: >500 retained runs between earliest root (realFirst) and active external shard (realSkills) still attributes cancelAllActiveRuns to realFirst
   const convLong = 'conv-over-500';

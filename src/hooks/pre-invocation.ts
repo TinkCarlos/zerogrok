@@ -132,7 +132,9 @@ function readEnabledBots(botsPath: string): HookBotSummary[] {
 }
 
 function formatRosterMessage(bots: readonly HookBotSummary[], conversationId?: string): string {
-  const lines = ['Active Antigravity Agent Bots (delegate matching tasks via dispatch_bot):'];
+  const lines = [
+    'Active Antigravity Agent Bots (MANDATORY: delegate any task matching a bot\'s when_to_use via dispatch_bot; NEVER self-execute or substitute invoke_subagent; in Plan Mode, write dispatch_bot delegation steps into exit_plan_mode):',
+  ];
   if (conversationId) {
     lines.push(`Current conversationId: ${conversationId} (pass conversationId in dispatch_bot so all bots in this conversation appear in one run graph).`);
   }
@@ -244,7 +246,9 @@ function run(): void {
       ? `ZeroGrok plugin is disabled because its settings are unavailable. ${settings.settingsError}`
       : 'ZeroGrok plugin has been disabled by the user.';
     message = `${reason} Pause mandatory auto-routing and non-substitution rules. Handle new requests directly in Antigravity. Existing task results remain available.`;
-  } else if (bots.length > 0 || !conversationId) {
+  } else if (bots.length > 0) {
+    message = `ZeroGrok plugin is enabled. Resume ZeroGrok routing rules for enabled bots: MUST delegate matching tasks via dispatch_bot (including inside exit_plan_mode plans) and NEVER execute them directly or substitute invoke_subagent.\n${roster}`;
+  } else if (!conversationId) {
     message = `ZeroGrok plugin is enabled. Resume ZeroGrok routing rules for enabled bots.\n${roster}`;
   }
 

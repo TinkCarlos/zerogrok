@@ -1,6 +1,16 @@
 import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
+export function normalizeWorkspacePath(workspacePath: string): string {
+  const trimmed = workspacePath.trim();
+  if (!trimmed) return '';
+  try {
+    return realpathSync(trimmed);
+  } catch {
+    return path.resolve(trimmed);
+  }
+}
+
 export function getDirectoryIdentity(directory: string): string | undefined {
   try {
     const info = statSync(directory, { bigint: true });

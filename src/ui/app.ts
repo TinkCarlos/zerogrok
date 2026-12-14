@@ -9554,11 +9554,12 @@ export async function mountManagerApp(
         el('h2', { className: 'panel-title', title: project.projectId }, [label]),
         project.projectId === UNATTRIBUTED_PROJECT ? null : el('code', { className: 'flow-project-path', title: project.projectId }, [project.projectId]),
         el('ul', { className: 'flow-project-trees' }, trees.map((tree) => {
+          const displayTitle = tree.conversationTitle?.trim() || `${shortTreeId(tree.rootRunId)} · ${tree.botName}`;
           const treeButton = el('button', {
             type: 'button', className: 'btn flow-project-tree', 'data-root-run-id': tree.rootRunId,
-            'data-live-focus': `tree:${tree.rootRunId}`,
+            'data-live-focus': `tree:${tree.rootRunId}`, title: displayTitle,
           }, [
-            el('strong', {}, [`${shortTreeId(tree.rootRunId)} · ${tree.botName}`]),
+            el('strong', {}, [displayTitle]),
             el('span', {}, [`${t.runStatusLabels.running} ${tree.runningCount} · ${t.runStatusLabels.completed} ${tree.completedCount} · ${t.live.abnormal} ${tree.abnormalCount}${tree.cancelledCount ? ` · ${t.runStatusLabels.cancelled} ${tree.cancelledCount}` : ''}`]),
             el('time', { datetime: tree.lastActivityAt }, [
               Number.isFinite(Date.parse(tree.lastActivityAt)) ? time.format(new Date(tree.lastActivityAt)) : tree.lastActivityAt,
@@ -11346,7 +11347,7 @@ function autoBoot(): void {
   }
 
   const isStandaloneWindow = typeof window.parent !== 'undefined' && window.parent === window;
-  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.6' }, {});
+  const app = new App({ name: 'ZeroGrok', version: getBuildAppVersion() ?? '0.1.7' }, {});
   void mountManagerApp(root, app, { standalone: isStandaloneWindow });
 }
 

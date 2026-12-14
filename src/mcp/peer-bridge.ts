@@ -783,7 +783,7 @@ export class LocalPeerMcpBridge {
     }
 
     const mcp = new Server(
-      { name: 'zerogrok', version: '0.1.6' },
+      { name: 'zerogrok', version: '0.1.7' },
       { capabilities: { tools: {} } },
     );
 

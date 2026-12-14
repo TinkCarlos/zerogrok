@@ -9357,4 +9357,122 @@ describe('UI Manager Static Invariants, Helpers, and Controller Flows', () => {
     toctouBridge.onteardown?.({} as never, {} as never);
     bridgeInstall.onteardown?.({} as never, {} as never);
   });
+
+  it('prioritizes trimmed conversationTitle in ALL_PROJECTS overview and falls back to shortTreeId · botName', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const root = new FakeElement('main', new FakeDocument());
+    const projectA = '/ws/project-alpha';
+    const projectB = '/ws/project-beta';
+    const makeRun = (overrides: Partial<BotRunRecord> & { runId: string; projectId: string; botName: string; startedAt: string }): BotRunRecord => ({
+      botId: 'worker',
+      cwd: overrides.projectId,
+      agent: 'pi',
+      permissionMode: 'full',
+      task: 'overview task',
+      status: 'completed',
+      output: '',
+      commandPreview: 'pi -p',
+      exitCode: 0,
+      lastActivityAt: overrides.startedAt,
+      ...overrides,
+    });
+    const titledRun = makeRun({
+      runId: 'run-titled-01',
+      conversationId: '11223344-titled',
+      projectId: projectA,
+      botName: 'Web 前端专家',
+      startedAt: '2026-12-01T10:03:00.000Z',
+    });
+    const untitledRun = makeRun({
+      runId: 'run-untitled-02',
+      projectId: projectA,
+      botName: '后端开发',
+      startedAt: '2026-12-01T10:02:00.000Z',
+    });
+    const blankTitleRun = makeRun({
+      runId: 'run-blank-03',
+      conversationId: 'abcdef123456',
+      projectId: projectB,
+      botName: '代码评审专家',
+      startedAt: '2026-12-01T10:01:00.000Z',
+    });
+    const rows = [titledRun, untitledRun, blankTitleRun];
+    const buildOverviewTrees = () => buildRunTrees(rows).map((tree) => {
+      if (tree.rootRunId === 'conv:11223344-titled') {
+        return { ...tree, conversationTitle: '  v1.4.5第2期群聊审查面板实现  ' };
+      }
+      if (tree.rootRunId === 'conv:abcdef123456') {
+        return { ...tree, conversationTitle: '   ' };
+      }
+      return tree;
+    });
+    const bridge: McpAppBridge = {
+      async connect() {},
+      getHostCapabilities: () => undefined,
+      getHostContext: () => ({ workspacePath: projectA }),
+      async callServerTool({ name, arguments: args = {} }) {
+        if (name === 'bots_list') return jsonRes({ bots: [] });
+        if (name === 'bots_check_health') return jsonRes({ statuses: [] });
+        if (name === 'bots_run_events') return jsonRes({ streams: [] });
+        if (name !== 'bots_run_history') throw new Error(name);
+        const allTrees = buildOverviewTrees();
+        const scope = typeof args.projectId === 'string' ? args.projectId : ALL_PROJECTS;
+        const rootRunId = typeof args.rootRunId === 'string' ? args.rootRunId : undefined;
+        const filteredTrees = allTrees.filter((tree) => scope === ALL_PROJECTS || tree.projectId === scope);
+        const filteredRuns = rootRunId
+          ? filteredTrees.find((tree) => tree.rootRunId === rootRunId)?.runs ?? []
+          : rows.filter((run) => scope === ALL_PROJECTS || run.projectId === scope);
+        return jsonRes({
+          projects: summarizeProjects(allTrees),
+          trees: filteredTrees,
+          runs: filteredRuns,
+        });
+      },
+    };
+    const settle = async () => {
+      for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+
+    await mountManagerApp(root as unknown as HTMLElement, bridge, { initialView: 'live', initialLocale: 'zh' });
+    try {
+      await settle();
+      const allPill = root.findOne((el) => el.getAttribute('data-live-focus') === ALL_PROJECTS)!;
+      assert.ok(allPill);
+      allPill.click();
+      await settle();
+
+      assert.equal(root.querySelectorAll('.flow-project-group').length, 2);
+      const treeBtn = (rootRunId: string) =>
+        root.findOne((el) => el.className.split(' ').includes('flow-project-tree') && el.getAttribute('data-root-run-id') === rootRunId)!;
+
+      const titledBtn = treeBtn('conv:11223344-titled');
+      assert.ok(titledBtn);
+      assert.equal(titledBtn.className, 'btn flow-project-tree');
+      assert.equal(titledBtn.getAttribute('data-live-focus'), 'tree:conv:11223344-titled');
+      assert.equal(titledBtn.getAttribute('title'), 'v1.4.5第2期群聊审查面板实现');
+      assert.equal(titledBtn.querySelector('strong')?.textContent, 'v1.4.5第2期群聊审查面板实现');
+      assert.doesNotMatch(titledBtn.querySelector('strong')?.textContent ?? '', /#11223344|Web 前端专家/);
+      assert.ok(titledBtn.querySelector('span'));
+      assert.equal(titledBtn.querySelector('time')?.getAttribute('datetime'), '2026-12-01T10:03:00.000Z');
+
+      const untitledBtn = treeBtn('run-untitled-02');
+      assert.ok(untitledBtn);
+      assert.equal(untitledBtn.getAttribute('data-live-focus'), 'tree:run-untitled-02');
+      assert.equal(untitledBtn.getAttribute('title'), '#run-unti · 后端开发');
+      assert.equal(untitledBtn.querySelector('strong')?.textContent, '#run-unti · 后端开发');
+
+      const blankTitleBtn = treeBtn('conv:abcdef123456');
+      assert.ok(blankTitleBtn);
+      assert.equal(blankTitleBtn.getAttribute('data-live-focus'), 'tree:conv:abcdef123456');
+      assert.equal(blankTitleBtn.getAttribute('title'), '#abcdef12 · 代码评审专家');
+      assert.equal(blankTitleBtn.querySelector('strong')?.textContent, '#abcdef12 · 代码评审专家');
+
+      titledBtn.click();
+      await settle();
+      assert.equal(root.findOne((el) => el.getAttribute('data-live-focus') === projectA)?.getAttribute('aria-pressed'), 'true');
+      assert.ok(root.findOne((el) => el.getAttribute('data-run-id') === 'run-titled-01'));
+    } finally {
+      bridge.onteardown?.({} as never, {} as never);
+    }
+  });
 });

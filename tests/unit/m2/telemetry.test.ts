@@ -247,6 +247,100 @@ describe('RunTelemetryAccumulator & JSONL stream log', () => {
     assert.throws(() => resolveRunEventsPath('/tmp/data', '..'), /Invalid runId/);
   });
 
+  describe('tool error summaries', () => {
+    function piToolError(result: unknown, command = 'cargo test --offline --locked --test review_contracts'): string {
+      const acc = new RunTelemetryAccumulator({
+        runId: 'run-pi-tool-error', botId: 'pi', botName: 'Pi', agent: 'pi', task: '',
+        startedAt: '2026-12-08T10:00:00.000Z',
+      });
+      const tool = { toolCallId: 'call-1', toolName: 'bash' };
+      acc.ingestLine(JSON.stringify({ type: 'tool_execution_start', ...tool, args: { command } }));
+      const [event] = acc.ingestLine(JSON.stringify({ type: 'tool_execution_end', ...tool, isError: true, result }));
+      assert.equal(event?.kind, 'tool_end');
+      assert.equal(event.isError, true);
+      assert.equal(acc.snapshot().tools[0]?.errors, 1);
+      const prefix = `bash: ${command} — `;
+      assert.ok(event.text.startsWith(prefix));
+      const summary = event.text.slice(prefix.length);
+      assert.ok(summary.length <= 200);
+      return summary;
+    }
+
+    it('keeps the concrete cargo test failure and exit code, not the earlier passing suite', () => {
+      const text = [
+        `Compiling ${'dependency v1.0.0 '.repeat(16)}`,
+        'Finished test profile [unoptimized + debuginfo]',
+        'Running tests/review_contracts.rs',
+        'test result: ok. 12 passed; 0 failed',
+        'test limit_check ... FAILED',
+        "thread 'limit_check' panicked at tests/review_contracts.rs:42:9:",
+        'assertion `left == right` failed',
+        `error: ${'additional test output '.repeat(8)}`,
+        'Command exited with code 101',
+      ].join('\n');
+      const summary = piToolError({ content: [{ type: 'text', text }] });
+      assert.doesNotMatch(summary, /^Compiling|0 failed/);
+      assert.match(summary, /test limit_check \.\.\. FAILED/);
+      assert.match(summary, /Command exited with code 101$/);
+    });
+
+    it('strips ANSI and keeps the first clippy error even when the line exceeds its budget', () => {
+      const text = [
+        `Checking ${'dependency v1.0.0 '.repeat(13)}`,
+        `\x1b[31merror:\x1b[0m very complex type used. ${'Consider simplifying the type. '.repeat(8)}`,
+        'help: factor the type into a definition',
+        'error: could not compile `zerogrok-core`',
+      ].join('\r\n');
+      const summary = piToolError({ content: [{ type: 'text', text }] }, 'cargo clippy');
+      assert.doesNotMatch(summary, /\x1b/);
+      assert.match(summary, /error: very complex type used/);
+      assert.match(summary, /error: could not compile `zerogrok-core`$/);
+    });
+
+    it('surfaces a structured exit code or falls back to the tail of neutral output', () => {
+      const text = `Locking 89 packages ${'from the lockfile '.repeat(16)}\nResolved package versions`;
+      const content = [{ type: 'text', text }];
+      assert.match(piToolError({ content, details: { exitCode: 1 } }, 'cargo fetch'), /exit code 1$/);
+      const summary = piToolError({ content }, 'cargo fetch');
+      assert.match(summary, /^\.\.\..*\nResolved package versions$/);
+      assert.doesNotMatch(summary, /Locking 89 packages/);
+    });
+
+    it('keeps short errors and selects the relevant part of long single-line Pi and Claude errors', () => {
+      assert.equal(piToolError({ error: 'ENOENT' }), 'ENOENT');
+      assert.match(piToolError({ error: { message: `Could not find edits[20] ${'expected text '.repeat(20)}` } }),
+        /^Could not find edits\[20\].*\.\.\.$/);
+      const progress = 'Processing input '.repeat(16);
+      assert.match(piToolError(`12 passed; 0 failed; ${progress}error: boom`), /^\.\.\..*error: boom$/);
+
+      const acc = new RunTelemetryAccumulator({
+        runId: 'run-claude-tool-error', botId: 'claude', botName: 'Claude', agent: 'claude', task: '',
+        startedAt: '2026-12-08T10:00:00.000Z',
+      });
+      acc.ingestLine(JSON.stringify({ type: 'assistant', message: { content: [
+        { type: 'tool_use', id: 'call-1', name: 'Bash', input: { command: 'node index.js' } },
+      ] } }));
+      const [event] = acc.ingestLine(JSON.stringify({ type: 'user', message: { content: [
+        { type: 'tool_result', tool_use_id: 'call-1', is_error: true, content: `${progress}TypeError: invalid input` },
+      ] } }));
+      assert.equal(event?.kind, 'tool_end');
+      assert.equal(event.isError, true);
+      assert.match(event.text, /^Bash: node index\.js — \.\.\..*TypeError: invalid input$/);
+      assert.ok(event.text.slice('Bash: node index.js — '.length).length <= 200);
+    });
+
+    it('adds missing stderr and a finite nonzero exit code without duplicating either', () => {
+      assert.equal(piToolError({ content: 'output', stderr: ' error: boom ', details: { exitCode: 0 }, exitCode: 7 }),
+        'output\nerror: boom\nexit code 7');
+      for (const exitMessage of ['exit code 7', 'Command exited with code 7', 'exit 7']) {
+        const stderr = `error: boom (${exitMessage})`;
+        const content = `output\n${stderr}`;
+        assert.equal(piToolError({ content, stderr, details: { exitCode: 7 } }), content);
+      }
+      assert.equal(piToolError({ content: 'exit code 70', exitCode: 7 }), 'exit code 70\nexit code 7');
+    });
+  });
+
   it('counts codex execution waves live per parallel tool batch and agent_message without resetting on turn.completed', () => {
     const acc = new RunTelemetryAccumulator({
       runId: 'run-codex-waves',

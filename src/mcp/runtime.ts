@@ -53,7 +53,7 @@ import {
   TimeoutSchema,
   truncateUtf8,
 } from '../shared/validation.ts';
-import { resolveProjectPath } from '../shared/project-path.ts';
+import { normalizeWorkspacePath, resolveProjectPath } from '../shared/project-path.ts';
 import {
   ALL_PROJECTS,
   UNATTRIBUTED_PROJECT,
@@ -204,7 +204,7 @@ export function createBotRuntime(options: RuntimeOptions) {
   const router = new BotRouter({ store, registry, runner: options.runner, conversationIndex });
   const server = new McpServer({
     name: 'zerogrok',
-    version: '0.1.6',
+    version: '0.1.7',
   });
 
   // Keep the SDK's tool validation and MCP App metadata while letting stdio own the connection.
@@ -492,7 +492,12 @@ export function createBotRuntime(options: RuntimeOptions) {
       if (index === -1) stored.unshift(enrichedWaited);
       else if (stored[index].status === 'running') stored[index] = enrichedWaited;
     }
-    const scope = args.projectId ?? ALL_PROJECTS;
+    const rawScope = args.projectId?.trim();
+    const scope = !rawScope || rawScope === ALL_PROJECTS
+      ? ALL_PROJECTS
+      : rawScope === UNATTRIBUTED_PROJECT
+        ? UNATTRIBUTED_PROJECT
+        : normalizeWorkspacePath(rawScope);
     const matchesProject = (projectId: string) => scope === ALL_PROJECTS || scope === projectId;
     const byRun = new Map<string, { groupKey: string; physicalRootRunId: string; projectId: string }>();
     const paths = new Map<string, string>();
@@ -505,7 +510,7 @@ export function createBotRuntime(options: RuntimeOptions) {
     const resolveConvProject = (convId: string) => {
       if (convProjects.has(convId)) return convProjects.get(convId);
       const ws = readConversationWorkspace(store.dataDir, convId);
-      const proj = ws ? resolveCached(ws) : undefined;
+      const proj = ws ? normalizeWorkspacePath(ws) : undefined;
       convProjects.set(convId, proj);
       return proj;
     };

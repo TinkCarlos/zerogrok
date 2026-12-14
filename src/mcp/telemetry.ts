@@ -38,6 +38,62 @@ function clipText(raw: string, maxChars = MAX_EVENT_TEXT_CHARS): string {
   return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 3)}...`;
 }
 
+// Do not scan past a second '[' for a diagnostic code: repeated open brackets would rescan the line.
+const TOOL_ERROR_LINE_REGEX = /(?:^|\b)(?:error(?:\[E\d+\])?:|\w*error(?:\s*\[[^\[\]]+\])?:|fatal:|panic(?:ked)?|failed|failure|exception|traceback|assertion\b|exit(?:ed)?(?:\s+with)?\s+code\s+[1-9]\d*|command\s+exited\s+with\s+code|no\s+such\s+file|enoent|eacces|eperm|cannot\s+find|could\s+not\s+find|not\s+found|permission\s+denied|denied|timed?\s*out)/i;
+
+function maskZeroErrorCounts(line: string): string {
+  return line.replace(/\b(?:0\s+(?:failed|errors?|failures?)|(?:failed|fail|errors?)\s*(?:[:=]\s*)?0)\b/gi,
+    (match) => ' '.repeat(match.length));
+}
+
+function isToolErrorLine(line: string): boolean {
+  return TOOL_ERROR_LINE_REGEX.test(maskZeroErrorCounts(line));
+}
+
+function clipToolErrorText(raw: string, maxChars = 200): string {
+  const clean = stripAnsi(raw).replace(/\r\n/g, '\n').trim();
+  if (!clean || clean.length <= maxChars) return clean;
+  if (maxChars <= 6) return clean.slice(0, maxChars);
+
+  if (!clean.includes('\n')) {
+    const matchIndex = maskZeroErrorCounts(clean).search(TOOL_ERROR_LINE_REGEX);
+    if (matchIndex >= 0 && matchIndex <= 40) return `${clean.slice(0, maxChars - 3)}...`;
+    if (matchIndex > 40) {
+      const start = matchIndex - 20;
+      const end = start + maxChars - 3;
+      return end >= clean.length ? `...${clean.slice(start)}` : `...${clean.slice(start, end - 3)}...`;
+    }
+  } else {
+    const lines = clean.split('\n').map((line) => line.trim()).filter(Boolean);
+    const matched: string[] = [];
+    let firstMatchIdx = -1;
+    for (const [idx, line] of lines.entries()) {
+      if (line === matched.at(-1) || !isToolErrorLine(line)) continue;
+      if (firstMatchIdx === -1) firstMatchIdx = idx;
+      matched.push(line);
+    }
+
+    if (matched.length > 0) {
+      const prefix = firstMatchIdx > 0 ? '... ' : '';
+      const budget = maxChars - prefix.length;
+      const joined = matched.join('\n');
+      if (joined.length <= budget) return `${prefix}${joined}`;
+      if (matched.length === 1) return `${prefix}${joined.slice(0, budget)}`;
+
+      const lastLine = matched[matched.length - 1];
+      const headBudget = budget - Math.min(lastLine.length, Math.floor(budget * 0.45)) - 1;
+      let head = matched[0].slice(0, headBudget);
+      for (let i = 1; i < matched.length - 1; i++) {
+        if (head.length + 1 + matched[i].length > headBudget) break;
+        head += `\n${matched[i]}`;
+      }
+      return `${prefix}${head}\n${lastLine.slice(0, budget - head.length - 1)}`;
+    }
+  }
+
+  return `...${clean.slice(-(maxChars - 3)).trimStart()}`;
+}
+
 function singleLineText(raw: string): string {
   return stripAnsi(raw).replace(/\s+/g, ' ').trim();
 }
@@ -324,8 +380,19 @@ function extractPiToolError(result: unknown): string | undefined {
     return result.error.message.trim();
   }
   if (typeof result.message === 'string' && result.message.trim()) return result.message.trim();
-  const contentText = extractTextFromContent(result.content);
-  return contentText || undefined;
+  let text = extractTextFromContent(result.content);
+  const stderr = typeof result.stderr === 'string' ? result.stderr.trim() : '';
+  if (stderr && !text.includes(stderr)) text = text ? `${text}\n${stderr}` : stderr;
+
+  const details = isRecord(result.details) ? result.details : undefined;
+  const exitCode = [details?.exitCode, result.exitCode].find(
+    (code) => typeof code === 'number' && Number.isFinite(code) && code !== 0,
+  );
+  if (exitCode === undefined) return text || undefined;
+  for (const match of stripAnsi(text).matchAll(/\b(?:exit(?:\s+code)?|exited\s+with\s+code)\s+([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?!\w|\.\d)/gi)) {
+    if (Number(match[1]) === exitCode) return text;
+  }
+  return text ? `${text}\nexit code ${exitCode}` : `exit code ${exitCode}`;
 }
 
 function extractCodexToolDetail(toolName: string, item: Record<string, unknown>): string | undefined {
@@ -550,7 +617,7 @@ export class RunTelemetryAccumulator {
     const cleanName = clipText(name, 80) || 'tool';
     const existing = this.toolCalls.get(callId);
     const actionDetail = (detail ? clipText(detail, 260) || undefined : undefined) ?? existing?.detail;
-    const errText = errorDetail ? clipText(errorDetail, 200) || undefined : undefined;
+    const errText = errorDetail ? clipToolErrorText(errorDetail, 200) || undefined : undefined;
     if (!existing) {
       this.toolCalls.set(callId, {
         name: cleanName,
